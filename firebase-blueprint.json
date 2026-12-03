@@ -1,0 +1,584 @@
+{
+  "entities": {
+    "DashboardPanel": {
+      "title": "DashboardPanel",
+      "description": "Shared operational warehouse dashboard container storing publication state and active snapshot references without PII.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier of the shared dashboard panel.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the dashboard owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether this panel is published for link-based read-only viewing."
+        },
+        "baselineSnapshotId": {
+          "type": "string",
+          "description": "Snapshot ID anchored as the initial baseline (e.g. 13.11).",
+          "maxLength": 128
+        },
+        "latestSnapshotId": {
+          "type": "string",
+          "description": "Most recent snapshot ID displayed on Visão Geral.",
+          "maxLength": 128
+        },
+        "snapshotCount": {
+          "type": "number",
+          "description": "Number of published snapshots in the panel."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "isPublished",
+        "baselineSnapshotId",
+        "latestSnapshotId",
+        "snapshotCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DashboardSnapshot": {
+      "title": "DashboardSnapshot",
+      "description": "Compact cloud snapshot of a spreadsheet extraction (PICSHORT, SUBIDA, consolidated RUA) for instant dashboard loading via shared links.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique snapshot identifier.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "panelId": {
+          "type": "string",
+          "description": "Parent panel identifier.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the snapshot owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether this snapshot is published with the shared panel."
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-readable extraction label.",
+          "maxLength": 200
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original spreadsheet filename.",
+          "maxLength": 200
+        },
+        "fileSize": {
+          "type": "number",
+          "description": "Original file byte size."
+        },
+        "extension": {
+          "type": "string",
+          "description": "Spreadsheet extension.",
+          "maxLength": 20
+        },
+        "sheetName": {
+          "type": "string",
+          "description": "Selected worksheet name.",
+          "maxLength": 120
+        },
+        "hasDetectedHeader": {
+          "type": "boolean",
+          "description": "Whether the source sheet has a header row."
+        },
+        "extractedDate": {
+          "type": "string",
+          "description": "Extraction date in YYYY-MM-DD format.",
+          "maxLength": 20
+        },
+        "extractedAtIso": {
+          "type": "string",
+          "description": "ISO timestamp of extraction.",
+          "maxLength": 50
+        },
+        "isBaseline": {
+          "type": "boolean",
+          "description": "Whether this snapshot is the 13.11 baseline."
+        },
+        "positionColLetter": {
+          "type": "string",
+          "description": "Column letter for Position (default C).",
+          "maxLength": 10
+        },
+        "quantityColLetter": {
+          "type": "string",
+          "description": "Column letter for Quantity (default L).",
+          "maxLength": 10
+        },
+        "dateColLetter": {
+          "type": "string",
+          "description": "Column letter for Date (default S).",
+          "maxLength": 10
+        },
+        "records": {
+          "type": "array",
+          "description": "Aggregated transient position records by date and normalized code."
+        },
+        "sampleRows": {
+          "type": "array",
+          "description": "Representative audit rows for original-record inspection."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "panelId",
+        "ownerUid",
+        "isPublished",
+        "label",
+        "fileName",
+        "fileSize",
+        "extension",
+        "sheetName",
+        "hasDetectedHeader",
+        "extractedDate",
+        "extractedAtIso",
+        "isBaseline",
+        "positionColLetter",
+        "quantityColLetter",
+        "dateColLetter",
+        "records",
+        "sampleRows",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SorterSnapshot": {
+      "title": "SorterSnapshot",
+      "description": "Compact cloud snapshot of a Sorter workbook tracking Column F, Column G, Column H (SORTER01/02/03), and aging buckets (<=48h, <=7d, >7d).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique Sorter snapshot identifier.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "panelId": {
+          "type": "string",
+          "description": "Parent panel identifier.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the snapshot owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether this Sorter snapshot is published with the shared panel."
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-readable Sorter upload label.",
+          "maxLength": 200
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original Sorter spreadsheet filename.",
+          "maxLength": 200
+        },
+        "fileSize": {
+          "type": "number",
+          "description": "Original file byte size."
+        },
+        "extension": {
+          "type": "string",
+          "description": "Spreadsheet file extension.",
+          "maxLength": 20
+        },
+        "sheetName": {
+          "type": "string",
+          "description": "Selected worksheet name.",
+          "maxLength": 120
+        },
+        "hasDetectedHeader": {
+          "type": "boolean",
+          "description": "Whether the source sheet has a header row."
+        },
+        "extractedDate": {
+          "type": "string",
+          "description": "Snapshot reference date in YYYY-MM-DD format.",
+          "maxLength": 20
+        },
+        "extractedAtIso": {
+          "type": "string",
+          "description": "ISO timestamp of upload.",
+          "maxLength": 50
+        },
+        "colFLetter": {
+          "type": "string",
+          "description": "Column letter for F quantity.",
+          "maxLength": 10
+        },
+        "colGLetter": {
+          "type": "string",
+          "description": "Column letter for G quantity.",
+          "maxLength": 10
+        },
+        "colHLetter": {
+          "type": "string",
+          "description": "Column letter for Sorter identifier (Column H).",
+          "maxLength": 10
+        },
+        "dateColLetter": {
+          "type": "string",
+          "description": "Detected or configured Date column letter.",
+          "maxLength": 10
+        },
+        "colFHeader": {
+          "type": "string",
+          "description": "Header label for Column F.",
+          "maxLength": 120
+        },
+        "colGHeader": {
+          "type": "string",
+          "description": "Header label for Column G.",
+          "maxLength": 120
+        },
+        "colHHeader": {
+          "type": "string",
+          "description": "Header label for Column H.",
+          "maxLength": 120
+        },
+        "dateHeader": {
+          "type": "string",
+          "description": "Header label for Date column.",
+          "maxLength": 120
+        },
+        "referenceMode": {
+          "type": "string",
+          "description": "Aging reference clock mode (now or file_max).",
+          "maxLength": 20
+        },
+        "maxFileDateIso": {
+          "type": "string",
+          "description": "Latest calendar timestamp ISO detected inside the sheet.",
+          "maxLength": 40
+        },
+        "buckets": {
+          "type": "array",
+          "description": "Aggregated Column F/G totals grouped by Sorter (Col H) and date/timestamp."
+        },
+        "sampleRows": {
+          "type": "array",
+          "description": "Representative Sorter rows for detail table inspection."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "panelId",
+        "ownerUid",
+        "isPublished",
+        "label",
+        "fileName",
+        "fileSize",
+        "extension",
+        "sheetName",
+        "hasDetectedHeader",
+        "extractedDate",
+        "extractedAtIso",
+        "colFLetter",
+        "colGLetter",
+        "colHLetter",
+        "dateColLetter",
+        "colFHeader",
+        "colGHeader",
+        "colHHeader",
+        "dateHeader",
+        "referenceMode",
+        "maxFileDateIso",
+        "buckets",
+        "sampleRows",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GeneralStockReport": {
+      "title": "GeneralStockReport",
+      "description": "Compact cloud snapshot of a Relatório de Estoque CDA workbook grouped by FASE, position variation, and date for shared-link viewing.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique general stock report identifier.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "panelId": {
+          "type": "string",
+          "description": "Parent panel identifier.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the report owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether this report is published with the shared panel."
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-readable report label.",
+          "maxLength": 200
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original spreadsheet filename.",
+          "maxLength": 200
+        },
+        "fileSize": {
+          "type": "number",
+          "description": "Original file byte size."
+        },
+        "extension": {
+          "type": "string",
+          "description": "Spreadsheet file extension.",
+          "maxLength": 20
+        },
+        "sheetName": {
+          "type": "string",
+          "description": "Selected worksheet name.",
+          "maxLength": 120
+        },
+        "selectedSheetIndex": {
+          "type": "number",
+          "description": "Selected worksheet index."
+        },
+        "detectedDate": {
+          "type": "string",
+          "description": "Detected report reference date in YYYY-MM-DD format.",
+          "maxLength": 20
+        },
+        "uploadedAtIso": {
+          "type": "string",
+          "description": "ISO timestamp of upload.",
+          "maxLength": 50
+        },
+        "colPosHeader": {
+          "type": "string",
+          "description": "Header label for Position column.",
+          "maxLength": 120
+        },
+        "colLHeader": {
+          "type": "string",
+          "description": "Header label for Column L.",
+          "maxLength": 120
+        },
+        "colMHeader": {
+          "type": "string",
+          "description": "Header label for Column M.",
+          "maxLength": 120
+        },
+        "colNHeader": {
+          "type": "string",
+          "description": "Header label for Column N.",
+          "maxLength": 120
+        },
+        "buckets": {
+          "type": "array",
+          "description": "Aggregated totals grouped by date, FASE, and position."
+        },
+        "sampleRows": {
+          "type": "array",
+          "description": "Representative rows for audit drawer inspection."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "panelId",
+        "ownerUid",
+        "isPublished",
+        "label",
+        "fileName",
+        "fileSize",
+        "extension",
+        "sheetName",
+        "selectedSheetIndex",
+        "detectedDate",
+        "uploadedAtIso",
+        "colPosHeader",
+        "colLHeader",
+        "colMHeader",
+        "colNHeader",
+        "buckets",
+        "sampleRows",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GeneralStockMapping": {
+      "title": "GeneralStockMapping",
+      "description": "Saved De/Para lookup rules mapping position variations to canonical FASE categories.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique mapping identifier.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "panelId": {
+          "type": "string",
+          "description": "Parent panel identifier.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the mapping owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether this mapping is published with the shared panel."
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original De/Para workbook filename.",
+          "maxLength": 200
+        },
+        "sheetName": {
+          "type": "string",
+          "description": "Worksheet name (e.g. ENDEREÇOS).",
+          "maxLength": 120
+        },
+        "uploadedAtIso": {
+          "type": "string",
+          "description": "ISO timestamp of upload.",
+          "maxLength": 50
+        },
+        "ignoredRowsCount": {
+          "type": "number",
+          "description": "Count of ignored rows in the mapping workbook."
+        },
+        "rules": {
+          "type": "array",
+          "description": "Compact De/Para rules linking position variations to canonical FASE."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "panelId",
+        "ownerUid",
+        "isPublished",
+        "fileName",
+        "sheetName",
+        "uploadedAtIso",
+        "ignoredRowsCount",
+        "rules",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/panels/{panelId}": {
+      "schema": {
+        "$ref": "#/entities/DashboardPanel"
+      },
+      "description": "Shared operational dashboard panel metadata."
+    },
+    "/panels/{panelId}/snapshots/{snapshotId}": {
+      "schema": {
+        "$ref": "#/entities/DashboardSnapshot"
+      },
+      "description": "Published Picking spreadsheet snapshots belonging to a shared panel."
+    },
+    "/panels/{panelId}/sorterSnapshots/{snapshotId}": {
+      "schema": {
+        "$ref": "#/entities/SorterSnapshot"
+      },
+      "description": "Published Sorter spreadsheet snapshots (Columns F, G, H & aging alerts) belonging to a shared panel."
+    },
+    "/panels/{panelId}/generalStockReports/{reportId}": {
+      "schema": {
+        "$ref": "#/entities/GeneralStockReport"
+      },
+      "description": "Published ESTOQUE GERAL (Relatório de Estoque CDA) consolidated snapshots belonging to a shared panel."
+    },
+    "/panels/{panelId}/generalStockMappings/{mappingId}": {
+      "schema": {
+        "$ref": "#/entities/GeneralStockMapping"
+      },
+      "description": "Published ESTOQUE GERAL De/Para mapping configurations belonging to a shared panel."
+    }
+  }
+}

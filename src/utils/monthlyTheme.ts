@@ -1,0 +1,271 @@
+export interface MonthlyVisualTheme {
+  monthNumber: number; // 1..12
+  monthLabel: string;
+  campaignTag: string;
+  lockupTop: string;
+  lockupBottom: string;
+  showCaSeal: boolean;
+  accentHex: string;
+  accentSoftHex: string;
+  secondaryHex: string;
+  beamColor1: string;
+  beamColor2: string;
+  beamColor3?: string;
+  beamColor4?: string;
+  pillBorderClass: string;
+  pillBgClass: string;
+  pillTextClass: string;
+  campaignBadgeClass: string;
+  radialBackground: string;
+  seasonalIcon: 'ribbon_bf' | 'christmas' | 'sparkle';
+}
+
+const MONTH_THEMES: Record<number, MonthlyVisualTheme> = {
+  1: {
+    monthNumber: 1,
+    monthLabel: 'JANEIRO',
+    campaignTag: 'JANEIRO BRANCO',
+    lockupTop: 'JANEIRO',
+    lockupBottom: 'BRANCO',
+    showCaSeal: true,
+    accentHex: '#38BDF8',
+    accentSoftHex: '#BAE6FD',
+    secondaryHex: '#E2E8F0',
+    beamColor1: 'rgba(186, 230, 253, 0.9)',
+    beamColor2: 'rgba(56, 189, 248, 0.85)',
+    pillBorderClass: 'border-sky-400/40',
+    pillBgClass: 'bg-sky-950/60',
+    pillTextClass: 'text-sky-300',
+    campaignBadgeClass: 'bg-slate-100 text-zinc-950',
+    radialBackground:
+      'radial-gradient(ellipse 65% 34% at 22% 0%, rgba(56, 189, 248, 0.16), transparent 70%)',
+    seasonalIcon: 'sparkle',
+  },
+  2: {
+    monthNumber: 2,
+    monthLabel: 'FEVEREIRO',
+    campaignTag: 'CARNAVAL',
+    lockupTop: 'OPERAÇÃO',
+    lockupBottom: 'FEVEREIRO',
+    showCaSeal: true,
+    accentHex: '#A855F7',
+    accentSoftHex: '#FACC15',
+    secondaryHex: '#FACC15',
+    beamColor1: 'rgba(168, 85, 247, 0.9)',
+    beamColor2: 'rgba(250, 204, 21, 0.85)',
+    pillBorderClass: 'border-purple-400/40',
+    pillBgClass: 'bg-purple-950/60',
+    pillTextClass: 'text-purple-300',
+    campaignBadgeClass: 'bg-amber-400 text-zinc-950',
+    radialBackground:
+      'radial-gradient(ellipse 65% 34% at 22% 0%, rgba(168, 85, 247, 0.16), transparent 70%)',
+    seasonalIcon: 'sparkle',
+  },
+  3: {
+    monthNumber: 3,
+    monthLabel: 'MARÇO',
+    campaignTag: 'MARÇO LILÁS',
+    lockupTop: 'MARÇO',
+    lockupBottom: 'LILÁS',
+    showCaSeal: true,
+    accentHex: '#A78BFA',
+    accentSoftHex: '#DDD6FE',
+    secondaryHex: '#C084FC',
+    beamColor1: 'rgba(167, 139, 250, 0.9)',
+    beamColor2: 'rgba(192, 132, 252, 0.85)',
+    pillBorderClass: 'border-violet-400/40',
+    pillBgClass: 'bg-violet-950/60',
+    pillTextClass: 'text-violet-300',
+    campaignBadgeClass: 'bg-violet-400 text-zinc-950',
+    radialBackground:
+      'radial-gradient(ellipse 65% 34% at 22% 0%, rgba(167, 139, 250, 0.16), transparent 70%)',
+    seasonalIcon: 'sparkle',
+  },
+  4: {
+    monthNumber: 4,
+    monthLabel: 'ABRIL',
+    campaignTag: 'ABRIL VERDE',
+    lockupTop: 'ABRIL',
+    lockupBottom: 'VERDE',
+    showCaSeal: true,
+    accentHex: '#10B981',
+    accentSoftHex: '#6EE7B7',
+    secondaryHex: '#34D399',
+    beamColor1: 'rgba(16, 185, 129, 0.9)',
+    beamColor2: 'rgba(52, 211, 153, 0.85)',
+    pillBorderClass: 'border-emerald-400/40',
+    pillBgClass: 'bg-emerald-950/60',
+    pillTextClass: 'text-emerald-300',
+    campaignBadgeClass: 'bg-emerald-400 text-zinc-950',
+    radialBackground:
+      'radial-gradient(ellipse 65% 34% at 22% 0%, rgba(16, 185, 129, 0.16), transparent 70%)',
+    seasonalIcon: 'sparkle',
+  },
+  5: {
+    monthNumber: 5,
+    monthLabel: 'MAIO',
+    campaignTag: 'MAIO AMARELO',
+    lockupTop: 'MAIO',
+    lockupBottom: 'AMARELO',
+    showCaSeal: true,
+    accentHex: '#F59E0B',
+    accentSoftHex: '#FDE68A',
+    secondaryHex: '#FBBF24',
+    beamColor1: 'rgba(245, 158, 11, 0.9)',
+    beamColor2: 'rgba(251, 191, 36, 0.85)',
+    pillBorderClass: 'border-amber-400/40',
+    pillBgClass: 'bg-amber-950/60',
+    pillTextClass: 'text-amber-300',
+    campaignBadgeClass: 'bg-amber-400 text-zinc-950',
+    radialBackground:
+      'radial-gradient(ellipse 65% 34% at 22% 0%, rgba(245, 158, 11, 0.16), transparent 70%)',
+    seasonalIcon: 'sparkle',
+  },
+  6: {
+    monthNumber: 6,
+    monthLabel: 'JUNHO',
+    campaignTag: 'SÃO JOÃO',
+    lockupTop: 'ARRAIÁ',
+    lockupBottom: 'JUNHO',
+    showCaSeal: true,
+    accentHex: '#F97316',
+    accentSoftHex: '#FDBA74',
+    secondaryHex: '#FACC15',
+    beamColor1: 'rgba(249, 115, 22, 0.9)',
+    beamColor2: 'rgba(250, 204, 21, 0.85)',
+    pillBorderClass: 'border-orange-400/40',
+    pillBgClass: 'bg-orange-950/60',
+    pillTextClass: 'text-orange-300',
+    campaignBadgeClass: 'bg-orange-400 text-zinc-950',
+    radialBackground:
+      'radial-gradient(ellipse 65% 34% at 22% 0%, rgba(249, 115, 22, 0.16), transparent 70%)',
+    seasonalIcon: 'sparkle',
+  },
+  7: {
+    monthNumber: 7,
+    monthLabel: 'JULHO',
+    campaignTag: 'INVERNO',
+    lockupTop: 'COLEÇÃO',
+    lockupBottom: 'JULHO',
+    showCaSeal: true,
+    accentHex: '#06B6D4',
+    accentSoftHex: '#67E8F9',
+    secondaryHex: '#3B82F6',
+    beamColor1: 'rgba(6, 182, 212, 0.9)',
+    beamColor2: 'rgba(59, 130, 246, 0.85)',
+    pillBorderClass: 'border-cyan-400/40',
+    pillBgClass: 'bg-cyan-950/60',
+    pillTextClass: 'text-cyan-300',
+    campaignBadgeClass: 'bg-cyan-400 text-zinc-950',
+    radialBackground:
+      'radial-gradient(ellipse 65% 34% at 22% 0%, rgba(6, 182, 212, 0.16), transparent 70%)',
+    seasonalIcon: 'sparkle',
+  },
+  8: {
+    monthNumber: 8,
+    monthLabel: 'AGOSTO',
+    campaignTag: 'AGOSTO DOURADO',
+    lockupTop: 'AGOSTO',
+    lockupBottom: 'DOURADO',
+    showCaSeal: true,
+    accentHex: '#EAB308',
+    accentSoftHex: '#FEF08A',
+    secondaryHex: '#F59E0B',
+    beamColor1: 'rgba(234, 179, 8, 0.9)',
+    beamColor2: 'rgba(245, 158, 11, 0.85)',
+    pillBorderClass: 'border-yellow-400/40',
+    pillBgClass: 'bg-yellow-950/60',
+    pillTextClass: 'text-yellow-300',
+    campaignBadgeClass: 'bg-yellow-400 text-zinc-950',
+    radialBackground:
+      'radial-gradient(ellipse 65% 34% at 22% 0%, rgba(234, 179, 8, 0.15), transparent 70%)',
+    seasonalIcon: 'sparkle',
+  },
+  9: {
+    monthNumber: 9,
+    monthLabel: 'SETEMBRO',
+    campaignTag: 'SETEMBRO AMARELO',
+    lockupTop: 'SETEMBRO',
+    lockupBottom: 'AMARELO',
+    showCaSeal: true,
+    accentHex: '#FACC15',
+    accentSoftHex: '#FEF08A',
+    secondaryHex: '#FB923C',
+    beamColor1: 'rgba(250, 204, 21, 0.9)',
+    beamColor2: 'rgba(251, 146, 60, 0.85)',
+    pillBorderClass: 'border-amber-400/40',
+    pillBgClass: 'bg-amber-950/60',
+    pillTextClass: 'text-amber-300',
+    campaignBadgeClass: 'bg-amber-300 text-zinc-950',
+    radialBackground:
+      'radial-gradient(ellipse 65% 34% at 22% 0%, rgba(250, 204, 21, 0.15), transparent 70%)',
+    seasonalIcon: 'sparkle',
+  },
+  10: {
+    monthNumber: 10,
+    monthLabel: 'OUTUBRO',
+    campaignTag: 'OUTUBRO ROSA',
+    lockupTop: 'OUTUBRO',
+    lockupBottom: 'ROSA',
+    showCaSeal: true,
+    accentHex: '#EC4899',
+    accentSoftHex: '#F9A8D4',
+    secondaryHex: '#F43F5E',
+    beamColor1: 'rgba(236, 72, 153, 0.95)',
+    beamColor2: 'rgba(244, 63, 94, 0.85)',
+    pillBorderClass: 'border-pink-400/40',
+    pillBgClass: 'bg-pink-950/60',
+    pillTextClass: 'text-pink-300',
+    campaignBadgeClass: 'bg-pink-400 text-zinc-950',
+    radialBackground:
+      'radial-gradient(ellipse 65% 34% at 22% 0%, rgba(236, 72, 153, 0.16), transparent 70%)',
+    seasonalIcon: 'sparkle',
+  },
+  11: {
+    monthNumber: 11,
+    monthLabel: 'NOVEMBRO AZUL',
+    campaignTag: 'BLACK FRIDAY',
+    lockupTop: 'BLACK',
+    lockupBottom: 'FRIDAY',
+    showCaSeal: true,
+    accentHex: '#3B82F6',
+    accentSoftHex: '#60A5FA',
+    secondaryHex: '#FF5B69',
+    beamColor1: 'rgba(59, 130, 246, 0.95)',
+    beamColor2: 'rgba(34, 211, 238, 0.85)',
+    pillBorderClass: 'border-blue-500/45',
+    pillBgClass: 'bg-[#0D162B]/85',
+    pillTextClass: 'text-blue-400',
+    campaignBadgeClass: 'bg-[#FF5B69] text-zinc-950',
+    radialBackground:
+      'radial-gradient(ellipse 62% 36% at 20% 0%, rgba(37, 99, 235, 0.2), transparent 70%), radial-gradient(ellipse 40% 28% at 88% 4%, rgba(255, 91, 105, 0.1), transparent 70%)',
+    seasonalIcon: 'ribbon_bf',
+  },
+  12: {
+    monthNumber: 12,
+    monthLabel: 'DEZEMBRO',
+    campaignTag: 'NATAL',
+    lockupTop: 'FELIZ',
+    lockupBottom: 'NATAL',
+    showCaSeal: true,
+    accentHex: '#10B981',
+    accentSoftHex: '#FBBF24',
+    secondaryHex: '#EF4444',
+    beamColor1: 'rgba(16, 185, 129, 0.92)',
+    beamColor2: 'rgba(255, 255, 255, 0.9)',
+    beamColor3: 'rgba(239, 68, 68, 0.92)',
+    beamColor4: 'rgba(251, 191, 36, 0.88)',
+    pillBorderClass: 'border-emerald-400/45',
+    pillBgClass: 'bg-emerald-950/65',
+    pillTextClass: 'text-white',
+    campaignBadgeClass: 'bg-gradient-to-r from-[#DC2626] via-[#EF4444] to-[#FBBF24] text-white border border-white/35',
+    radialBackground:
+      'radial-gradient(ellipse 58% 34% at 16% 0%, rgba(16, 185, 129, 0.17), transparent 68%), radial-gradient(ellipse 46% 24% at 50% 0%, rgba(255, 255, 255, 0.08), transparent 66%), radial-gradient(ellipse 52% 32% at 88% 2%, rgba(220, 38, 38, 0.15), transparent 70%), radial-gradient(ellipse 36% 22% at 72% 8%, rgba(251, 191, 36, 0.07), transparent 70%)',
+    seasonalIcon: 'christmas',
+  },
+};
+
+export function getRealWorldMonthlyTheme(date = new Date()): MonthlyVisualTheme {
+  const month = date.getMonth() + 1;
+  return MONTH_THEMES[month] ?? MONTH_THEMES[11]!;
+}

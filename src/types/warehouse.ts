@@ -1,0 +1,393 @@
+export type PickingFamily = 'PICSHORT' | 'SUBIDA' | 'RUA';
+export type TransientFamily = PickingFamily | 'SORTER';
+
+export interface ParsedCell {
+  raw: string | number | boolean | Date | null;
+  formatted: string;
+  type: 's' | 'n' | 'b' | 'd' | 'e' | 'z';
+  numFmt?: string;
+}
+
+export interface SheetColumnInfo {
+  index: number;
+  letter: string;
+  header: string;
+  sampleValues: string[];
+}
+
+export interface ParsedSheetData {
+  name: string;
+  rowCount: number;
+  colCount: number;
+  rows: ParsedCell[][];
+  hasDetectedHeader: boolean;
+  isCloudCompact?: boolean;
+  isInventoryCompact?: boolean;
+  detectedMaxCalendarDate?: string | null;
+}
+
+export interface ParsedWorkbookData {
+  fileName: string;
+  fileSize: number;
+  extension: string;
+  loadedAt: string;
+  sheets: ParsedSheetData[];
+}
+
+export interface TransientRecord {
+  rowNumber: number; // 1-based Excel row number
+  rawPosition: string;
+  normalizedCode: string;
+  family: TransientFamily;
+  variation: string;
+  quantity: number;
+  dateKey: string; // YYYY-MM-DD for calendar dates, or normalized label
+  dateLabel: string; // DD/MM/YYYY or raw label
+  dateSortValue: number;
+  isCalendarDate: boolean;
+  rawRow: ParsedCell[];
+}
+
+export interface IgnoredPositionSummary {
+  value: string;
+  count: number;
+  totalQty: number;
+}
+
+export interface TransientExtractionResult {
+  records: TransientRecord[];
+  days: { key: string; label: string; sortValue: number; isCalendarDate: boolean }[];
+  totalRowsEvaluated: number;
+  ignoredPositions: IgnoredPositionSummary[];
+  ignoredRowCount: number;
+  emptyPositionRowCount: number;
+}
+
+export interface CriteriaConfig {
+  positionColLetter: string;
+  quantityColLetter: string;
+  dateColLetter: string;
+  hasHeaderRow: boolean;
+  positionMatchMode?: 'transient' | 'empty_col_c' | 'all_positions';
+  enabledFamilies: Record<PickingFamily, boolean>;
+  excludeZeroQty: boolean;
+  minQty: string;
+  maxQty: string;
+  textFilter: string;
+  alerts: Record<PickingFamily, number | null>;
+}
+
+export type FilterOperator = 'contains' | 'equals' | 'not_equals' | 'gt' | 'gte' | 'lt' | 'lte';
+
+export interface CustomFilterRule {
+  id: string;
+  colLetter: string;
+  operator: FilterOperator;
+  value: string;
+}
+
+export type AggregationType = 'sum' | 'count' | 'avg' | 'min' | 'max';
+
+export interface CustomExplorerConfig {
+  groupByCol: string;
+  valueCol: string;
+  compareCol: string;
+  aggregation: AggregationType;
+  filters: CustomFilterRule[];
+}
+
+export interface SavedSnapshot {
+  id: string;
+  label: string;
+  extractedDate: string; // YYYY-MM-DD
+  extractedAtIso: string;
+  workbook: ParsedWorkbookData;
+  selectedSheetIndex: number;
+  criteria: CriteriaConfig;
+  isBaseline?: boolean;
+}
+
+export interface GlobalFilterState {
+  selectedDateKeys: string[]; // [] = ALL dates; otherwise list of YYYY-MM-DD / dateKey
+  position: string;           // 'ALL' | 'FAMILY:PICSHORT' | 'FAMILY:SUBIDA' | 'FAMILY:RUA' | 'CODE:...'
+}
+
+export type SorterAlertTier =
+  | 'decision_48h'
+  | 'critical_7d'
+  | 'adjustable_over_7d'
+  | 'undated';
+
+export type SorterReferenceMode = 'now' | 'file_max';
+
+export interface SorterCriteriaConfig {
+  colFLetter: string;
+  colGLetter: string;
+  colHLetter: string;
+  dateColLetter: string;
+  hasHeaderRow: boolean;
+  referenceMode: SorterReferenceMode;
+  manualDateCol?: boolean;
+}
+
+export interface SorterRowRecord {
+  rowNumber: number;
+  setor: string;
+  estilo: string;
+  unitPrice: number;
+  sorter: string;
+  rawSorter: string;
+  colF: number;
+  colG: number;
+  diff: number;
+  totalValue: number;
+  dateKey: string;
+  dateLabel: string;
+  timestampMs: number | null;
+  durationHours?: number | null;
+  hasTime: boolean;
+  isCalendarDate: boolean;
+}
+
+export interface SorterCloudBucket {
+  s: string; // normalized sorter name (e.g. SORTER01)
+  d: string; // dateKey
+  l: string; // dateLabel
+  t: number; // timestampMs (0 if undated, <0 if elapsed duration)
+  h: boolean; // hasTime
+  c: boolean; // isCalendarDate
+  f: number; // sum Coluna F
+  g: number; // sum Coluna G
+  n: number; // rowCount
+  st?: string; // Setor (Coluna C)
+  es?: string; // Estilo (Coluna D)
+  u?: number; // Preço Unitário (Coluna E)
+  v?: number; // Valor Total da Diferença ((F - G) * E)
+}
+
+export interface SorterCloudSampleRow {
+  r: number; // rowNumber
+  s: string; // sorter
+  d: string; // dateLabel
+  t: number; // timestampMs
+  f: number; // Coluna F
+  g: number; // Coluna G
+  diff: number; // F - G
+  st?: string; // Setor (Coluna C)
+  es?: string; // Estilo (Coluna D)
+  u?: number; // Preço Unitário (Coluna E)
+  v?: number; // Valor Total ((F - G) * E)
+}
+
+export interface SorterSavedSnapshot {
+  id: string;
+  label: string;
+  extractedDate: string;
+  extractedAtIso: string;
+  workbook: ParsedWorkbookData;
+  selectedSheetIndex: number;
+  criteria: SorterCriteriaConfig;
+  maxFileTimestampMs?: number | null;
+  cloudBuckets?: SorterCloudBucket[];
+  cloudSampleRows?: SorterCloudSampleRow[];
+  cloudHeaders?: {
+    f: string;
+    g: string;
+    h: string;
+    d: string;
+  };
+  isCloudCompact?: boolean;
+}
+
+export const GENERAL_STOCK_CATEGORIES = [
+  'Avaria',
+  'CQ',
+  'Devolução',
+  'Importado',
+  'Pendencias Importado',
+  'Picking',
+  'Posição de estoque',
+  'Pré Sorter',
+  'Recebimento',
+  'Reintegração',
+  'Sem endereço',
+  'Sem utilização',
+  'Subida',
+] as const;
+
+export type GeneralStockCategory = (typeof GENERAL_STOCK_CATEGORIES)[number];
+
+export interface GeneralStockMappingRule {
+  variation: string;
+  normalizedKey: string;
+  compactKey: string;
+  category: GeneralStockCategory;
+  rawCategory: string;
+}
+
+export interface GeneralStockMappingConfig {
+  id: string;
+  fileName: string;
+  sheetName: string;
+  uploadedAtIso: string;
+  rules: GeneralStockMappingRule[];
+  ignoredRowsCount: number;
+}
+
+export interface GeneralStockCloudBucket {
+  d: string; // dateKey
+  l: string; // dateLabel
+  s: number; // sortValue
+  cd: boolean; // isCalendarDate
+  p: string; // rawPosition
+  c: string; // canonical FASE (or '' if unmapped)
+  ql: number; // totalL
+  qm: number; // totalM
+  n: number; // rowCount
+}
+
+export interface GeneralStockCloudSampleRow {
+  r: number; // rowNumber
+  p: string; // rawPosition
+  c: string; // canonical FASE (or '')
+  ql: number; // qtyL
+  qm: number; // qtyM
+  d: string; // dateKey
+  dl: string; // dateLabel
+}
+
+export interface GeneralStockFileRecord {
+  id: string;
+  label: string;
+  uploadedAtIso: string;
+  detectedDate?: string; // YYYY-MM-DD
+  workbook: ParsedWorkbookData;
+  selectedSheetIndex: number;
+  cloudBuckets?: GeneralStockCloudBucket[];
+  cloudSampleRows?: GeneralStockCloudSampleRow[];
+  cloudHeaders?: {
+    pos: string;
+    colL: string;
+    colM: string;
+    colN: string;
+  };
+  isCloudCompact?: boolean;
+}
+
+export interface GeneralStockRowRecord {
+  rowNumber: number;
+  rawPosition: string;
+  category: GeneralStockCategory | null;
+  matchedRuleVariation: string | null;
+  qtyL: number;
+  qtyM: number;
+  diff: number;
+  dateKey: string;
+  dateLabel: string;
+  monthKey: string;
+  monthLabel: string;
+  isCalendarDate: boolean;
+}
+
+export interface GeneralStockVariationSummary {
+  rawPosition: string;
+  rowCount: number;
+  totalL: number;
+  totalM: number;
+  diff: number;
+}
+
+export interface GeneralStockCategorySummary {
+  category: GeneralStockCategory;
+  color: string;
+  rowCount: number;
+  totalL: number;
+  totalM: number;
+  diff: number;
+  shareL: number;
+  hasDivergence: boolean;
+  isCriticalCategory: boolean;
+  alertLevel: 'divergence' | 'attention' | 'ok';
+  variations: GeneralStockVariationSummary[];
+  rows: GeneralStockRowRecord[];
+}
+
+export interface GeneralStockUnmappedSummary {
+  rawPosition: string;
+  rowCount: number;
+  totalL: number;
+  totalM: number;
+  diff: number;
+}
+
+export interface GeneralStockMonthOption {
+  key: string; // YYYY-MM
+  label: string; // Nov/2026
+  sortValue: number;
+}
+
+export interface GeneralStockDeadlineTierCategoryItem {
+  category: GeneralStockCategory;
+  color: string;
+  totalL: number;
+  totalM: number;
+  diff: number;
+  rowCount: number;
+  shareL: number;
+}
+
+export interface GeneralStockDeadlineTierPositionItem {
+  rawPosition: string;
+  category: GeneralStockCategory;
+  color: string;
+  totalL: number;
+  totalM: number;
+  diff: number;
+  rowCount: number;
+  shareL: number;
+}
+
+export interface GeneralStockDeadlineTierStats {
+  totalL: number;
+  totalM: number;
+  diff: number;
+  rowCount: number;
+  shareL: number;
+  categories?: GeneralStockDeadlineTierCategoryItem[];
+  positions?: GeneralStockDeadlineTierPositionItem[];
+}
+
+export interface GeneralStockDeadlineTiers {
+  decision48h: GeneralStockDeadlineTierStats;
+  critical7d: GeneralStockDeadlineTierStats;
+  adjustableOver7d: GeneralStockDeadlineTierStats;
+}
+
+export interface GeneralStockReportAnalytics {
+  headers: {
+    pos: string;
+    colL: string;
+    colM: string;
+    colN: string;
+  };
+  totals: {
+    totalL: number;
+    totalM: number;
+    diff: number;
+    mappedRows: number;
+    unmappedRows: number;
+    unmappedTotalL: number;
+    unmappedTotalM: number;
+    unmappedDiff: number;
+    divergenceCategoriesCount: number;
+    criticalCategoriesCount: number;
+  };
+  categories: GeneralStockCategorySummary[];
+  unmapped: GeneralStockUnmappedSummary[];
+  availableMonths: GeneralStockMonthOption[];
+  availableDays: { key: string; label: string; sortValue: number; isCalendarDate: boolean }[];
+  hasInSheetDates: boolean;
+  deadlineTiers?: GeneralStockDeadlineTiers;
+}
+
+

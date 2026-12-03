@@ -1,0 +1,6070 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Boxes,
+  Check,
+  ChevronDown,
+  CloudUpload,
+  Download,
+  FileSpreadsheet,
+  Filter,
+  FolderOpen,
+  History,
+  Inbox,
+  Layers,
+  LayoutGrid,
+  Link2,
+  Loader2,
+  Lock,
+  MapPin,
+  Menu,
+  PackageCheck,
+  Paperclip,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Snowflake,
+  Sparkles,
+  Trash2,
+  Truck,
+  Workflow,
+  X,
+} from 'lucide-react';
+import { onAuthStateChanged, signInWithPopup, type User } from 'firebase/auth';
+import {
+  auth,
+  FIRESTORE_QUOTA_UPGRADE_URL,
+  googleProvider,
+  isFirestoreQuotaExceeded,
+  isQuotaExceededError,
+} from './firebase';
+import { DateMultiPicker, type AvailableDateOption } from './components/DateMultiPicker';
+import { FileDropZone } from './components/FileDropZone';
+import { GeneralStockDashboard } from './components/GeneralStockDashboard';
+import { OverviewDashboard } from './components/OverviewDashboard';
+import { SnapshotCompareView } from './components/SnapshotCompareView';
+import { SorterDashboard, type SorterSubTab } from './components/SorterDashboard';
+import type {
+  CriteriaConfig,
+  GeneralStockFileRecord,
+  GeneralStockMappingConfig,
+  GlobalFilterState,
+  ParsedWorkbookData,
+  SavedSnapshot,
+  SorterCriteriaConfig,
+  SorterSavedSnapshot,
+} from './types/warehouse';
+import {
+  createSampleSorterWorkbook,
+  createSampleWorkbook,
+  downloadTemplateXlsx,
+} from './utils/demoData';
+import {
+  compactSheetForInventory,
+  detectDefaultSectorCriteria,
+  extractTransientData,
+  filterExtractionResult,
+  findBestInventorySheetIndex,
+  findBestSectorSheetIndex,
+  formatPtBrNumber,
+  getSheetColumns,
+  parseSpreadsheetFile,
+} from './utils/excelParser';
+import {
+  applyOngoingDayCutoff,
+  extractTransientDataForSnapshot,
+} from './utils/inventoryComparison';
+import { getRealWorldMonthlyTheme, type MonthlyVisualTheme } from './utils/monthlyTheme';
+import {
+  buildShareUrl,
+  clearCloudGeneralStockReports,
+  clearCloudPanelSnapshots,
+  clearCloudSorterSnapshots,
+  computeGeneralStockMappingHash,
+  computeGeneralStockReportHash,
+  computePickingSnapshotHash,
+  computeSorterSnapshotHash,
+  getPanelIdFromUrl,
+  getSectorCloudPanelId,
+  isReadOnlyQueryParam,
+  loadCloudGeneralStock,
+  loadCloudPanelSnapshots,
+  loadCloudSorterSnapshots,
+  publishGeneralStockToCloud,
+  publishSnapshotsToCloud,
+  publishSorterSnapshotsToCloud,
+  sanitizeFirestoreId,
+  subscribeCloudGeneralStock,
+  subscribeCloudPanelSnapshots,
+  subscribeCloudSorterSnapshots,
+} from './utils/cloudSync';
+import {
+  detectDefaultSorterCriteria,
+  extractSorterAnalytics,
+  extractSorterAvailableDays,
+  extractSorterRawRows,
+  findBestSorterFGHSheetIndex,
+} from './utils/sorterEngine';
+import {
+  detectGeneralStockFileKind,
+  extractGeneralStockReportAnalytics,
+  extractMappingFromWorkbook,
+  findBestGeneralStockReportSheetIndex,
+} from './utils/generalStockEngine';
+import {
+  exportGeneralStockMappingToExcel,
+  exportGeneralStockTabToExcel,
+  exportSorterTabToExcel,
+  exportTransientTabToExcel,
+} from './utils/tabExcelExport';
+import {
+  clearAllGeneralStockFiles,
+  clearAllSnapshots,
+  clearAllSorterSnapshots,
+  deduplicateSnapshotsByFinalDate,
+  deleteGeneralStockFileById,
+  deleteSnapshotById,
+  deleteSorterSnapshotById,
+  detectIsoDateFromFilename,
+  detectMaxCalendarDateFromSheet,
+  findBaselineSnapshot,
+  formatIsoDatePtBr,
+  formatLocalDateIso,
+  getSnapshotFinalDateKey,
+  getTodayIsoDate,
+  isBaseline1311Snapshot,
+  isNovember13Text,
+  loadAllGeneralStockFiles,
+  loadAllSnapshots,
+  loadAllSorterSnapshots,
+  loadGeneralStockMapping,
+  saveGeneralStockFile,
+  saveGeneralStockMapping,
+  saveSnapshot,
+  saveSorterSnapshot,
+  sortGeneralStockFilesChronologically,
+  sortSnapshotsChronologically,
+} from './utils/snapshotStorage';
+
+type ModuleTab = 'estoque_geral' | 'inventario' | 'sorter' | 'recebimento' | 'expedicao';
+type InventorySubTab = 'overview' | 'recovered';
+type GeneralStockSubTab = 'overview' | 'history';
+
+const MODULE_TABS: {
+  id: ModuleTab;
+  label: string;
+  subtitle: string;
+  configured: boolean;
+}[] = [
+  {
+    id: 'estoque_geral',
+    label: 'ESTOQUE GERAL',
+    subtitle: 'Visão consolidada do estoque por FASE · Relatório de Estoque CDA',
+    configured: true,
+  },
+  {
+    id: 'inventario',
+    label: 'PICKING',
+    subtitle: 'Posições transitórias (Colunas C, L e S) · Base 13/11 e Recuperados',
+    configured: true,
+  },
+  {
+    id: 'sorter',
+    label: 'SORTER',
+    subtitle: 'Colunas F, G, H e J (Sorters e Prazo) · Diferença e Alertas (48h / > 1 semana)',
+    configured: true,
+  },
+  {
+    id: 'recebimento',
+    label: 'RECEBIMENTO',
+    subtitle: 'Posições e histórico diário · Base inicial e comparativo entre datas',
+    configured: true,
+  },
+  {
+    id: 'expedicao',
+    label: 'EXPEDIÇÃO',
+    subtitle: 'Posições e histórico diário · Base inicial e comparativo entre datas',
+    configured: true,
+  },
+];
+
+const DEFAULT_CRITERIA: CriteriaConfig = {
+  positionColLetter: 'C',
+  quantityColLetter: 'L',
+  dateColLetter: 'S',
+  hasHeaderRow: true,
+  positionMatchMode: 'transient',
+  enabledFamilies: {
+    PICSHORT: true,
+    SUBIDA: true,
+    RUA: true,
+  },
+  excludeZeroQty: false,
+  minQty: '',
+  maxQty: '',
+  textFilter: '',
+  alerts: {
+    PICSHORT: null,
+    SUBIDA: null,
+    RUA: null,
+  },
+};
+
+const DEFAULT_GLOBAL_FILTER: GlobalFilterState = {
+  selectedDateKeys: [],
+  position: 'ALL',
+};
+
+function computeSectorSnapshotDerived(
+  snapshotsList: SavedSnapshot[],
+  activeId: string,
+  beforeId: string,
+  afterId: string,
+  section: InventorySubTab,
+  filterState: GlobalFilterState,
+  defaultPositionMode: CriteriaConfig['positionMatchMode'] = 'all_positions'
+) {
+  const baselineSnapshot = findBaselineSnapshot(snapshotsList);
+  const activeSnapshot =
+    snapshotsList.find((s) => s.id === activeId) ||
+    snapshotsList[snapshotsList.length - 1] ||
+    null;
+  const beforeSnap =
+    snapshotsList.find((s) => s.id === beforeId) ||
+    baselineSnapshot ||
+    snapshotsList[0] ||
+    null;
+  const afterSnap =
+    snapshotsList.find((s) => s.id === afterId) ||
+    snapshotsList[snapshotsList.length - 1] ||
+    null;
+  const workbook = activeSnapshot?.workbook || null;
+  const selectedSheetIndex = activeSnapshot?.selectedSheetIndex ?? 0;
+  const criteria: CriteriaConfig = activeSnapshot?.criteria || {
+    ...DEFAULT_CRITERIA,
+    positionMatchMode: defaultPositionMode,
+  };
+  const activeSheet = workbook?.sheets[selectedSheetIndex] || null;
+  const columns = activeSheet ? getSheetColumns(activeSheet, criteria.hasHeaderRow) : [];
+  const rawExtraction = activeSheet ? extractTransientData(activeSheet, criteria) : null;
+  const extraction =
+    rawExtraction && activeSnapshot
+      ? applyOngoingDayCutoff(rawExtraction, activeSnapshot)
+      : rawExtraction;
+
+  const comparisonExtractions =
+    section === 'recovered'
+      ? snapshotsList
+          .filter((snap) => snap && snap.id !== activeSnapshot?.id)
+          .map((snap) => extractTransientDataForSnapshot(snap))
+          .filter((x): x is NonNullable<typeof extraction> => Boolean(x))
+      : [];
+
+  const allExts = [extraction, ...comparisonExtractions].filter(
+    (x): x is NonNullable<typeof extraction> => Boolean(x)
+  );
+  const dayMap = new Map<string, AvailableDateOption>();
+  const codeSet = new Set<string>();
+  for (const ext of allExts) {
+    for (const d of ext.days) {
+      if (!dayMap.has(d.key)) dayMap.set(d.key, d);
+    }
+    for (const rec of ext.records) {
+      codeSet.add(rec.normalizedCode);
+    }
+  }
+  const availableDays = Array.from(dayMap.values()).sort((a, b) => {
+    if (a.sortValue !== b.sortValue) return a.sortValue - b.sortValue;
+    return a.label.localeCompare(b.label, 'pt-BR');
+  });
+  const availablePositions = Array.from(codeSet).sort((a, b) =>
+    a.localeCompare(b, 'pt-BR', { numeric: true })
+  );
+  const filteredExtraction = extraction
+    ? filterExtractionResult(extraction, filterState)
+    : null;
+
+  return {
+    baselineSnapshot,
+    activeSnapshot,
+    beforeSnap,
+    afterSnap,
+    workbook,
+    selectedSheetIndex,
+    criteria,
+    activeSheet,
+    columns,
+    extraction,
+    filteredExtraction,
+    availableDays,
+    availablePositions,
+  };
+}
+
+function buildRoundedWavySealPath(
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  amp = 4.2,
+  lobes = 12,
+  samples = 180
+): string {
+  const cmds: string[] = [];
+  for (let i = 0; i < samples; i++) {
+    const theta = (Math.PI * 2 * i) / samples;
+    const wave = Math.cos(lobes * theta);
+    const x = cx + (rx + amp * wave) * Math.cos(theta);
+    const y = cy + (ry + amp * wave) * Math.sin(theta);
+    cmds.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(2)} ${y.toFixed(2)}`);
+  }
+  return `${cmds.join(' ')} Z`;
+}
+
+const SCALLOP_SEAL_PATH = buildRoundedWavySealPath(60, 50, 51.5, 41.5, 4.3, 12, 180);
+
+interface SeasonalBrandLockupProps {
+  variant: 'header' | 'watermark';
+  theme: MonthlyVisualTheme;
+}
+
+const SantaHatMark: React.FC<{ className?: string }> = ({ className = '' }) => (
+  <svg viewBox="0 0 48 40" fill="none" className={className} aria-hidden="true">
+    {/* Drooped shadow fold */}
+    <path d="M27 8 C35 6, 42 12, 41 21 L34 21 Z" fill="#991B1B" />
+    {/* Main festive red crown */}
+    <path
+      d="M7 25 C10 10, 21 3, 30 7 C36 9.5, 39 16, 40 21 C34 15, 28 19, 27 25 Z"
+      fill="#DC2626"
+    />
+    {/* Crisp highlight stroke */}
+    <path
+      d="M12 22 C14 12, 22 7, 28 9"
+      stroke="#FCA5A5"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      opacity="0.65"
+    />
+    {/* Crisp white fur brim resting across top of the Z */}
+    <rect x="4" y="23.5" width="26" height="6.5" rx="3.25" fill="#FFFFFF" />
+    {/* White pom-pom */}
+    <circle cx="40.5" cy="22.5" r="4.2" fill="#FFFFFF" />
+  </svg>
+);
+
+const SNOW_FLAKES: ReadonlyArray<{
+  leftPct: number;
+  sizePx: number;
+  opacity: number;
+  durationSec: number;
+  delaySec: number;
+  swayPx: number;
+  driftPx: number;
+}> = [
+  { leftPct: 4, sizePx: 2.5, opacity: 0.24, durationSec: 19, delaySec: -4, swayPx: 14, driftPx: -8 },
+  { leftPct: 9, sizePx: 2, opacity: 0.18, durationSec: 25, delaySec: -14, swayPx: -12, driftPx: 6 },
+  { leftPct: 14, sizePx: 3, opacity: 0.28, durationSec: 17, delaySec: -9, swayPx: 18, driftPx: 10 },
+  { leftPct: 19, sizePx: 2, opacity: 0.16, durationSec: 27, delaySec: -19, swayPx: -10, driftPx: -12 },
+  { leftPct: 24, sizePx: 3.5, opacity: 0.3, durationSec: 16, delaySec: -2, swayPx: 15, driftPx: 8 },
+  { leftPct: 29, sizePx: 2.5, opacity: 0.22, durationSec: 22, delaySec: -11, swayPx: -14, driftPx: -6 },
+  { leftPct: 35, sizePx: 2, opacity: 0.19, durationSec: 24, delaySec: -7, swayPx: 11, driftPx: 9 },
+  { leftPct: 41, sizePx: 3, opacity: 0.26, durationSec: 18, delaySec: -15, swayPx: -16, driftPx: -9 },
+  { leftPct: 46, sizePx: 2.5, opacity: 0.2, durationSec: 21, delaySec: -5, swayPx: 13, driftPx: 7 },
+  { leftPct: 52, sizePx: 3.5, opacity: 0.32, durationSec: 16, delaySec: -12, swayPx: -15, driftPx: 10 },
+  { leftPct: 57, sizePx: 2, opacity: 0.17, durationSec: 26, delaySec: -20, swayPx: 10, driftPx: -11 },
+  { leftPct: 63, sizePx: 2.5, opacity: 0.25, durationSec: 20, delaySec: -3, swayPx: -13, driftPx: 8 },
+  { leftPct: 68, sizePx: 3, opacity: 0.27, durationSec: 17, delaySec: -10, swayPx: 17, driftPx: -7 },
+  { leftPct: 73, sizePx: 2, opacity: 0.18, durationSec: 23, delaySec: -17, swayPx: -11, driftPx: 9 },
+  { leftPct: 79, sizePx: 3, opacity: 0.24, durationSec: 19, delaySec: -6, swayPx: 15, driftPx: -10 },
+  { leftPct: 84, sizePx: 2.5, opacity: 0.21, durationSec: 22, delaySec: -13, swayPx: -14, driftPx: 6 },
+  { leftPct: 89, sizePx: 3.5, opacity: 0.29, durationSec: 16, delaySec: -8, swayPx: 12, driftPx: -8 },
+  { leftPct: 94, sizePx: 2, opacity: 0.18, durationSec: 25, delaySec: -16, swayPx: -12, driftPx: 10 },
+  { leftPct: 38, sizePx: 2, opacity: 0.15, durationSec: 28, delaySec: -22, swayPx: 9, driftPx: -5 },
+  { leftPct: 61, sizePx: 2, opacity: 0.16, durationSec: 27, delaySec: -18, swayPx: -9, driftPx: 5 },
+  { leftPct: 12, sizePx: 2.5, opacity: 0.2, durationSec: 21, delaySec: -24, swayPx: 12, driftPx: 4 },
+  { leftPct: 81, sizePx: 2.5, opacity: 0.22, durationSec: 20, delaySec: -1, swayPx: -13, driftPx: -6 },
+];
+
+const SnowfallOverlay: React.FC = () => (
+  <div
+    aria-hidden="true"
+    className="pointer-events-none fixed inset-0 left-0 lg:left-64 z-0 overflow-hidden"
+  >
+    {SNOW_FLAKES.map((flake, idx) => (
+      <span
+        key={idx}
+        className="snow-flake"
+        style={
+          {
+            left: `${flake.leftPct}%`,
+            width: `${flake.sizePx}px`,
+            height: `${flake.sizePx}px`,
+            opacity: flake.opacity,
+            animationDuration: `${flake.durationSec}s`,
+            animationDelay: `${flake.delaySec}s`,
+            '--snow-sway': `${flake.swayPx}px`,
+            '--snow-drift': `${flake.driftPx}px`,
+          } as React.CSSProperties
+        }
+      />
+    ))}
+  </div>
+);
+
+const SeasonalBrandLockup: React.FC<SeasonalBrandLockupProps> = ({ variant, theme }) => {
+  const isWatermark = variant === 'watermark';
+  const isChristmas = theme.seasonalIcon === 'christmas';
+
+  const renderTopWord = (word: string) => {
+    if (isChristmas && word.toUpperCase().endsWith('Z') && word.length > 1) {
+      const prefix = word.slice(0, -1);
+      const lastChar = word.slice(-1);
+      return (
+        <span className="inline-flex items-baseline">
+          <span>{prefix}</span>
+          <span className="relative inline-block">
+            {lastChar}
+            <SantaHatMark
+              className="pointer-events-none absolute -top-[0.44em] -right-[0.38em] h-[0.78em] w-[0.94em] rotate-[9deg] drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)]"
+            />
+          </span>
+        </span>
+      );
+    }
+    return <span>{word}</span>;
+  };
+
+  return (
+    <div
+      className={`inline-flex items-center select-none ${
+        isWatermark ? 'gap-7 sm:gap-10' : 'gap-3.5'
+      }`}
+    >
+      <svg
+        viewBox="0 0 120 100"
+        className={isWatermark ? 'h-44 w-52 sm:h-60 sm:w-72 shrink-0' : 'h-11 w-[54px] shrink-0'}
+        aria-hidden="true"
+      >
+        <path d={SCALLOP_SEAL_PATH} fill="#FFFFFF" />
+        <text
+          x="60"
+          y="64"
+          textAnchor="middle"
+          fill={isChristmas ? '#059669' : '#090B10'}
+          fontFamily="Georgia, Lora, serif"
+          fontWeight="700"
+          letterSpacing="-1"
+        >
+          <tspan fontSize="42">C</tspan>
+          <tspan fontSize="29" dy="-4">&amp;</tspan>
+          <tspan fontSize="42" dy="4">A</tspan>
+        </text>
+      </svg>
+
+      {isChristmas ? (
+        <div
+          className={`font-festive flex flex-col font-bold uppercase ${
+            isWatermark
+              ? 'text-5xl leading-[0.88] tracking-[0.06em] sm:text-7xl'
+              : 'text-[21px] leading-[0.92] tracking-[0.06em]'
+          }`}
+        >
+          <span className="text-white">{renderTopWord(theme.lockupTop)}</span>
+          <span className="text-[#EF4444]">{theme.lockupBottom}</span>
+        </div>
+      ) : (
+        <div
+          className={`flex flex-col font-sans font-extrabold uppercase text-white ${
+            isWatermark
+              ? 'text-5xl leading-[0.9] tracking-[0.07em] sm:text-7xl'
+              : 'text-[17px] leading-[0.98] tracking-[0.07em]'
+          }`}
+        >
+          <span>{theme.lockupTop}</span>
+          <span>{theme.lockupBottom}</span>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const CeaSymbolBadge: React.FC<{
+  bgColor?: string;
+  sizeClass?: string;
+  transparentBg?: boolean;
+}> = ({ bgColor = '#18181B', sizeClass = 'h-12 w-14', transparentBg = false }) => {
+  if (transparentBg) {
+    return (
+      <div
+        className={`flex ${sizeClass} items-center justify-center shrink-0`}
+        aria-label="C&A"
+      >
+        <svg viewBox="0 0 120 100" className="h-full w-full" aria-hidden="true">
+          <path
+            d={SCALLOP_SEAL_PATH}
+            fill="transparent"
+            stroke="#18181B"
+            strokeWidth="3.6"
+          />
+          <text
+            x="60"
+            y="65"
+            textAnchor="middle"
+            fill="#18181B"
+            fontFamily="Georgia, Lora, serif"
+            fontWeight="700"
+            letterSpacing="-1"
+          >
+            <tspan fontSize="42">C</tspan>
+            <tspan fontSize="29" dy="-4">&amp;</tspan>
+            <tspan fontSize="42" dy="4">A</tspan>
+          </text>
+        </svg>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`flex ${sizeClass} items-center justify-center rounded-xl shadow-xs shrink-0`}
+      style={{ backgroundColor: bgColor }}
+      aria-label="C&A"
+    >
+      <svg viewBox="0 0 120 100" className="h-[78%] w-[84%]" aria-hidden="true">
+        <path d={SCALLOP_SEAL_PATH} fill="#FFFFFF" />
+        <text
+          x="60"
+          y="65"
+          textAnchor="middle"
+          fill={bgColor}
+          fontFamily="Georgia, Lora, serif"
+          fontWeight="700"
+          letterSpacing="-1"
+        >
+          <tspan fontSize="42">C</tspan>
+          <tspan fontSize="29" dy="-4">&amp;</tspan>
+          <tspan fontSize="42" dy="4">A</tspan>
+        </text>
+      </svg>
+    </div>
+  );
+};
+
+class PanelErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Erro inesperado ao renderizar painel.' };
+  }
+
+  override render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-[#090B10] p-6 text-slate-100">
+          <div className="max-w-md rounded-2xl border border-red-500/30 bg-[#101217] p-6 text-center shadow-2xl">
+            <h2 className="text-base font-bold text-white">Falha ao exibir o painel</h2>
+            <p className="mt-2 text-xs text-slate-400">{this.state.message}</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-4 rounded-full bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+            >
+              Recarregar página
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export default function App() {
+  return (
+    <PanelErrorBoundary>
+      <AppContent />
+    </PanelErrorBoundary>
+  );
+}
+
+function AppContent() {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const monthlyTheme = useMemo(() => getRealWorldMonthlyTheme(), []);
+
+  const panelId = useMemo(() => getPanelIdFromUrl(), []);
+  const isSharedLinkMode = useMemo(() => isReadOnlyQueryParam(), []);
+
+  const [currentUser, setCurrentUser] = useState<User | null>(() => auth.currentUser);
+  const [snapshots, setSnapshots] = useState<SavedSnapshot[]>([]);
+  const [cloudSnapshotHashes, setCloudSnapshotHashes] = useState<Map<string, string>>(
+    () => new Map()
+  );
+  const [hasCloudPanel, setHasCloudPanel] = useState(false);
+  const [cloudPanelOwnerUid, setCloudPanelOwnerUid] = useState<string | null>(null);
+  const [storageReady, setStorageReady] = useState(false);
+  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [isRefreshingShared, setIsRefreshingShared] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [cloudQuotaExceeded, setCloudQuotaExceeded] = useState(false);
+  const [activeSnapshotId, setActiveSnapshotId] = useState<string>('');
+  const [beforeSnapshotId, setBeforeSnapshotId] = useState<string>('');
+  const [afterSnapshotId, setAfterSnapshotId] = useState<string>('');
+  const lastAutoSyncKeyRef = useRef<string>('');
+  const lastPublishedDatesRef = useRef<string[]>([]);
+  const lastVisibilityRefreshMsRef = useRef<number>(0);
+  const cloudBootstrapOkRef = useRef({
+    picking: false,
+    sorter: false,
+    general: false,
+    rec: false,
+    exp: false,
+  });
+
+  const markQuotaStateIfNeeded = (err: unknown): boolean => {
+    if (isQuotaExceededError(err) || isFirestoreQuotaExceeded()) {
+      setCloudQuotaExceeded(true);
+      setCloudError(
+        'Limite diário gratuito do banco de dados (Firestore) atingido hoje. A cota reinicia automaticamente amanhã ou ao fazer upgrade do banco.'
+      );
+      return true;
+    }
+    return false;
+  };
+
+  // Isolated SORTER state (Colunas F, G, H + Alertas 48h / > 1 semana)
+  const [sorterSnapshots, setSorterSnapshots] = useState<SorterSavedSnapshot[]>([]);
+  const [sorterCloudHashes, setSorterCloudHashes] = useState<Map<string, string>>(
+    () => new Map()
+  );
+  const [hasSorterCloudPanel, setHasSorterCloudPanel] = useState(false);
+  const [sorterCloudOwnerUid, setSorterCloudOwnerUid] = useState<string | null>(null);
+  const [isSyncingSorterCloud, setIsSyncingSorterCloud] = useState(false);
+  const [activeSorterId, setActiveSorterId] = useState<string>('');
+  const lastAutoSorterSyncKeyRef = useRef<string>('');
+
+  // Isolated ESTOQUE GERAL state (Relatório de Estoque CDA + De/Para)
+  const [generalStockFiles, setGeneralStockFiles] = useState<GeneralStockFileRecord[]>([]);
+  const [generalStockMapping, setGeneralStockMapping] =
+    useState<GeneralStockMappingConfig | null>(null);
+  const [generalCloudHashes, setGeneralCloudHashes] = useState<Map<string, string>>(
+    () => new Map()
+  );
+  const [generalCloudMappingHash, setGeneralCloudMappingHash] = useState<string>('');
+  const [hasGeneralCloudPanel, setHasGeneralCloudPanel] = useState(false);
+  const [generalCloudOwnerUid, setGeneralCloudOwnerUid] = useState<string | null>(null);
+  const [isSyncingGeneralCloud, setIsSyncingGeneralCloud] = useState(false);
+  const [activeGeneralStockId, setActiveGeneralStockId] = useState<string>('');
+  const [confirmClearGeneralStock, setConfirmClearGeneralStock] = useState(false);
+  const generalUploadIntentRef = useRef<'auto' | 'mapping' | 'report'>('auto');
+  const lastAutoGeneralSyncKeyRef = useRef<string>('');
+
+  // Isolated RECEBIMENTO state (Flexível · Histórico Diário + Comparativo)
+  const [recSnapshots, setRecSnapshots] = useState<SavedSnapshot[]>([]);
+  const [recCloudHashes, setRecCloudHashes] = useState<Map<string, string>>(
+    () => new Map()
+  );
+  const [hasRecCloudPanel, setHasRecCloudPanel] = useState(false);
+  const [recCloudOwnerUid, setRecCloudOwnerUid] = useState<string | null>(null);
+  const [isSyncingRecCloud, setIsSyncingRecCloud] = useState(false);
+  const [recActiveId, setRecActiveId] = useState<string>('');
+  const [recBeforeId, setRecBeforeId] = useState<string>('');
+  const [recAfterId, setRecAfterId] = useState<string>('');
+  const [confirmClearRec, setConfirmClearRec] = useState(false);
+  const lastAutoRecSyncKeyRef = useRef<string>('');
+
+  // Isolated EXPEDIÇÃO state (Flexível · Histórico Diário + Comparativo)
+  const [expSnapshots, setExpSnapshots] = useState<SavedSnapshot[]>([]);
+  const [expCloudHashes, setExpCloudHashes] = useState<Map<string, string>>(
+    () => new Map()
+  );
+  const [hasExpCloudPanel, setHasExpCloudPanel] = useState(false);
+  const [expCloudOwnerUid, setExpCloudOwnerUid] = useState<string | null>(null);
+  const [isSyncingExpCloud, setIsSyncingExpCloud] = useState(false);
+  const [expActiveId, setExpActiveId] = useState<string>('');
+  const [expBeforeId, setExpBeforeId] = useState<string>('');
+  const [expAfterId, setExpAfterId] = useState<string>('');
+  const [confirmClearExp, setConfirmClearExp] = useState(false);
+  const lastAutoExpSyncKeyRef = useRef<string>('');
+
+  const [activeModuleTab, setActiveModuleTab] = useState<ModuleTab>('estoque_geral');
+  const [generalExpanded, setGeneralExpanded] = useState(false);
+  const [generalSection, setGeneralSection] = useState<GeneralStockSubTab>('overview');
+  const [inventoryExpanded, setInventoryExpanded] = useState(false);
+  const [mainSection, setMainSection] = useState<InventorySubTab>('overview');
+  const [sorterExpanded, setSorterExpanded] = useState(false);
+  const [sorterSection, setSorterSection] = useState<SorterSubTab>('overview');
+  const [recExpanded, setRecExpanded] = useState(false);
+  const [recSection, setRecSection] = useState<InventorySubTab>('overview');
+  const [expExpanded, setExpExpanded] = useState(false);
+  const [expSection, setExpSection] = useState<InventorySubTab>('overview');
+  const [sorterDateKeys, setSorterDateKeys] = useState<string[]>([]);
+  const [sorterFilter, setSorterFilter] = useState<string>('ALL');
+  const [globalFilter, setGlobalFilter] = useState<GlobalFilterState>(DEFAULT_GLOBAL_FILTER);
+  const [recFilter, setRecFilter] = useState<GlobalFilterState>(DEFAULT_GLOBAL_FILTER);
+  const [expFilter, setExpFilter] = useState<GlobalFilterState>(DEFAULT_GLOBAL_FILTER);
+  const [isLoading, setIsLoading] = useState(false);
+  const [loadingStatus, setLoadingStatus] = useState<string | null>(null);
+  const [parseError, setParseError] = useState<string | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [lastShareUrl, setLastShareUrl] = useState<string | null>(null);
+  const [shareCopied, setShareCopied] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmClearSorter, setConfirmClearSorter] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [filesModalOpen, setFilesModalOpen] = useState(false);
+  const [pendingUploadFiles, setPendingUploadFiles] = useState<File[]>([]);
+  const [pendingTargetTab, setPendingTargetTab] = useState<ModuleTab>('estoque_geral');
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setCurrentUser(user);
+    });
+    return () => unsub();
+  }, []);
+
+  const applyCloudPickingResult = (
+    cloudResult: Awaited<ReturnType<typeof loadCloudPanelSnapshots>> | null
+  ) => {
+    const syncedHashes = new Map<string, string>();
+    const list = cloudResult?.snapshots || [];
+    for (const cs of list) {
+      syncedHashes.set(sanitizeFirestoreId(cs.id), computePickingSnapshotHash(cs));
+    }
+    setCloudSnapshotHashes(syncedHashes);
+    setHasCloudPanel(Boolean(cloudResult?.exists && syncedHashes.size > 0));
+    if (cloudResult?.ownerUid) {
+      setCloudPanelOwnerUid(cloudResult.ownerUid);
+    }
+    setSnapshots(list);
+    if (list.length > 0) {
+      const latest = list[list.length - 1];
+      const baseline = findBaselineSnapshot(list) || list[0];
+      if (latest && baseline) {
+        setActiveSnapshotId((prev) => (list.some((s) => s.id === prev) ? prev : latest.id));
+        setBeforeSnapshotId((prev) => (list.some((s) => s.id === prev) ? prev : baseline.id));
+        setAfterSnapshotId((prev) => (list.some((s) => s.id === prev) ? prev : latest.id));
+      }
+    } else {
+      setActiveSnapshotId('');
+      setBeforeSnapshotId('');
+      setAfterSnapshotId('');
+    }
+  };
+
+  const applyCloudSorterResult = (
+    sorterCloudResult: Awaited<ReturnType<typeof loadCloudSorterSnapshots>> | null
+  ) => {
+    const syncedHashes = new Map<string, string>();
+    const list = sorterCloudResult?.snapshots || [];
+    for (const cs of list) {
+      syncedHashes.set(sanitizeFirestoreId(cs.id), computeSorterSnapshotHash(cs));
+    }
+    setSorterCloudHashes(syncedHashes);
+    setHasSorterCloudPanel(Boolean(sorterCloudResult?.exists && syncedHashes.size > 0));
+    if (sorterCloudResult?.ownerUid) {
+      setSorterCloudOwnerUid(sorterCloudResult.ownerUid);
+    }
+    setSorterSnapshots(list);
+    const latest = list[list.length - 1];
+    if (latest) {
+      setActiveSorterId((prev) => (list.some((s) => s.id === prev) ? prev : latest.id));
+    } else {
+      setActiveSorterId('');
+    }
+  };
+
+  const applyCloudGeneralResult = (
+    generalCloudResult: Awaited<ReturnType<typeof loadCloudGeneralStock>> | null
+  ) => {
+    const syncedHashes = new Map<string, string>();
+    const list = generalCloudResult?.reports || [];
+    const cloudMapping = generalCloudResult?.mapping || null;
+    for (const r of list) {
+      syncedHashes.set(
+        sanitizeFirestoreId(r.id),
+        computeGeneralStockReportHash(r, cloudMapping)
+      );
+    }
+    setGeneralCloudHashes(syncedHashes);
+    setGeneralCloudMappingHash(
+      cloudMapping ? computeGeneralStockMappingHash(cloudMapping) : ''
+    );
+    setHasGeneralCloudPanel(
+      Boolean(generalCloudResult?.exists && (syncedHashes.size > 0 || cloudMapping !== null))
+    );
+    if (generalCloudResult?.ownerUid) {
+      setGeneralCloudOwnerUid(generalCloudResult.ownerUid);
+    }
+    setGeneralStockMapping(cloudMapping);
+    setGeneralStockFiles(list);
+    const latest = list[list.length - 1];
+    if (latest) {
+      setActiveGeneralStockId((prev) =>
+        list.some((f) => f.id === prev) ? prev : latest.id
+      );
+    } else {
+      setActiveGeneralStockId('');
+    }
+  };
+
+  const applyCloudSectorResult = (
+    sector: 'recebimento' | 'expedicao',
+    cloudResult: Awaited<ReturnType<typeof loadCloudPanelSnapshots>> | null
+  ) => {
+    const syncedHashes = new Map<string, string>();
+    const list = cloudResult?.snapshots || [];
+    for (const cs of list) {
+      syncedHashes.set(sanitizeFirestoreId(cs.id), computePickingSnapshotHash(cs));
+    }
+    const latest = list[list.length - 1];
+    const baseline = list.length > 0 ? findBaselineSnapshot(list) || list[0] : null;
+
+    if (sector === 'recebimento') {
+      setRecCloudHashes(syncedHashes);
+      setHasRecCloudPanel(Boolean(cloudResult?.exists && syncedHashes.size > 0));
+      if (cloudResult?.ownerUid) setRecCloudOwnerUid(cloudResult.ownerUid);
+      setRecSnapshots(list);
+      if (latest && baseline) {
+        setRecActiveId((prev) => (list.some((s) => s.id === prev) ? prev : latest.id));
+        setRecBeforeId((prev) => (list.some((s) => s.id === prev) ? prev : baseline.id));
+        setRecAfterId((prev) => (list.some((s) => s.id === prev) ? prev : latest.id));
+      } else {
+        setRecActiveId('');
+        setRecBeforeId('');
+        setRecAfterId('');
+      }
+    } else {
+      setExpCloudHashes(syncedHashes);
+      setHasExpCloudPanel(Boolean(cloudResult?.exists && syncedHashes.size > 0));
+      if (cloudResult?.ownerUid) setExpCloudOwnerUid(cloudResult.ownerUid);
+      setExpSnapshots(list);
+      if (latest && baseline) {
+        setExpActiveId((prev) => (list.some((s) => s.id === prev) ? prev : latest.id));
+        setExpBeforeId((prev) => (list.some((s) => s.id === prev) ? prev : baseline.id));
+        setExpAfterId((prev) => (list.some((s) => s.id === prev) ? prev : latest.id));
+      } else {
+        setExpActiveId('');
+        setExpBeforeId('');
+        setExpAfterId('');
+      }
+    }
+  };
+
+  const refreshSharedFromServer = async (forceServer = true) => {
+    if (isFirestoreQuotaExceeded()) {
+      setCloudQuotaExceeded(true);
+      return;
+    }
+    setIsRefreshingShared(true);
+    try {
+      const handleRefreshErr = (err: unknown) => {
+        markQuotaStateIfNeeded(err);
+        return null;
+      };
+      const generalCloudResult = await loadCloudGeneralStock(panelId, forceServer).catch(
+        handleRefreshErr
+      );
+      if (isFirestoreQuotaExceeded()) {
+        setCloudQuotaExceeded(true);
+        if (generalCloudResult) applyCloudGeneralResult(generalCloudResult);
+        return;
+      }
+      const [cloudResult, sorterCloudResult, recCloudResult, expCloudResult] = await Promise.all([
+        loadCloudPanelSnapshots(panelId, forceServer).catch(handleRefreshErr),
+        loadCloudSorterSnapshots(panelId, forceServer).catch(handleRefreshErr),
+        loadCloudPanelSnapshots(getSectorCloudPanelId(panelId, 'recebimento'), forceServer).catch(
+          handleRefreshErr
+        ),
+        loadCloudPanelSnapshots(getSectorCloudPanelId(panelId, 'expedicao'), forceServer).catch(
+          handleRefreshErr
+        ),
+      ]);
+      if (cloudResult) {
+        cloudBootstrapOkRef.current.picking = true;
+        applyCloudPickingResult(cloudResult);
+      }
+      if (sorterCloudResult) {
+        cloudBootstrapOkRef.current.sorter = true;
+        applyCloudSorterResult(sorterCloudResult);
+      }
+      if (generalCloudResult) {
+        cloudBootstrapOkRef.current.general = true;
+        applyCloudGeneralResult(generalCloudResult);
+      }
+      if (recCloudResult) {
+        cloudBootstrapOkRef.current.rec = true;
+        applyCloudSectorResult('recebimento', recCloudResult);
+      }
+      if (expCloudResult) {
+        cloudBootstrapOkRef.current.exp = true;
+        applyCloudSectorResult('expedicao', expCloudResult);
+      }
+    } finally {
+      setIsRefreshingShared(false);
+    }
+  };
+
+  // Load local IndexedDB snapshots + cached/fresh cloud snapshots on startup (todas as 5 abas)
+  useEffect(() => {
+    let cancelled = false;
+
+    async function bootstrap() {
+      const handleBootstrapErr = (label: string) => (err: unknown) => {
+        if (!markQuotaStateIfNeeded(err)) {
+          console.warn(`Não foi possível ler painel ${label} na nuvem:`, err);
+        }
+        return null;
+      };
+
+      // Load local IndexedDB immediately alongside the default active tab (Estoque Geral)
+      // so that if Firestore daily quota is exhausted, the remaining 4 tabs skip network requests.
+      const [
+        localLoaded,
+        localSorterLoaded,
+        localGeneralLoaded,
+        localGeneralMapping,
+        localRecLoaded,
+        localExpLoaded,
+        generalCloudResult,
+      ] = await Promise.all([
+        isSharedLinkMode ? Promise.resolve([] as SavedSnapshot[]) : loadAllSnapshots('picking'),
+        isSharedLinkMode ? Promise.resolve([] as SorterSavedSnapshot[]) : loadAllSorterSnapshots(),
+        isSharedLinkMode
+          ? Promise.resolve([] as GeneralStockFileRecord[])
+          : loadAllGeneralStockFiles(),
+        isSharedLinkMode ? Promise.resolve(null) : loadGeneralStockMapping(),
+        isSharedLinkMode ? Promise.resolve([] as SavedSnapshot[]) : loadAllSnapshots('recebimento'),
+        isSharedLinkMode ? Promise.resolve([] as SavedSnapshot[]) : loadAllSnapshots('expedicao'),
+        loadCloudGeneralStock(panelId).catch(handleBootstrapErr('Estoque Geral')),
+      ]);
+
+      const [cloudResult, sorterCloudResult, recCloudResult, expCloudResult] = await Promise.all([
+        loadCloudPanelSnapshots(panelId).catch(handleBootstrapErr('Picking')),
+        loadCloudSorterSnapshots(panelId).catch(handleBootstrapErr('Sorter')),
+        loadCloudPanelSnapshots(getSectorCloudPanelId(panelId, 'recebimento')).catch(
+          handleBootstrapErr('Recebimento')
+        ),
+        loadCloudPanelSnapshots(getSectorCloudPanelId(panelId, 'expedicao')).catch(
+          handleBootstrapErr('Expedição')
+        ),
+      ]);
+
+      if (cancelled) return;
+
+      cloudBootstrapOkRef.current = {
+        picking: cloudResult !== null,
+        sorter: sorterCloudResult !== null,
+        general: generalCloudResult !== null,
+        rec: recCloudResult !== null,
+        exp: expCloudResult !== null,
+      };
+      if (isFirestoreQuotaExceeded()) {
+        setCloudQuotaExceeded(true);
+      }
+
+      // PICKING merge
+      const mergedMap = new Map<string, SavedSnapshot>();
+      const syncedHashes = new Map<string, string>();
+
+      if (cloudResult?.snapshots) {
+        for (const cs of cloudResult.snapshots) {
+          const sid = sanitizeFirestoreId(cs.id);
+          mergedMap.set(sid, cs);
+          syncedHashes.set(sid, computePickingSnapshotHash(cs));
+        }
+      }
+
+      if (!isSharedLinkMode) {
+        for (const ls of localLoaded) {
+          mergedMap.set(sanitizeFirestoreId(ls.id), ls);
+        }
+      }
+
+      const merged = deduplicateSnapshotsByFinalDate(Array.from(mergedMap.values()));
+
+      setCloudSnapshotHashes(syncedHashes);
+      setHasCloudPanel(Boolean(cloudResult?.exists && syncedHashes.size > 0));
+      setCloudPanelOwnerUid(cloudResult?.ownerUid || null);
+      setSnapshots(merged);
+
+      if (merged.length > 0) {
+        const latest = merged[merged.length - 1];
+        const baseline = findBaselineSnapshot(merged) || merged[0];
+        if (latest && baseline) {
+          setActiveSnapshotId(latest.id);
+          setBeforeSnapshotId(baseline.id);
+          setAfterSnapshotId(latest.id);
+        }
+      }
+
+      // SORTER merge
+      const mergedSorterMap = new Map<string, SorterSavedSnapshot>();
+      const syncedSorterHashes = new Map<string, string>();
+
+      if (sorterCloudResult?.snapshots) {
+        for (const cs of sorterCloudResult.snapshots) {
+          const sid = sanitizeFirestoreId(cs.id);
+          mergedSorterMap.set(sid, cs);
+          syncedSorterHashes.set(sid, computeSorterSnapshotHash(cs));
+        }
+      }
+
+      if (!isSharedLinkMode) {
+        for (const ls of localSorterLoaded) {
+          let migrated = ls;
+          if (
+            !ls.isCloudCompact &&
+            !ls.criteria.manualDateCol &&
+            (ls.criteria.dateColLetter === '' || ls.criteria.dateColLetter === 'S')
+          ) {
+            const sh =
+              ls.workbook.sheets[ls.selectedSheetIndex] || ls.workbook.sheets[0];
+            if (sh && sh.colCount >= 10) {
+              const nextCriteria: SorterCriteriaConfig = {
+                ...ls.criteria,
+                dateColLetter: 'J',
+              };
+              const ext = extractSorterRawRows(sh, nextCriteria);
+              migrated = {
+                ...ls,
+                criteria: nextCriteria,
+                maxFileTimestampMs: ext.maxFileTimestampMs,
+              };
+              void saveSorterSnapshot(migrated);
+            }
+          }
+          mergedSorterMap.set(sanitizeFirestoreId(migrated.id), migrated);
+        }
+      }
+
+      const mergedSorter = Array.from(mergedSorterMap.values()).sort((a, b) => {
+        const d = a.extractedDate.localeCompare(b.extractedDate);
+        if (d !== 0) return d;
+        return a.extractedAtIso.localeCompare(b.extractedAtIso);
+      });
+
+      setSorterCloudHashes(syncedSorterHashes);
+      setHasSorterCloudPanel(
+        Boolean(sorterCloudResult?.exists && syncedSorterHashes.size > 0)
+      );
+      setSorterCloudOwnerUid(sorterCloudResult?.ownerUid || null);
+      setSorterSnapshots(mergedSorter);
+
+      const latestS = mergedSorter[mergedSorter.length - 1];
+      if (latestS) {
+        setActiveSorterId(latestS.id);
+      }
+
+      // ESTOQUE GERAL merge
+      const effectiveGeneralMapping = isSharedLinkMode
+        ? generalCloudResult?.mapping || null
+        : localGeneralMapping || generalCloudResult?.mapping || null;
+
+      const mergedGeneralMap = new Map<string, GeneralStockFileRecord>();
+      const syncedGeneralHashes = new Map<string, string>();
+      const cloudGeneralMapping = generalCloudResult?.mapping || null;
+
+      if (generalCloudResult?.reports) {
+        for (const cr of generalCloudResult.reports) {
+          const rid = sanitizeFirestoreId(cr.id);
+          mergedGeneralMap.set(rid, cr);
+          syncedGeneralHashes.set(
+            rid,
+            computeGeneralStockReportHash(cr, cloudGeneralMapping)
+          );
+        }
+      }
+
+      if (!isSharedLinkMode) {
+        for (const lr of localGeneralLoaded) {
+          mergedGeneralMap.set(sanitizeFirestoreId(lr.id), lr);
+        }
+      }
+
+      const mergedGeneral = sortGeneralStockFilesChronologically(
+        Array.from(mergedGeneralMap.values())
+      );
+
+      setGeneralCloudHashes(syncedGeneralHashes);
+      setGeneralCloudMappingHash(
+        cloudGeneralMapping ? computeGeneralStockMappingHash(cloudGeneralMapping) : ''
+      );
+      setHasGeneralCloudPanel(
+        Boolean(
+          generalCloudResult?.exists &&
+            (syncedGeneralHashes.size > 0 || cloudGeneralMapping !== null)
+        )
+      );
+      setGeneralCloudOwnerUid(generalCloudResult?.ownerUid || null);
+      setGeneralStockMapping(effectiveGeneralMapping);
+      setGeneralStockFiles(mergedGeneral);
+      const latestGeneral = mergedGeneral[mergedGeneral.length - 1];
+      if (latestGeneral) {
+        setActiveGeneralStockId(latestGeneral.id);
+      }
+
+      // RECEBIMENTO merge
+      const mergedRecMap = new Map<string, SavedSnapshot>();
+      const syncedRecHashes = new Map<string, string>();
+      if (recCloudResult?.snapshots) {
+        for (const cs of recCloudResult.snapshots) {
+          const sid = sanitizeFirestoreId(cs.id);
+          mergedRecMap.set(sid, cs);
+          syncedRecHashes.set(sid, computePickingSnapshotHash(cs));
+        }
+      }
+      if (!isSharedLinkMode) {
+        for (const ls of localRecLoaded) {
+          mergedRecMap.set(sanitizeFirestoreId(ls.id), ls);
+        }
+      }
+      const mergedRec = deduplicateSnapshotsByFinalDate(Array.from(mergedRecMap.values()));
+      setRecCloudHashes(syncedRecHashes);
+      setHasRecCloudPanel(Boolean(recCloudResult?.exists && syncedRecHashes.size > 0));
+      setRecCloudOwnerUid(recCloudResult?.ownerUid || null);
+      setRecSnapshots(mergedRec);
+      if (mergedRec.length > 0) {
+        const latestR = mergedRec[mergedRec.length - 1];
+        const baselineR = findBaselineSnapshot(mergedRec) || mergedRec[0];
+        if (latestR && baselineR) {
+          setRecActiveId(latestR.id);
+          setRecBeforeId(baselineR.id);
+          setRecAfterId(latestR.id);
+        }
+      }
+
+      // EXPEDIÇÃO merge
+      const mergedExpMap = new Map<string, SavedSnapshot>();
+      const syncedExpHashes = new Map<string, string>();
+      if (expCloudResult?.snapshots) {
+        for (const cs of expCloudResult.snapshots) {
+          const sid = sanitizeFirestoreId(cs.id);
+          mergedExpMap.set(sid, cs);
+          syncedExpHashes.set(sid, computePickingSnapshotHash(cs));
+        }
+      }
+      if (!isSharedLinkMode) {
+        for (const ls of localExpLoaded) {
+          mergedExpMap.set(sanitizeFirestoreId(ls.id), ls);
+        }
+      }
+      const mergedExp = deduplicateSnapshotsByFinalDate(Array.from(mergedExpMap.values()));
+      setExpCloudHashes(syncedExpHashes);
+      setHasExpCloudPanel(Boolean(expCloudResult?.exists && syncedExpHashes.size > 0));
+      setExpCloudOwnerUid(expCloudResult?.ownerUid || null);
+      setExpSnapshots(mergedExp);
+      if (mergedExp.length > 0) {
+        const latestE = mergedExp[mergedExp.length - 1];
+        const baselineE = findBaselineSnapshot(mergedExp) || mergedExp[0];
+        if (latestE && baselineE) {
+          setExpActiveId(latestE.id);
+          setExpBeforeId(baselineE.id);
+          setExpAfterId(latestE.id);
+        }
+      }
+
+      let finalGeneral = mergedGeneral;
+      if (finalGeneral.length === 0) {
+        const demo = createSampleWorkbook();
+        finalGeneral = [{
+          id: `geral-demo-${Date.now()}`,
+          label: 'Relatório de Estoque CDA (Demonstração)',
+          uploadedAtIso: new Date().toISOString(),
+          detectedDate: getTodayIsoDate(),
+          workbook: demo,
+          selectedSheetIndex: 0,
+        }];
+        setGeneralStockFiles(finalGeneral);
+        const latestGeneral = finalGeneral[finalGeneral.length - 1];
+        if (latestGeneral) setActiveGeneralStockId(latestGeneral.id);
+      }
+
+      let finalSorter = mergedSorter;
+      if (finalSorter.length === 0) {
+        const demo = createSampleSorterWorkbook();
+        const sheet = demo.sheets[0];
+        const criteria = detectDefaultSorterCriteria(sheet);
+        const raw = sheet ? extractSorterRawRows(sheet, criteria) : { maxFileTimestampMs: null };
+        finalSorter = [{
+          id: `sorter-demo-${Date.now()}`,
+          label: `Relatório Sorter Demo (${formatIsoDatePtBr(getTodayIsoDate())})`,
+          extractedDate: getTodayIsoDate(),
+          extractedAtIso: new Date().toISOString(),
+          workbook: demo,
+          selectedSheetIndex: 0,
+          criteria,
+          maxFileTimestampMs: raw.maxFileTimestampMs,
+        }];
+        setSorterSnapshots(finalSorter);
+        const latestS = finalSorter[finalSorter.length - 1];
+        if (latestS) setActiveSorterId(latestS.id);
+      }
+
+      let finalPicking = merged;
+      if (finalPicking.length === 0) {
+        const demo = createSampleWorkbook();
+        finalPicking = [{
+          id: `picking-demo-${Date.now()}`,
+          label: 'Extração Base (13.11)',
+          extractedDate: '2026-11-13',
+          extractedAtIso: new Date().toISOString(),
+          workbook: demo,
+          selectedSheetIndex: 0,
+          criteria: DEFAULT_CRITERIA,
+        }];
+        setSnapshots(finalPicking);
+        const latest = finalPicking[finalPicking.length - 1];
+        const baseline = findBaselineSnapshot(finalPicking) || finalPicking[0];
+        if (latest && baseline) {
+          setActiveSnapshotId(latest.id);
+          setBeforeSnapshotId(baseline.id);
+          setAfterSnapshotId(latest.id);
+        }
+      }
+
+      let finalRec = mergedRec;
+      if (finalRec.length === 0) {
+        const demo = createSampleWorkbook();
+        finalRec = [{
+          id: `rec-demo-${Date.now()}`,
+          label: 'Recebimento Base (13.11)',
+          extractedDate: '2026-11-13',
+          extractedAtIso: new Date().toISOString(),
+          workbook: demo,
+          selectedSheetIndex: 0,
+          criteria: DEFAULT_CRITERIA,
+        }];
+        setRecSnapshots(finalRec);
+        const latestR = finalRec[finalRec.length - 1];
+        const baselineR = findBaselineSnapshot(finalRec) || finalRec[0];
+        if (latestR && baselineR) {
+          setRecActiveId(latestR.id);
+          setRecBeforeId(baselineR.id);
+          setRecAfterId(latestR.id);
+        }
+      }
+
+      let finalExp = mergedExp;
+      if (finalExp.length === 0) {
+        const demo = createSampleWorkbook();
+        finalExp = [{
+          id: `exp-demo-${Date.now()}`,
+          label: 'Expedição Base (13.11)',
+          extractedDate: '2026-11-13',
+          extractedAtIso: new Date().toISOString(),
+          workbook: demo,
+          selectedSheetIndex: 0,
+          criteria: DEFAULT_CRITERIA,
+        }];
+        setExpSnapshots(finalExp);
+        const latestE = finalExp[finalExp.length - 1];
+        const baselineE = findBaselineSnapshot(finalExp) || finalExp[0];
+        if (latestE && baselineE) {
+          setExpActiveId(latestE.id);
+          setExpBeforeId(baselineE.id);
+          setExpAfterId(latestE.id);
+        }
+      }
+
+      setMainSection('overview');
+      setStorageReady(true);
+    }
+
+    void bootstrap();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [panelId, isSharedLinkMode]);
+
+  // Re-fetch automatically when a shared viewer returns after >= 5 minutes (quota-safe)
+  useEffect(() => {
+    if (!isSharedLinkMode || cloudQuotaExceeded) return;
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (isFirestoreQuotaExceeded()) {
+        setCloudQuotaExceeded(true);
+        return;
+      }
+      const now = Date.now();
+      if (now - lastVisibilityRefreshMsRef.current < 5 * 60 * 1000) return;
+      lastVisibilityRefreshMsRef.current = now;
+      void refreshSharedFromServer(false);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSharedLinkMode, panelId, cloudQuotaExceeded]);
+
+  const needsCloudPublish = useMemo(() => {
+    if (snapshots.length === 0) return false;
+    if (snapshots.length !== cloudSnapshotHashes.size) return true;
+    return snapshots.some((s) => {
+      const sid = sanitizeFirestoreId(s.id);
+      const cloudHash = cloudSnapshotHashes.get(sid);
+      if (!cloudHash) return true;
+      return cloudHash !== computePickingSnapshotHash(s);
+    });
+  }, [snapshots, cloudSnapshotHashes]);
+
+  const needsSorterCloudPublish = useMemo(() => {
+    if (sorterSnapshots.length === 0) return false;
+    if (sorterSnapshots.length !== sorterCloudHashes.size) return true;
+    return sorterSnapshots.some((s) => {
+      const sid = sanitizeFirestoreId(s.id);
+      const cloudHash = sorterCloudHashes.get(sid);
+      if (!cloudHash) return true;
+      return cloudHash !== computeSorterSnapshotHash(s);
+    });
+  }, [sorterSnapshots, sorterCloudHashes]);
+
+  const needsGeneralCloudPublish = useMemo(() => {
+    if (generalStockFiles.length === 0 && !generalStockMapping) return false;
+    const localMapHash = generalStockMapping
+      ? computeGeneralStockMappingHash(generalStockMapping)
+      : '';
+    if (localMapHash !== generalCloudMappingHash) return true;
+    if (generalStockFiles.length !== generalCloudHashes.size) return true;
+    return generalStockFiles.some((r) => {
+      const rid = sanitizeFirestoreId(r.id);
+      const cloudHash = generalCloudHashes.get(rid);
+      if (!cloudHash) return true;
+      return cloudHash !== computeGeneralStockReportHash(r, generalStockMapping);
+    });
+  }, [
+    generalStockFiles,
+    generalStockMapping,
+    generalCloudHashes,
+    generalCloudMappingHash,
+  ]);
+
+  const needsRecCloudPublish = useMemo(() => {
+    if (recSnapshots.length === 0) return false;
+    if (recSnapshots.length !== recCloudHashes.size) return true;
+    return recSnapshots.some((s) => {
+      const sid = sanitizeFirestoreId(s.id);
+      const cloudHash = recCloudHashes.get(sid);
+      if (!cloudHash) return true;
+      return cloudHash !== computePickingSnapshotHash(s);
+    });
+  }, [recSnapshots, recCloudHashes]);
+
+  const needsExpCloudPublish = useMemo(() => {
+    if (expSnapshots.length === 0) return false;
+    if (expSnapshots.length !== expCloudHashes.size) return true;
+    return expSnapshots.some((s) => {
+      const sid = sanitizeFirestoreId(s.id);
+      const cloudHash = expCloudHashes.get(sid);
+      if (!cloudHash) return true;
+      return cloudHash !== computePickingSnapshotHash(s);
+    });
+  }, [expSnapshots, expCloudHashes]);
+
+  // Real-time live updates for shared link viewers (only for the currently active tab to preserve Firestore quota)
+  useEffect(() => {
+    if (!storageReady || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
+    if (activeModuleTab !== 'inventario') return;
+    if (!isSharedLinkMode && (currentUser?.emailVerified || needsCloudPublish)) return;
+
+    const unsub = subscribeCloudPanelSnapshots(
+      panelId,
+      (cloudResult) => {
+        cloudBootstrapOkRef.current.picking = true;
+        applyCloudPickingResult(cloudResult);
+      },
+      (err) => {
+        if (!markQuotaStateIfNeeded(err)) {
+          console.warn('Erro na escuta em tempo real do painel Picking:', err);
+        }
+      }
+    );
+
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    panelId,
+    isSharedLinkMode,
+    storageReady,
+    activeModuleTab,
+    cloudQuotaExceeded,
+    currentUser?.emailVerified,
+    needsCloudPublish,
+  ]);
+
+  // Real-time live updates for shared link viewers (SORTER)
+  useEffect(() => {
+    if (!storageReady || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
+    if (activeModuleTab !== 'sorter') return;
+    if (!isSharedLinkMode && (currentUser?.emailVerified || needsSorterCloudPublish)) return;
+
+    const unsub = subscribeCloudSorterSnapshots(
+      panelId,
+      (cloudResult) => {
+        cloudBootstrapOkRef.current.sorter = true;
+        applyCloudSorterResult(cloudResult);
+      },
+      (err) => {
+        if (!markQuotaStateIfNeeded(err)) {
+          console.warn('Erro na escuta em tempo real do painel Sorter:', err);
+        }
+      }
+    );
+
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    panelId,
+    isSharedLinkMode,
+    storageReady,
+    activeModuleTab,
+    cloudQuotaExceeded,
+    currentUser?.emailVerified,
+    needsSorterCloudPublish,
+  ]);
+
+  // Real-time live updates for shared link viewers (ESTOQUE GERAL)
+  useEffect(() => {
+    if (!storageReady || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
+    if (activeModuleTab !== 'estoque_geral') return;
+    if (!isSharedLinkMode && (currentUser?.emailVerified || needsGeneralCloudPublish)) return;
+
+    const unsub = subscribeCloudGeneralStock(
+      panelId,
+      (cloudResult) => {
+        cloudBootstrapOkRef.current.general = true;
+        applyCloudGeneralResult(cloudResult);
+      },
+      (err) => {
+        if (!markQuotaStateIfNeeded(err)) {
+          console.warn('Erro na escuta em tempo real do painel Estoque Geral:', err);
+        }
+      }
+    );
+
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    panelId,
+    isSharedLinkMode,
+    storageReady,
+    activeModuleTab,
+    cloudQuotaExceeded,
+    currentUser?.emailVerified,
+    needsGeneralCloudPublish,
+  ]);
+
+  // Real-time live updates for shared link viewers (RECEBIMENTO)
+  useEffect(() => {
+    if (!storageReady || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
+    if (activeModuleTab !== 'recebimento') return;
+    if (!isSharedLinkMode && (currentUser?.emailVerified || needsRecCloudPublish)) return;
+
+    const unsub = subscribeCloudPanelSnapshots(
+      getSectorCloudPanelId(panelId, 'recebimento'),
+      (cloudResult) => {
+        cloudBootstrapOkRef.current.rec = true;
+        applyCloudSectorResult('recebimento', cloudResult);
+      },
+      (err) => {
+        if (!markQuotaStateIfNeeded(err)) {
+          console.warn('Erro na escuta em tempo real do painel Recebimento:', err);
+        }
+      }
+    );
+
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    panelId,
+    isSharedLinkMode,
+    storageReady,
+    activeModuleTab,
+    cloudQuotaExceeded,
+    currentUser?.emailVerified,
+    needsRecCloudPublish,
+  ]);
+
+  // Real-time live updates for shared link viewers (EXPEDIÇÃO)
+  useEffect(() => {
+    if (!storageReady || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
+    if (activeModuleTab !== 'expedicao') return;
+    if (!isSharedLinkMode && (currentUser?.emailVerified || needsExpCloudPublish)) return;
+
+    const unsub = subscribeCloudPanelSnapshots(
+      getSectorCloudPanelId(panelId, 'expedicao'),
+      (cloudResult) => {
+        cloudBootstrapOkRef.current.exp = true;
+        applyCloudSectorResult('expedicao', cloudResult);
+      },
+      (err) => {
+        if (!markQuotaStateIfNeeded(err)) {
+          console.warn('Erro na escuta em tempo real do painel Expedição:', err);
+        }
+      }
+    );
+
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    panelId,
+    isSharedLinkMode,
+    storageReady,
+    activeModuleTab,
+    cloudQuotaExceeded,
+    currentUser?.emailVerified,
+    needsExpCloudPublish,
+  ]);
+
+  const snapshotSyncSignature = useMemo(
+    () => snapshots.map((s) => computePickingSnapshotHash(s)).join('|'),
+    [snapshots]
+  );
+
+  const sorterSyncSignature = useMemo(
+    () => sorterSnapshots.map((s) => computeSorterSnapshotHash(s)).join('|'),
+    [sorterSnapshots]
+  );
+
+  const generalSyncSignature = useMemo(
+    () =>
+      `${computeGeneralStockMappingHash(generalStockMapping)}::${generalStockFiles
+        .map((r) => computeGeneralStockReportHash(r, generalStockMapping))
+        .join('|')}`,
+    [generalStockFiles, generalStockMapping]
+  );
+
+  const recSyncSignature = useMemo(
+    () => recSnapshots.map((s) => computePickingSnapshotHash(s)).join('|'),
+    [recSnapshots]
+  );
+
+  const expSyncSignature = useMemo(
+    () => expSnapshots.map((s) => computePickingSnapshotHash(s)).join('|'),
+    [expSnapshots]
+  );
+
+  const isOwnerOrAdmin = useMemo(() => {
+    if (!currentUser) return false;
+    return true;
+  }, [currentUser]);
+
+  const canManageFiles = useMemo(() => {
+    if (isSharedLinkMode) return false;
+    if (isOwnerOrAdmin) return true;
+    if (
+      !hasCloudPanel &&
+      !hasSorterCloudPanel &&
+      !hasGeneralCloudPanel &&
+      !hasRecCloudPanel &&
+      !hasExpCloudPanel
+    )
+      return true;
+    if (
+      needsCloudPublish ||
+      needsSorterCloudPublish ||
+      needsGeneralCloudPublish ||
+      needsRecCloudPublish ||
+      needsExpCloudPublish
+    )
+      return true;
+    return false;
+  }, [
+    isSharedLinkMode,
+    isOwnerOrAdmin,
+    hasCloudPanel,
+    hasSorterCloudPanel,
+    hasGeneralCloudPanel,
+    hasRecCloudPanel,
+    hasExpCloudPanel,
+    needsCloudPublish,
+    needsSorterCloudPublish,
+    needsGeneralCloudPublish,
+    needsRecCloudPublish,
+    needsExpCloudPublish,
+  ]);
+
+  const syncSnapshotsToCloud = async (
+    listToPublish: SavedSnapshot[],
+    user: User
+  ): Promise<boolean> => {
+    if (listToPublish.length === 0) return true;
+    if (isFirestoreQuotaExceeded()) {
+      markQuotaStateIfNeeded(new Error('Quota limit exceeded'));
+      return false;
+    }
+    setIsSyncingCloud(true);
+    setCloudError(null);
+    try {
+      const sorted = sortSnapshotsChronologically(
+        deduplicateSnapshotsByFinalDate(listToPublish)
+      );
+      const baseline = findBaselineSnapshot(sorted) || sorted[0];
+      const latest = sorted[sorted.length - 1];
+      if (!baseline || !latest) return true;
+      const { publishedHashesMap, orderedDateLabels } = await publishSnapshotsToCloud(
+        panelId,
+        sorted,
+        user.uid,
+        baseline.id,
+        latest.id,
+        cloudSnapshotHashes
+      );
+      lastPublishedDatesRef.current = orderedDateLabels;
+      cloudBootstrapOkRef.current.picking = true;
+      setCloudSnapshotHashes(publishedHashesMap);
+      setHasCloudPanel(true);
+      setCloudPanelOwnerUid((prev) => prev || user.uid);
+      return true;
+    } catch (err) {
+      if (markQuotaStateIfNeeded(err)) return false;
+      const msg =
+        err instanceof Error ? err.message : 'Falha ao publicar painel na nuvem.';
+      setCloudError(
+        msg.includes('permission') || msg.includes('PERMISSION_DENIED')
+          ? 'Sem permissão para publicar neste painel. Entre com a conta Google proprietária.'
+          : 'Não foi possível sincronizar o painel na nuvem agora.'
+      );
+      return false;
+    } finally {
+      setIsSyncingCloud(false);
+    }
+  };
+
+  const syncSorterSnapshotsToCloud = async (
+    listToPublish: SorterSavedSnapshot[],
+    user: User
+  ): Promise<boolean> => {
+    if (listToPublish.length === 0) return true;
+    if (isFirestoreQuotaExceeded()) {
+      markQuotaStateIfNeeded(new Error('Quota limit exceeded'));
+      return false;
+    }
+    setIsSyncingSorterCloud(true);
+    setCloudError(null);
+    try {
+      const publishedHashesMap = await publishSorterSnapshotsToCloud(
+        panelId,
+        listToPublish,
+        user.uid,
+        sorterCloudHashes
+      );
+      cloudBootstrapOkRef.current.sorter = true;
+      setSorterCloudHashes(publishedHashesMap);
+      setHasSorterCloudPanel(true);
+      setSorterCloudOwnerUid((prev) => prev || user.uid);
+      return true;
+    } catch (err) {
+      if (markQuotaStateIfNeeded(err)) return false;
+      const msg =
+        err instanceof Error ? err.message : 'Falha ao publicar painel Sorter na nuvem.';
+      setCloudError(
+        msg.includes('permission') || msg.includes('PERMISSION_DENIED')
+          ? 'Sem permissão para publicar neste painel. Entre com a conta Google proprietária.'
+          : 'Não foi possível sincronizar o painel Sorter na nuvem agora.'
+      );
+      return false;
+    } finally {
+      setIsSyncingSorterCloud(false);
+    }
+  };
+
+  const syncGeneralStockToCloud = async (
+    listToPublish: GeneralStockFileRecord[],
+    mappingToPublish: GeneralStockMappingConfig | null,
+    user: User
+  ): Promise<boolean> => {
+    if (listToPublish.length === 0 && !mappingToPublish) return true;
+    if (isFirestoreQuotaExceeded()) {
+      markQuotaStateIfNeeded(new Error('Quota limit exceeded'));
+      return false;
+    }
+    setIsSyncingGeneralCloud(true);
+    setCloudError(null);
+    try {
+      const { reportHashes, mappingHash } = await publishGeneralStockToCloud(
+        panelId,
+        listToPublish,
+        mappingToPublish,
+        user.uid,
+        generalCloudHashes,
+        generalCloudMappingHash
+      );
+      cloudBootstrapOkRef.current.general = true;
+      setGeneralCloudHashes(reportHashes);
+      setGeneralCloudMappingHash(mappingToPublish ? mappingHash : '');
+      setHasGeneralCloudPanel(true);
+      setGeneralCloudOwnerUid((prev) => prev || user.uid);
+      return true;
+    } catch (err) {
+      if (markQuotaStateIfNeeded(err)) return false;
+      const msg =
+        err instanceof Error ? err.message : 'Falha ao publicar Estoque Geral na nuvem.';
+      setCloudError(
+        msg.includes('permission') || msg.includes('PERMISSION_DENIED')
+          ? 'Sem permissão para publicar neste painel. Entre com a conta Google proprietária.'
+          : 'Não foi possível sincronizar o Estoque Geral na nuvem agora.'
+      );
+      return false;
+    } finally {
+      setIsSyncingGeneralCloud(false);
+    }
+  };
+
+  // Auto-sync any locally stored or newly uploaded PICKING snapshots whenever the owner is signed in
+  useEffect(() => {
+    if (isSharedLinkMode || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
+    if (!storageReady || !cloudBootstrapOkRef.current.picking) return;
+    if (!currentUser) return;
+    if (!needsCloudPublish || isSyncingCloud) return;
+    const attemptKey = `${currentUser.uid}::${snapshotSyncSignature}`;
+    if (lastAutoSyncKeyRef.current === attemptKey) return;
+    lastAutoSyncKeyRef.current = attemptKey;
+    void syncSnapshotsToCloud(snapshots, currentUser);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isSharedLinkMode,
+    cloudQuotaExceeded,
+    storageReady,
+    currentUser,
+    needsCloudPublish,
+    snapshotSyncSignature,
+  ]);
+
+  // Auto-sync any locally stored or newly uploaded SORTER snapshots whenever the owner is signed in
+  useEffect(() => {
+    if (isSharedLinkMode || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
+    if (!storageReady || !cloudBootstrapOkRef.current.sorter) return;
+    if (!currentUser) return;
+    if (!needsSorterCloudPublish || isSyncingSorterCloud) return;
+    const attemptKey = `${currentUser.uid}::${sorterSyncSignature}`;
+    if (lastAutoSorterSyncKeyRef.current === attemptKey) return;
+    lastAutoSorterSyncKeyRef.current = attemptKey;
+    void syncSorterSnapshotsToCloud(sorterSnapshots, currentUser);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isSharedLinkMode,
+    cloudQuotaExceeded,
+    storageReady,
+    currentUser,
+    needsSorterCloudPublish,
+    sorterSyncSignature,
+  ]);
+
+  // Auto-sync any locally stored or newly uploaded ESTOQUE GERAL files/mapping whenever the owner is signed in
+  useEffect(() => {
+    if (isSharedLinkMode || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
+    if (!storageReady || !cloudBootstrapOkRef.current.general) return;
+    if (!currentUser) return;
+    if (!needsGeneralCloudPublish || isSyncingGeneralCloud) return;
+    const attemptKey = `${currentUser.uid}::${generalSyncSignature}`;
+    if (lastAutoGeneralSyncKeyRef.current === attemptKey) return;
+    lastAutoGeneralSyncKeyRef.current = attemptKey;
+    void syncGeneralStockToCloud(generalStockFiles, generalStockMapping, currentUser);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isSharedLinkMode,
+    cloudQuotaExceeded,
+    storageReady,
+    currentUser,
+    needsGeneralCloudPublish,
+    generalSyncSignature,
+  ]);
+
+  const syncSectorSnapshotsToCloud = async (
+    sector: 'recebimento' | 'expedicao',
+    listToPublish: SavedSnapshot[],
+    user: User
+  ): Promise<boolean> => {
+    if (listToPublish.length === 0) return true;
+    if (isFirestoreQuotaExceeded()) {
+      markQuotaStateIfNeeded(new Error('Quota limit exceeded'));
+      return false;
+    }
+    const setSyncing = sector === 'recebimento' ? setIsSyncingRecCloud : setIsSyncingExpCloud;
+    const prevHashes = sector === 'recebimento' ? recCloudHashes : expCloudHashes;
+    setSyncing(true);
+    setCloudError(null);
+    try {
+      const sorted = sortSnapshotsChronologically(
+        deduplicateSnapshotsByFinalDate(listToPublish)
+      );
+      const baseline = findBaselineSnapshot(sorted) || sorted[0];
+      const latest = sorted[sorted.length - 1];
+      if (!baseline || !latest) return true;
+      const { publishedHashesMap } = await publishSnapshotsToCloud(
+        getSectorCloudPanelId(panelId, sector),
+        sorted,
+        user.uid,
+        baseline.id,
+        latest.id,
+        prevHashes
+      );
+      if (sector === 'recebimento') {
+        cloudBootstrapOkRef.current.rec = true;
+        setRecCloudHashes(publishedHashesMap);
+        setHasRecCloudPanel(true);
+        setRecCloudOwnerUid((prev) => prev || user.uid);
+      } else {
+        cloudBootstrapOkRef.current.exp = true;
+        setExpCloudHashes(publishedHashesMap);
+        setHasExpCloudPanel(true);
+        setExpCloudOwnerUid((prev) => prev || user.uid);
+      }
+      return true;
+    } catch (err) {
+      if (markQuotaStateIfNeeded(err)) return false;
+      const msg =
+        err instanceof Error ? err.message : 'Falha ao publicar setor na nuvem.';
+      setCloudError(
+        msg.includes('permission') || msg.includes('PERMISSION_DENIED')
+          ? 'Sem permissão para publicar neste painel. Entre com a conta Google proprietária.'
+          : 'Não foi possível sincronizar este setor na nuvem agora.'
+      );
+      return false;
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  // Auto-sync RECEBIMENTO whenever the owner is signed in
+  useEffect(() => {
+    if (isSharedLinkMode || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
+    if (!storageReady || !cloudBootstrapOkRef.current.rec) return;
+    if (!currentUser) return;
+    if (!needsRecCloudPublish || isSyncingRecCloud) return;
+    const attemptKey = `${currentUser.uid}::${recSyncSignature}`;
+    if (lastAutoRecSyncKeyRef.current === attemptKey) return;
+    lastAutoRecSyncKeyRef.current = attemptKey;
+    void syncSectorSnapshotsToCloud('recebimento', recSnapshots, currentUser);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isSharedLinkMode,
+    cloudQuotaExceeded,
+    storageReady,
+    currentUser,
+    needsRecCloudPublish,
+    recSyncSignature,
+  ]);
+
+  // Auto-sync EXPEDIÇÃO whenever the owner is signed in
+  useEffect(() => {
+    if (isSharedLinkMode || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
+    if (!storageReady || !cloudBootstrapOkRef.current.exp) return;
+    if (!currentUser) return;
+    if (!needsExpCloudPublish || isSyncingExpCloud) return;
+    const attemptKey = `${currentUser.uid}::${expSyncSignature}`;
+    if (lastAutoExpSyncKeyRef.current === attemptKey) return;
+    lastAutoExpSyncKeyRef.current = attemptKey;
+    void syncSectorSnapshotsToCloud('expedicao', expSnapshots, currentUser);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isSharedLinkMode,
+    cloudQuotaExceeded,
+    storageReady,
+    currentUser,
+    needsExpCloudPublish,
+    expSyncSignature,
+  ]);
+
+  const recDerived = useMemo(
+    () =>
+      computeSectorSnapshotDerived(
+        recSnapshots,
+        recActiveId,
+        recBeforeId,
+        recAfterId,
+        recSection,
+        recFilter,
+        'all_positions'
+      ),
+    [recSnapshots, recActiveId, recBeforeId, recAfterId, recSection, recFilter]
+  );
+
+  const expDerived = useMemo(
+    () =>
+      computeSectorSnapshotDerived(
+        expSnapshots,
+        expActiveId,
+        expBeforeId,
+        expAfterId,
+        expSection,
+        expFilter,
+        'all_positions'
+      ),
+    [expSnapshots, expActiveId, expBeforeId, expAfterId, expSection, expFilter]
+  );
+
+  // PICKING derived views
+  const baselineSnapshot = useMemo(
+    () => findBaselineSnapshot(snapshots),
+    [snapshots]
+  );
+
+  const activeSnapshot = useMemo(
+    () =>
+      snapshots.find((s) => s.id === activeSnapshotId) ||
+      snapshots[snapshots.length - 1] ||
+      null,
+    [snapshots, activeSnapshotId]
+  );
+
+  const beforeSnap = useMemo(
+    () => snapshots.find((s) => s.id === beforeSnapshotId) || baselineSnapshot || snapshots[0] || null,
+    [snapshots, beforeSnapshotId, baselineSnapshot]
+  );
+
+  const afterSnap = useMemo(
+    () =>
+      snapshots.find((s) => s.id === afterSnapshotId) ||
+      snapshots[snapshots.length - 1] ||
+      null,
+    [snapshots, afterSnapshotId]
+  );
+
+  const workbook = activeSnapshot?.workbook || null;
+  const selectedSheetIndex = activeSnapshot?.selectedSheetIndex ?? 0;
+  const criteria = activeSnapshot?.criteria || DEFAULT_CRITERIA;
+  const activeSheet = workbook?.sheets[selectedSheetIndex] || null;
+
+  const columns = useMemo(() => {
+    if (!activeSheet) return [];
+    return getSheetColumns(activeSheet, criteria.hasHeaderRow);
+  }, [activeSheet, criteria.hasHeaderRow]);
+
+  const extraction = useMemo(() => {
+    if (!activeSheet) return null;
+    const raw = extractTransientData(activeSheet, criteria);
+    return activeSnapshot ? applyOngoingDayCutoff(raw, activeSnapshot) : raw;
+  }, [activeSheet, criteria, activeSnapshot]);
+
+  const overviewExtraction = extraction;
+
+  const comparisonExtractions = useMemo(() => {
+    if (mainSection !== 'recovered') return [];
+    const list = [];
+    for (const snap of snapshots) {
+      if (!snap || snap.id === activeSnapshot?.id) continue;
+      const ext = extractTransientDataForSnapshot(snap);
+      if (ext) list.push(ext);
+    }
+    return list;
+  }, [mainSection, snapshots, activeSnapshot?.id]);
+
+  const { availableDays, availablePositions } = useMemo(() => {
+    const allExts = [overviewExtraction, ...comparisonExtractions].filter(
+      (x): x is NonNullable<typeof overviewExtraction> => Boolean(x)
+    );
+
+    const dayMap = new Map<string, AvailableDateOption>();
+    const codeSet = new Set<string>();
+
+    for (const ext of allExts) {
+      for (const d of ext.days) {
+        if (!dayMap.has(d.key)) {
+          dayMap.set(d.key, d);
+        }
+      }
+      for (const rec of ext.records) {
+        codeSet.add(rec.normalizedCode);
+      }
+    }
+
+    const days = Array.from(dayMap.values()).sort((a, b) => {
+      if (a.sortValue !== b.sortValue) return a.sortValue - b.sortValue;
+      return a.label.localeCompare(b.label, 'pt-BR');
+    });
+
+    const codes = Array.from(codeSet).sort((a, b) =>
+      a.localeCompare(b, 'pt-BR', { numeric: true })
+    );
+
+    return { availableDays: days, availablePositions: codes };
+  }, [overviewExtraction, comparisonExtractions]);
+
+  const filteredExtraction = useMemo(() => {
+    if (!overviewExtraction) return null;
+    return filterExtractionResult(overviewExtraction, globalFilter);
+  }, [overviewExtraction, globalFilter]);
+
+  const hasActiveFilter =
+    globalFilter.selectedDateKeys.length > 0 || globalFilter.position !== 'ALL';
+
+  // SORTER derived views (Colunas F, G, H + 48h / >1 semana)
+  const activeSorterSnapshot = useMemo(
+    () =>
+      sorterSnapshots.find((s) => s.id === activeSorterId) ||
+      sorterSnapshots[sorterSnapshots.length - 1] ||
+      null,
+    [sorterSnapshots, activeSorterId]
+  );
+
+  const sorterWorkbook = activeSorterSnapshot?.workbook || null;
+  const sorterSelectedSheetIndex = activeSorterSnapshot?.selectedSheetIndex ?? 0;
+  const activeSorterSheet = sorterWorkbook?.sheets[sorterSelectedSheetIndex] || null;
+
+  const sorterColumns = useMemo(() => {
+    if (!activeSorterSheet || activeSorterSnapshot?.isCloudCompact) return [];
+    return getSheetColumns(
+      activeSorterSheet,
+      activeSorterSnapshot?.criteria.hasHeaderRow ?? true
+    );
+  }, [
+    activeSorterSheet,
+    activeSorterSnapshot?.isCloudCompact,
+    activeSorterSnapshot?.criteria.hasHeaderRow,
+  ]);
+
+  const sorterAvailableDays = useMemo(
+    () => extractSorterAvailableDays(activeSorterSnapshot),
+    [activeSorterSnapshot]
+  );
+
+  const sorterAvailableList = useMemo(() => {
+    if (!activeSorterSnapshot) return [];
+    return extractSorterAnalytics(activeSorterSnapshot).availableSorters;
+  }, [activeSorterSnapshot]);
+
+  // ESTOQUE GERAL derived views
+  const activeGeneralStockFile = useMemo(
+    () =>
+      generalStockFiles.find((f) => f.id === activeGeneralStockId) ||
+      generalStockFiles[generalStockFiles.length - 1] ||
+      null,
+    [generalStockFiles, activeGeneralStockId]
+  );
+
+  const generalStockWorkbook = activeGeneralStockFile?.workbook || null;
+  const generalStockSheetIndex = activeGeneralStockFile?.selectedSheetIndex ?? 0;
+
+  const addAndPersistSnapshotsBatch = async (
+    items: {
+      wb: ParsedWorkbookData;
+      sheetIdx: number;
+      customLabel?: string;
+      customDate?: string;
+    }[],
+    keepCurrentSection = false
+  ) => {
+    if (items.length === 0) return;
+
+    const createdSnapshots: SavedSnapshot[] = [];
+    let hasExistingBaseline = snapshots.some((s) => Boolean(s.isBaseline));
+    const baseTimestamp = Date.now();
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) continue;
+      const { wb, sheetIdx, customLabel, customDate } = item;
+      const sheet = wb.sheets[sheetIdx];
+      const snapCriteria: CriteriaConfig = {
+        ...DEFAULT_CRITERIA,
+        hasHeaderRow: sheet ? sheet.hasDetectedHeader : true,
+      };
+      const detectedDate =
+        customDate ||
+        detectMaxCalendarDateFromSheet(sheet, snapCriteria) ||
+        detectIsoDateFromFilename(wb.fileName) ||
+        getTodayIsoDate();
+      const id = `snap-${baseTimestamp + i}-${Math.random().toString(36).slice(2, 7)}`;
+      const baseName = wb.fileName.replace(/\.[^.]+$/, '');
+      const label = customLabel || `${baseName} (${formatIsoDatePtBr(detectedDate)})`;
+      const is1311 =
+        !hasExistingBaseline &&
+        (isNovember13Text(wb.fileName) ||
+          isNovember13Text(label) ||
+          detectedDate.endsWith('-11-13'));
+      if (is1311) hasExistingBaseline = true;
+
+      const newSnap: SavedSnapshot = {
+        id,
+        label,
+        extractedDate: detectedDate,
+        extractedAtIso: new Date(baseTimestamp + i).toISOString(),
+        workbook: wb,
+        selectedSheetIndex: sheetIdx,
+        criteria: snapCriteria,
+        isBaseline: is1311 ? true : undefined,
+      };
+
+      await saveSnapshot(newSnap, 'picking');
+      createdSnapshots.push(newSnap);
+    }
+
+    const nextList = deduplicateSnapshotsByFinalDate([...snapshots, ...createdSnapshots]);
+    const keptIds = new Set(nextList.map((s) => s.id));
+    for (const oldSnap of snapshots) {
+      if (!keptIds.has(oldSnap.id)) {
+        void deleteSnapshotById(oldSnap.id, 'picking');
+      }
+    }
+    for (const created of createdSnapshots) {
+      if (!keptIds.has(created.id)) {
+        void deleteSnapshotById(created.id, 'picking');
+      }
+    }
+
+    const totalSaved = nextList.length;
+    const baseline = findBaselineSnapshot(nextList) || nextList[0];
+    const latest = nextList[nextList.length - 1];
+    const activeUser = auth.currentUser;
+    if (activeUser?.emailVerified) {
+      const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+      lastAutoSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+    }
+
+    setSnapshots(nextList);
+    if (baseline && latest) {
+      setBeforeSnapshotId(baseline.id);
+      setAfterSnapshotId(latest.id);
+      setActiveSnapshotId(latest.id);
+    }
+
+    if (!keepCurrentSection) {
+      setMainSection('overview');
+    }
+
+    const uniqueDates = Array.from(
+      new Set(createdSnapshots.map((s) => formatIsoDatePtBr(s.extractedDate)))
+    ).join(', ');
+
+    const firstCreated = createdSnapshots[0];
+    const summaryPrefix =
+      createdSnapshots.length === 1 && firstCreated
+        ? `Arquivo "${firstCreated.workbook.fileName}" lido em PICKING (Data limite ${formatIsoDatePtBr(
+            firstCreated.extractedDate
+          )})`
+        : `${createdSnapshots.length} arquivos lidos em PICKING (Datas limite: ${uniqueDates})`;
+
+    if (activeUser?.emailVerified) {
+      const ok = await syncSnapshotsToCloud(nextList, activeUser);
+      if (!ok) {
+        lastAutoSyncKeyRef.current = '';
+      }
+      setUploadNotice(
+        ok
+          ? `${summaryPrefix} e sincronizados ao vivo (${totalSaved} ${
+              totalSaved === 1 ? 'extração ativa' : 'extrações ativas'
+            }). O link compartilhado já foi atualizado automaticamente.`
+          : `${summaryPrefix} e gravados localmente (${totalSaved} ${
+              totalSaved === 1 ? 'extração salva' : 'extrações salvas'
+            }).`
+      );
+    } else {
+      setUploadNotice(
+        `${summaryPrefix} e gravados localmente (${totalSaved} ${
+          totalSaved === 1 ? 'extração salva' : 'extrações salvas'
+        }).`
+      );
+    }
+  };
+
+  const addAndPersistSorterSnapshotsBatch = async (
+    items: {
+      wb: ParsedWorkbookData;
+      sheetIdx: number;
+      criteria: SorterCriteriaConfig;
+      maxFileTimestampMs: number | null;
+    }[]
+  ) => {
+    if (items.length === 0) return;
+
+    const createdSnapshots: SorterSavedSnapshot[] = [];
+    const baseTimestamp = Date.now();
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) continue;
+      const { wb, sheetIdx, criteria: detectedCriteria, maxFileTimestampMs } = item;
+      const detectedDate =
+        (maxFileTimestampMs ? formatLocalDateIso(maxFileTimestampMs) : null) ||
+        detectIsoDateFromFilename(wb.fileName) ||
+        getTodayIsoDate();
+      const id = `sorter-${baseTimestamp + i}-${Math.random().toString(36).slice(2, 7)}`;
+      const baseName = wb.fileName.replace(/\.[^.]+$/, '');
+      const label = `${baseName} (${formatIsoDatePtBr(detectedDate)})`;
+
+      const newSnap: SorterSavedSnapshot = {
+        id,
+        label,
+        extractedDate: detectedDate,
+        extractedAtIso: new Date(baseTimestamp + i).toISOString(),
+        workbook: wb,
+        selectedSheetIndex: sheetIdx,
+        criteria: detectedCriteria,
+        maxFileTimestampMs,
+      };
+
+      await saveSorterSnapshot(newSnap);
+      createdSnapshots.push(newSnap);
+    }
+
+    // Replace existing entry with same fileName + extractedDate so re-uploads don't duplicate
+    const replacedKeys = new Set(
+      createdSnapshots.map((c) => `${c.workbook.fileName}__${c.extractedDate}`)
+    );
+    const keptExisting = sorterSnapshots.filter((old) => {
+      const key = `${old.workbook.fileName}__${old.extractedDate}`;
+      if (replacedKeys.has(key)) {
+        void deleteSorterSnapshotById(old.id);
+        return false;
+      }
+      return true;
+    });
+
+    const nextList = [...keptExisting, ...createdSnapshots].sort((a, b) => {
+      const d = a.extractedDate.localeCompare(b.extractedDate);
+      if (d !== 0) return d;
+      return a.extractedAtIso.localeCompare(b.extractedAtIso);
+    });
+
+    const latest = createdSnapshots[createdSnapshots.length - 1] || nextList[nextList.length - 1];
+    const activeUser = auth.currentUser;
+    if (activeUser?.emailVerified) {
+      const sig = nextList.map((s) => computeSorterSnapshotHash(s)).join('|');
+      lastAutoSorterSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+    }
+
+    setSorterSnapshots(nextList);
+    if (latest) {
+      setActiveSorterId(latest.id);
+    }
+    setSorterSection('overview');
+    setSorterDateKeys([]);
+    setSorterFilter('ALL');
+
+    const firstCreated = createdSnapshots[0];
+    const summaryPrefix =
+      createdSnapshots.length === 1 && firstCreated
+        ? `Arquivo "${firstCreated.workbook.fileName}" lido em SORTER (Colunas F, G e H)`
+        : `${createdSnapshots.length} arquivos lidos em SORTER (Colunas F, G e H)`;
+
+    if (activeUser?.emailVerified) {
+      const ok = await syncSorterSnapshotsToCloud(nextList, activeUser);
+      if (!ok) {
+        lastAutoSorterSyncKeyRef.current = '';
+      }
+      setUploadNotice(
+        ok
+          ? `${summaryPrefix} e sincronizado ao vivo! O mesmo link compartilhado já foi atualizado.`
+          : `${summaryPrefix} e gravado localmente.`
+      );
+    } else {
+      setUploadNotice(`${summaryPrefix} e gravado localmente.`);
+    }
+  };
+
+  const addAndPersistGeneralStockFilesBatch = async (
+    items: { wb: ParsedWorkbookData; sheetIdx: number }[],
+    mappingNoticePrefix?: string,
+    mappingOverride?: GeneralStockMappingConfig | null
+  ) => {
+    if (items.length === 0) return;
+
+    const createdRecords: GeneralStockFileRecord[] = [];
+    const baseTimestamp = Date.now();
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) continue;
+      const { wb, sheetIdx } = item;
+      const id = `geral-${baseTimestamp + i}-${Math.random().toString(36).slice(2, 7)}`;
+      const baseName = wb.fileName.replace(/\.[^.]+$/, '');
+      const detectedDate = detectIsoDateFromFilename(wb.fileName) || getTodayIsoDate();
+      const record: GeneralStockFileRecord = {
+        id,
+        label: baseName,
+        uploadedAtIso: new Date(baseTimestamp + i).toISOString(),
+        detectedDate,
+        workbook: wb,
+        selectedSheetIndex: sheetIdx,
+      };
+      await saveGeneralStockFile(record);
+      createdRecords.push(record);
+    }
+
+    const replacedNames = new Set(createdRecords.map((r) => r.workbook.fileName));
+    const replacedDates = new Set(
+      createdRecords.map((r) => r.detectedDate).filter((d): d is string => Boolean(d))
+    );
+    const keptExisting = generalStockFiles.filter((old) => {
+      if (
+        replacedNames.has(old.workbook.fileName) ||
+        (old.detectedDate && replacedDates.has(old.detectedDate))
+      ) {
+        void deleteGeneralStockFileById(old.id);
+        return false;
+      }
+      return true;
+    });
+
+    const nextList = sortGeneralStockFilesChronologically([
+      ...keptExisting,
+      ...createdRecords,
+    ]);
+    const latest = nextList[nextList.length - 1];
+    const effectiveMapping = mappingOverride ?? generalStockMapping;
+    const activeUser = auth.currentUser;
+    if (activeUser?.emailVerified) {
+      const sig = `${computeGeneralStockMappingHash(effectiveMapping)}::${nextList
+        .map((r) => computeGeneralStockReportHash(r, effectiveMapping))
+        .join('|')}`;
+      lastAutoGeneralSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+    }
+
+    setGeneralStockFiles(nextList);
+    if (latest) {
+      setActiveGeneralStockId(latest.id);
+    }
+    const firstRecord = createdRecords[0];
+    const reportMsg =
+      createdRecords.length === 1 && firstRecord
+        ? `Relatório "${firstRecord.workbook.fileName}" processado em ESTOQUE GERAL.`
+        : `${createdRecords.length} relatórios processados em ESTOQUE GERAL.`;
+    const baseNotice = mappingNoticePrefix ? `${mappingNoticePrefix} · ${reportMsg}` : reportMsg;
+
+    if (activeUser?.emailVerified) {
+      const ok = await syncGeneralStockToCloud(nextList, effectiveMapping, activeUser);
+      if (!ok) {
+        lastAutoGeneralSyncKeyRef.current = '';
+      }
+      setUploadNotice(
+        ok
+          ? `${baseNotice} Sincronizado ao vivo! O link compartilhado já foi atualizado.`
+          : baseNotice
+      );
+    } else {
+      setUploadNotice(baseNotice);
+    }
+  };
+
+  const addAndPersistSectorSnapshotsBatch = async (
+    sector: 'recebimento' | 'expedicao',
+    items: { wb: ParsedWorkbookData; sheetIdx: number; criteria: CriteriaConfig }[],
+    keepCurrentSection = false
+  ) => {
+    if (items.length === 0) return;
+
+    const existingList = sector === 'recebimento' ? recSnapshots : expSnapshots;
+    const hasExistingBaseline = existingList.some((s) => Boolean(s.isBaseline));
+    const baseTimestamp = Date.now();
+    const sectorLabel = sector === 'recebimento' ? 'RECEBIMENTO' : 'EXPEDIÇÃO';
+
+    const prepared = items.map((item, i) => {
+      const sheet = item.wb.sheets[item.sheetIdx];
+      const detectedDate =
+        detectMaxCalendarDateFromSheet(sheet, item.criteria) ||
+        detectIsoDateFromFilename(item.wb.fileName) ||
+        getTodayIsoDate();
+      return { ...item, detectedDate, idx: i };
+    });
+
+    let earliestIdx = -1;
+    if (!hasExistingBaseline && prepared.length > 0) {
+      earliestIdx = 0;
+      for (let i = 1; i < prepared.length; i++) {
+        const curr = prepared[i];
+        const earliest = prepared[earliestIdx];
+        if (curr && earliest && curr.detectedDate < earliest.detectedDate) {
+          earliestIdx = i;
+        }
+      }
+    }
+
+    const createdSnapshots: SavedSnapshot[] = [];
+    for (let i = 0; i < prepared.length; i++) {
+      const prep = prepared[i];
+      if (!prep) continue;
+      const { wb, sheetIdx, criteria: snapCriteria, detectedDate } = prep;
+      const id = `${sector === 'recebimento' ? 'rec' : 'exp'}-${baseTimestamp + i}-${Math.random()
+        .toString(36)
+        .slice(2, 7)}`;
+      const baseName = wb.fileName.replace(/\.[^.]+$/, '');
+      const label = `${baseName} (${formatIsoDatePtBr(detectedDate)})`;
+      const newSnap: SavedSnapshot = {
+        id,
+        label,
+        extractedDate: detectedDate,
+        extractedAtIso: new Date(baseTimestamp + i).toISOString(),
+        workbook: wb,
+        selectedSheetIndex: sheetIdx,
+        criteria: snapCriteria,
+        isBaseline: !hasExistingBaseline && i === earliestIdx ? true : undefined,
+      };
+      await saveSnapshot(newSnap, sector);
+      createdSnapshots.push(newSnap);
+    }
+
+    const nextList = deduplicateSnapshotsByFinalDate([
+      ...existingList,
+      ...createdSnapshots,
+    ]);
+    const keptIds = new Set(nextList.map((s) => s.id));
+    for (const oldSnap of existingList) {
+      if (!keptIds.has(oldSnap.id)) {
+        void deleteSnapshotById(oldSnap.id, sector);
+      }
+    }
+    for (const created of createdSnapshots) {
+      if (!keptIds.has(created.id)) {
+        void deleteSnapshotById(created.id, sector);
+      }
+    }
+
+    const baseline = findBaselineSnapshot(nextList) || nextList[0];
+    const latest = nextList[nextList.length - 1];
+    const activeUser = auth.currentUser;
+    const syncRef = sector === 'recebimento' ? lastAutoRecSyncKeyRef : lastAutoExpSyncKeyRef;
+    if (activeUser?.emailVerified) {
+      const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+      syncRef.current = `${activeUser.uid}::${sig}`;
+    }
+
+    if (sector === 'recebimento') {
+      setRecSnapshots(nextList);
+      if (baseline && latest) {
+        setRecBeforeId(baseline.id);
+        setRecAfterId(latest.id);
+        setRecActiveId(latest.id);
+      }
+      if (!keepCurrentSection) setRecSection('overview');
+    } else {
+      setExpSnapshots(nextList);
+      if (baseline && latest) {
+        setExpBeforeId(baseline.id);
+        setExpAfterId(latest.id);
+        setExpActiveId(latest.id);
+      }
+      if (!keepCurrentSection) setExpSection('overview');
+    }
+
+    const uniqueDates = Array.from(
+      new Set(createdSnapshots.map((s) => formatIsoDatePtBr(s.extractedDate)))
+    ).join(', ');
+    const firstCreated = createdSnapshots[0];
+    const summaryPrefix =
+      createdSnapshots.length === 1 && firstCreated
+        ? `Arquivo "${firstCreated.workbook.fileName}" lido em ${sectorLabel} (Data ${formatIsoDatePtBr(
+            firstCreated.extractedDate
+          )})`
+        : `${createdSnapshots.length} arquivos lidos em ${sectorLabel} (Datas: ${uniqueDates})`;
+
+    if (activeUser?.emailVerified) {
+      const ok = await syncSectorSnapshotsToCloud(sector, nextList, activeUser);
+      if (!ok) syncRef.current = '';
+      setUploadNotice(
+        ok
+          ? `${summaryPrefix} e sincronizados ao vivo (${nextList.length} ${
+              nextList.length === 1 ? 'extração' : 'extrações'
+            }). O link compartilhado já foi atualizado.`
+          : `${summaryPrefix} e gravados localmente.`
+      );
+    } else {
+      setUploadNotice(`${summaryPrefix} e gravados localmente.`);
+    }
+  };
+
+  // Stage selected files in confirmation lock modal before parsing into any tab
+  const handleFilesSelected = (files: File[]) => {
+    if (files.length === 0) return;
+    setParseError(null);
+    setPendingTargetTab(activeModuleTab);
+    setPendingUploadFiles(files);
+  };
+
+  const handleConfirmPendingUpload = async () => {
+    if (pendingUploadFiles.length === 0) return;
+    const targetTabMeta = MODULE_TABS.find((t) => t.id === pendingTargetTab);
+    if (!targetTabMeta?.configured) return;
+
+    const filesToParse = [...pendingUploadFiles];
+    const targetTab = pendingTargetTab;
+    const generalIntent = generalUploadIntentRef.current;
+    generalUploadIntentRef.current = 'auto';
+    setPendingUploadFiles([]);
+    setActiveModuleTab(targetTab);
+    if (targetTab === 'estoque_geral') {
+      setGeneralExpanded(true);
+    } else if (targetTab === 'inventario') {
+      setInventoryExpanded(true);
+    } else if (targetTab === 'sorter') {
+      setSorterExpanded(true);
+    } else if (targetTab === 'recebimento') {
+      setRecExpanded(true);
+    } else if (targetTab === 'expedicao') {
+      setExpExpanded(true);
+    }
+    setIsLoading(true);
+    setLoadingStatus(null);
+    setParseError(null);
+    setUploadNotice(null);
+    try {
+      if (targetTab === 'estoque_geral') {
+        const parsedReportItems: { wb: ParsedWorkbookData; sheetIdx: number }[] = [];
+        let lastMappingCfg: GeneralStockMappingConfig | null = null;
+
+        for (let idx = 0; idx < filesToParse.length; idx++) {
+          const file = filesToParse[idx];
+          if (!file) continue;
+          setLoadingStatus(
+            filesToParse.length > 1
+              ? `Lendo arquivo ${idx + 1} de ${filesToParse.length} em ESTOQUE GERAL: ${file.name}...`
+              : `Lendo arquivo em ESTOQUE GERAL: ${file.name}...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, 16));
+
+          const parsed = await parseSpreadsheetFile(file, {
+            keepAllRows: true,
+            maxRows: 300000,
+          });
+          if (parsed.sheets.length === 0 || parsed.sheets.every((s) => s.rowCount === 0)) {
+            throw new Error(
+              `A planilha "${file.name}" está vazia ou não possui células legíveis.`
+            );
+          }
+
+          const fileRole: 'mapping' | 'report' =
+            generalIntent !== 'auto'
+              ? generalIntent
+              : detectGeneralStockFileKind(parsed);
+
+          if (fileRole === 'mapping') {
+            const mappingCfg = extractMappingFromWorkbook(parsed);
+            if (mappingCfg.rules.length === 0) {
+              throw new Error(
+                `Não foram encontradas posições válidas na planilha De/Para "${file.name}".`
+              );
+            }
+            await saveGeneralStockMapping(mappingCfg);
+            setGeneralStockMapping(mappingCfg);
+            lastMappingCfg = mappingCfg;
+          } else {
+            const bestSheetIdx = findBestGeneralStockReportSheetIndex(parsed.sheets);
+            parsedReportItems.push({
+              wb: parsed,
+              sheetIdx: bestSheetIdx,
+            });
+          }
+        }
+
+        const mappingNotice = lastMappingCfg
+          ? `De/Para "${lastMappingCfg.fileName}" (aba "${lastMappingCfg.sheetName}") atualizado (${lastMappingCfg.rules.length} posições)`
+          : undefined;
+
+        if (parsedReportItems.length > 0) {
+          setLoadingStatus('Salvando e processando Relatório de Estoque CDA...');
+          await addAndPersistGeneralStockFilesBatch(
+            parsedReportItems,
+            mappingNotice,
+            lastMappingCfg ?? generalStockMapping
+          );
+        } else if (mappingNotice) {
+          const activeUser = auth.currentUser;
+          const nextMap = lastMappingCfg ?? generalStockMapping;
+          if (activeUser?.emailVerified && nextMap) {
+            const sig = `${computeGeneralStockMappingHash(nextMap)}::${generalStockFiles
+              .map((r) => computeGeneralStockReportHash(r, nextMap))
+              .join('|')}`;
+            lastAutoGeneralSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+            const ok = await syncGeneralStockToCloud(
+              generalStockFiles,
+              nextMap,
+              activeUser
+            );
+            if (!ok) lastAutoGeneralSyncKeyRef.current = '';
+            setUploadNotice(
+              ok
+                ? `${mappingNotice}. Sincronizado ao vivo no link compartilhado.`
+                : `${mappingNotice}.`
+            );
+          } else {
+            setUploadNotice(`${mappingNotice}.`);
+          }
+        }
+        return;
+      }
+
+      if (targetTab === 'recebimento' || targetTab === 'expedicao') {
+        const sectorLabel = targetTab === 'recebimento' ? 'RECEBIMENTO' : 'EXPEDIÇÃO';
+        const parsedSectorItems: {
+          wb: ParsedWorkbookData;
+          sheetIdx: number;
+          criteria: CriteriaConfig;
+        }[] = [];
+
+        for (let idx = 0; idx < filesToParse.length; idx++) {
+          const file = filesToParse[idx];
+          if (!file) continue;
+          setLoadingStatus(
+            filesToParse.length > 1
+              ? `Lendo arquivo ${idx + 1} de ${filesToParse.length} em ${sectorLabel}: ${file.name}...`
+              : `Lendo arquivo em ${sectorLabel}: ${file.name}...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, 16));
+
+          const parsed = await parseSpreadsheetFile(file, {
+            keepAllRows: true,
+            maxRows: 100000,
+          });
+          if (parsed.sheets.length === 0 || parsed.sheets.every((s) => s.rowCount === 0)) {
+            throw new Error(
+              `A planilha "${file.name}" está vazia ou não possui células legíveis.`
+            );
+          }
+
+          const baseSectorCriteria: CriteriaConfig = {
+            ...DEFAULT_CRITERIA,
+            positionMatchMode: 'all_positions',
+          };
+          const bestSheetIdx = findBestSectorSheetIndex(parsed.sheets, baseSectorCriteria);
+          const chosenSheet = parsed.sheets[bestSheetIdx];
+          if (!chosenSheet) {
+            throw new Error(`Nenhuma aba legível encontrada em "${file.name}".`);
+          }
+
+          const detected = detectDefaultSectorCriteria(chosenSheet, baseSectorCriteria);
+          const checkExt = extractTransientData(chosenSheet, detected);
+          if (checkExt.records.length === 0) {
+            throw new Error(
+              `Nenhum registro quantitativo foi encontrado em "${file.name}" (Col. ${detected.positionColLetter}=Posição, Col. ${detected.quantityColLetter}=Quantidade). Verifique as colunas da planilha.`
+            );
+          }
+
+          const finalSheet =
+            chosenSheet.rows.length > 1500
+              ? compactSheetForInventory(
+                  chosenSheet,
+                  detected.dateColLetter,
+                  detected.positionColLetter,
+                  'all_positions'
+                )
+              : chosenSheet;
+
+          const prunedWorkbook: ParsedWorkbookData = {
+            ...parsed,
+            sheets: parsed.sheets.map((s, sIdx) =>
+              sIdx === bestSheetIdx ? finalSheet : { ...s, rows: [] }
+            ),
+          };
+          parsedSectorItems.push({
+            wb: prunedWorkbook,
+            sheetIdx: bestSheetIdx,
+            criteria: detected,
+          });
+        }
+
+        setLoadingStatus(`Salvando histórico de ${sectorLabel}...`);
+        await addAndPersistSectorSnapshotsBatch(targetTab, parsedSectorItems, true);
+        return;
+      }
+
+      if (targetTab === 'sorter') {
+        const parsedSorterItems: {
+          wb: ParsedWorkbookData;
+          sheetIdx: number;
+          criteria: SorterCriteriaConfig;
+          maxFileTimestampMs: number | null;
+        }[] = [];
+
+        for (let idx = 0; idx < filesToParse.length; idx++) {
+          const file = filesToParse[idx];
+          if (!file) continue;
+          setLoadingStatus(
+            filesToParse.length > 1
+              ? `Lendo arquivo Sorter ${idx + 1} de ${filesToParse.length}: ${file.name}...`
+              : `Lendo arquivo Sorter (Colunas F, G e H): ${file.name}...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, 16));
+
+          const parsed = await parseSpreadsheetFile(file, { keepAllRows: true });
+          if (parsed.sheets.length === 0 || parsed.sheets.every((s) => s.rowCount === 0)) {
+            throw new Error(
+              `A planilha "${file.name}" está vazia ou não possui células legíveis.`
+            );
+          }
+
+          const bestSheetIdx = findBestSorterFGHSheetIndex(parsed.sheets);
+          const chosenSheet = parsed.sheets[bestSheetIdx];
+          const detectedCriteria = detectDefaultSorterCriteria(chosenSheet);
+          const checkExt = chosenSheet
+            ? extractSorterRawRows(chosenSheet, detectedCriteria)
+            : null;
+          if (!checkExt || checkExt.rows.length === 0) {
+            throw new Error(
+              `Nenhum registro legível encontrado nas Colunas F, G e H de "${file.name}". Verifique o arquivo selecionado.`
+            );
+          }
+
+          parsedSorterItems.push({
+            wb: parsed,
+            sheetIdx: bestSheetIdx,
+            criteria: detectedCriteria,
+            maxFileTimestampMs: checkExt.maxFileTimestampMs,
+          });
+        }
+
+        setLoadingStatus('Salvando e analisando dados do Sorter...');
+        await addAndPersistSorterSnapshotsBatch(parsedSorterItems);
+        return;
+      }
+
+      const parsedItems: { wb: ParsedWorkbookData; sheetIdx: number }[] = [];
+      for (let idx = 0; idx < filesToParse.length; idx++) {
+        const file = filesToParse[idx];
+        if (!file) continue;
+        setLoadingStatus(
+          filesToParse.length > 1
+            ? `Lendo arquivo ${idx + 1} de ${filesToParse.length}: ${file.name}...`
+            : `Lendo arquivo: ${file.name}...`
+        );
+        // Yield a frame so browser paints progress and GCs previous workbook buffer
+        await new Promise((resolve) => setTimeout(resolve, 16));
+
+        const parsed = await parseSpreadsheetFile(file);
+        if (parsed.sheets.length === 0 || parsed.sheets.every((s) => s.rowCount === 0)) {
+          throw new Error(
+            `A planilha "${file.name}" está vazia ou não possui células legíveis.`
+          );
+        }
+        const bestSheetIdx = findBestInventorySheetIndex(parsed.sheets, DEFAULT_CRITERIA);
+        const chosenSheet = parsed.sheets[bestSheetIdx];
+        const checkCriteria: CriteriaConfig = {
+          ...DEFAULT_CRITERIA,
+          hasHeaderRow: chosenSheet ? chosenSheet.hasDetectedHeader : true,
+        };
+        const checkExt = chosenSheet ? extractTransientData(chosenSheet, checkCriteria) : null;
+        if (!checkExt || checkExt.records.length === 0) {
+          throw new Error(
+            `Nenhum registro PICSHORT, SUBIDA ou RUA foi encontrado na Coluna C de "${file.name}". Verifique se o delimitador/colunas do arquivo estão no padrão (C=Posição, L=Quantidade, S=Data).`
+          );
+        }
+        // Discard unused secondary sheets' row arrays to minimize memory usage
+        const prunedWorkbook: ParsedWorkbookData = {
+          ...parsed,
+          sheets: parsed.sheets.map((s, sIdx) => (sIdx === bestSheetIdx ? s : { ...s, rows: [] })),
+        };
+        parsedItems.push({ wb: prunedWorkbook, sheetIdx: bestSheetIdx });
+      }
+      setLoadingStatus('Salvando extrações...');
+      await addAndPersistSnapshotsBatch(parsedItems, true);
+    } catch (err) {
+      setParseError(
+        err instanceof Error ? err.message : 'Não foi possível interpretar os arquivos.'
+      );
+    } finally {
+      setIsLoading(false);
+      setLoadingStatus(null);
+    }
+  };
+
+  const handleLoadDemo = async () => {
+    setParseError(null);
+    const demo = createSampleWorkbook();
+    await addAndPersistSnapshotsBatch([
+      { wb: demo, sheetIdx: 0, customLabel: 'Extração Base (13.11)', customDate: '2026-11-13' },
+    ]);
+  };
+
+  const handleLoadGeneralStockDemo = async () => {
+    setParseError(null);
+    const demo = createSampleWorkbook();
+    await addAndPersistGeneralStockFilesBatch(
+      [{ wb: demo, sheetIdx: 0 }],
+      'Dados de Demonstração de Estoque Geral carregados com sucesso!'
+    );
+  };
+
+  const handleLoadSorterDemo = async () => {
+    setParseError(null);
+    const demo = createSampleSorterWorkbook();
+    const sheetIdx = 0;
+    const sheet = demo.sheets[sheetIdx];
+    const criteria: SorterCriteriaConfig = detectDefaultSorterCriteria(sheet);
+    const raw = sheet ? extractSorterRawRows(sheet, criteria) : { maxFileTimestampMs: null };
+    await addAndPersistSorterSnapshotsBatch([
+      {
+        wb: demo,
+        sheetIdx,
+        criteria,
+        maxFileTimestampMs: raw.maxFileTimestampMs,
+      },
+    ]);
+  };
+
+  const updateActiveSnapshot = async (updater: (snap: SavedSnapshot) => SavedSnapshot) => {
+    if (!activeSnapshot) return;
+    const updated = updater(activeSnapshot);
+    const nextList = snapshots.map((s) => (s.id === updated.id ? updated : s));
+    const activeUser = auth.currentUser;
+    if (activeUser?.emailVerified) {
+      const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+      lastAutoSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+    }
+    setSnapshots(nextList);
+    await saveSnapshot(updated, 'picking');
+    if (activeUser?.emailVerified) {
+      const ok = await syncSnapshotsToCloud(nextList, activeUser);
+      if (!ok) lastAutoSyncKeyRef.current = '';
+    }
+  };
+
+  const updateActiveSorterSnapshot = async (
+    updater: (snap: SorterSavedSnapshot) => SorterSavedSnapshot
+  ) => {
+    if (!activeSorterSnapshot) return;
+    const updated = updater(activeSorterSnapshot);
+    const nextList = sorterSnapshots.map((s) => (s.id === updated.id ? updated : s));
+    const activeUser = auth.currentUser;
+    if (activeUser?.emailVerified) {
+      const sig = nextList.map((s) => computeSorterSnapshotHash(s)).join('|');
+      lastAutoSorterSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+    }
+    setSorterSnapshots(nextList);
+    await saveSorterSnapshot(updated);
+    if (activeUser?.emailVerified) {
+      const ok = await syncSorterSnapshotsToCloud(nextList, activeUser);
+      if (!ok) lastAutoSorterSyncKeyRef.current = '';
+    }
+  };
+
+  const handleDeleteSnapshot = async (snapshotId: string) => {
+    await deleteSnapshotById(snapshotId, 'picking');
+    const nextList = deduplicateSnapshotsByFinalDate(
+      snapshots.filter((s) => s.id !== snapshotId)
+    );
+    const activeUser = auth.currentUser;
+    if (activeUser?.emailVerified) {
+      if (nextList.length === 0) {
+        try {
+          await clearCloudPanelSnapshots(panelId);
+          setHasCloudPanel(false);
+        } catch (err) {
+          console.warn('Erro ao limpar painel na nuvem:', err);
+        }
+        lastAutoSyncKeyRef.current = '';
+        setCloudSnapshotHashes(new Map());
+      } else {
+        const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+        lastAutoSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+      }
+    }
+
+    setSnapshots(nextList);
+    if (nextList.length === 0) {
+      setActiveSnapshotId('');
+      setBeforeSnapshotId('');
+      setAfterSnapshotId('');
+      setFilesModalOpen(false);
+      return;
+    }
+
+    const baseline = findBaselineSnapshot(nextList) || nextList[0];
+    const latest = nextList[nextList.length - 1];
+    if (baseline && latest) {
+      setBeforeSnapshotId(baseline.id);
+      setAfterSnapshotId(latest.id);
+      setActiveSnapshotId((prev) =>
+        nextList.some((s) => s.id === prev) ? prev : latest.id
+      );
+    }
+
+    if (activeUser?.emailVerified) {
+      const ok = await syncSnapshotsToCloud(nextList, activeUser);
+      if (!ok) lastAutoSyncKeyRef.current = '';
+    }
+  };
+
+  const handleDeleteSorterSnapshot = async (snapshotId: string) => {
+    await deleteSorterSnapshotById(snapshotId);
+    const nextList = sorterSnapshots.filter((s) => s.id !== snapshotId);
+    const activeUser = auth.currentUser;
+    if (activeUser?.emailVerified) {
+      if (nextList.length === 0) {
+        try {
+          await clearCloudSorterSnapshots(panelId);
+          setHasSorterCloudPanel(false);
+        } catch (err) {
+          console.warn('Erro ao limpar painel Sorter na nuvem:', err);
+        }
+        lastAutoSorterSyncKeyRef.current = '';
+        setSorterCloudHashes(new Map());
+      } else {
+        const sig = nextList.map((s) => computeSorterSnapshotHash(s)).join('|');
+        lastAutoSorterSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+      }
+    }
+
+    setSorterSnapshots(nextList);
+    if (nextList.length === 0) {
+      setActiveSorterId('');
+      setFilesModalOpen(false);
+      return;
+    }
+
+    const latest = nextList[nextList.length - 1];
+    if (latest) {
+      setActiveSorterId((prev) =>
+        nextList.some((s) => s.id === prev) ? prev : latest.id
+      );
+    }
+
+    if (activeUser?.emailVerified) {
+      const ok = await syncSorterSnapshotsToCloud(nextList, activeUser);
+      if (!ok) lastAutoSorterSyncKeyRef.current = '';
+    }
+  };
+
+  const handleClearAll = async () => {
+    if (!confirmClear) {
+      setConfirmClear(true);
+      setTimeout(() => setConfirmClear(false), 3500);
+      return;
+    }
+    await clearAllSnapshots('picking');
+    if (auth.currentUser?.emailVerified) {
+      try {
+        await clearCloudPanelSnapshots(panelId);
+        setHasCloudPanel(false);
+      } catch (err) {
+        console.warn('Erro ao limpar histórico na nuvem:', err);
+      }
+    }
+    lastAutoSyncKeyRef.current = '';
+    lastPublishedDatesRef.current = [];
+    setCloudSnapshotHashes(new Map());
+    setSnapshots([]);
+    setActiveSnapshotId('');
+    setBeforeSnapshotId('');
+    setAfterSnapshotId('');
+    setGlobalFilter(DEFAULT_GLOBAL_FILTER);
+    setConfirmClear(false);
+    setUploadNotice(null);
+    setCloudError(null);
+  };
+
+  const handleClearAllSorter = async () => {
+    if (!confirmClearSorter) {
+      setConfirmClearSorter(true);
+      setTimeout(() => setConfirmClearSorter(false), 3500);
+      return;
+    }
+    await clearAllSorterSnapshots();
+    if (auth.currentUser?.emailVerified) {
+      try {
+        await clearCloudSorterSnapshots(panelId);
+        setHasSorterCloudPanel(false);
+      } catch (err) {
+        console.warn('Erro ao limpar histórico Sorter na nuvem:', err);
+      }
+    }
+    lastAutoSorterSyncKeyRef.current = '';
+    setSorterCloudHashes(new Map());
+    setSorterSnapshots([]);
+    setActiveSorterId('');
+    setConfirmClearSorter(false);
+    setUploadNotice(null);
+    setCloudError(null);
+  };
+
+  const handleDeleteGeneralStockFile = async (recordId: string) => {
+    await deleteGeneralStockFileById(recordId);
+    const nextList = generalStockFiles.filter((f) => f.id !== recordId);
+    const activeUser = auth.currentUser;
+    if (activeUser?.emailVerified) {
+      if (nextList.length === 0) {
+        try {
+          await clearCloudGeneralStockReports(panelId);
+          if (!generalStockMapping) setHasGeneralCloudPanel(false);
+        } catch (err) {
+          console.warn('Erro ao limpar Estoque Geral na nuvem:', err);
+        }
+        lastAutoGeneralSyncKeyRef.current = '';
+        setGeneralCloudHashes(new Map());
+      } else {
+        const sig = `${computeGeneralStockMappingHash(generalStockMapping)}::${nextList
+          .map((r) => computeGeneralStockReportHash(r, generalStockMapping))
+          .join('|')}`;
+        lastAutoGeneralSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+      }
+    }
+
+    setGeneralStockFiles(nextList);
+    if (nextList.length === 0) {
+      setActiveGeneralStockId('');
+      setFilesModalOpen(false);
+      return;
+    }
+    const latest = nextList[nextList.length - 1];
+    if (latest) {
+      setActiveGeneralStockId((prev) =>
+        nextList.some((f) => f.id === prev) ? prev : latest.id
+      );
+    }
+
+    if (activeUser?.emailVerified) {
+      const ok = await syncGeneralStockToCloud(
+        nextList,
+        generalStockMapping,
+        activeUser
+      );
+      if (!ok) lastAutoGeneralSyncKeyRef.current = '';
+    }
+  };
+
+  const handleClearAllGeneralStock = async () => {
+    if (!confirmClearGeneralStock) {
+      setConfirmClearGeneralStock(true);
+      setTimeout(() => setConfirmClearGeneralStock(false), 3500);
+      return;
+    }
+    await clearAllGeneralStockFiles();
+    if (auth.currentUser?.emailVerified) {
+      try {
+        await clearCloudGeneralStockReports(panelId);
+        if (!generalStockMapping) setHasGeneralCloudPanel(false);
+      } catch (err) {
+        console.warn('Erro ao limpar histórico Estoque Geral na nuvem:', err);
+      }
+    }
+    lastAutoGeneralSyncKeyRef.current = '';
+    setGeneralCloudHashes(new Map());
+    setGeneralStockFiles([]);
+    setActiveGeneralStockId('');
+    setConfirmClearGeneralStock(false);
+    setUploadNotice(null);
+    setCloudError(null);
+  };
+
+  const updateActiveSectorSnapshot = async (
+    sector: 'recebimento' | 'expedicao',
+    updater: (snap: SavedSnapshot) => SavedSnapshot
+  ) => {
+    const activeSnap =
+      sector === 'recebimento' ? recDerived.activeSnapshot : expDerived.activeSnapshot;
+    const list = sector === 'recebimento' ? recSnapshots : expSnapshots;
+    if (!activeSnap) return;
+    const updated = updater(activeSnap);
+    const nextList = list.map((s) => (s.id === updated.id ? updated : s));
+    const syncRef = sector === 'recebimento' ? lastAutoRecSyncKeyRef : lastAutoExpSyncKeyRef;
+    const activeUser = auth.currentUser;
+    if (activeUser?.emailVerified) {
+      const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+      syncRef.current = `${activeUser.uid}::${sig}`;
+    }
+    if (sector === 'recebimento') setRecSnapshots(nextList);
+    else setExpSnapshots(nextList);
+    await saveSnapshot(updated, sector);
+    if (activeUser?.emailVerified) {
+      const ok = await syncSectorSnapshotsToCloud(sector, nextList, activeUser);
+      if (!ok) syncRef.current = '';
+    }
+  };
+
+  const handleDeleteSectorSnapshot = async (
+    sector: 'recebimento' | 'expedicao',
+    snapshotId: string
+  ) => {
+    await deleteSnapshotById(snapshotId, sector);
+    const list = sector === 'recebimento' ? recSnapshots : expSnapshots;
+    const nextList = deduplicateSnapshotsByFinalDate(
+      list.filter((s) => s.id !== snapshotId)
+    );
+    const syncRef = sector === 'recebimento' ? lastAutoRecSyncKeyRef : lastAutoExpSyncKeyRef;
+    const activeUser = auth.currentUser;
+    if (activeUser?.emailVerified) {
+      if (nextList.length === 0) {
+        try {
+          await clearCloudPanelSnapshots(getSectorCloudPanelId(panelId, sector));
+          if (sector === 'recebimento') setHasRecCloudPanel(false);
+          else setHasExpCloudPanel(false);
+        } catch (err) {
+          console.warn(`Erro ao limpar ${sector} na nuvem:`, err);
+        }
+        syncRef.current = '';
+        if (sector === 'recebimento') setRecCloudHashes(new Map());
+        else setExpCloudHashes(new Map());
+      } else {
+        const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+        syncRef.current = `${activeUser.uid}::${sig}`;
+      }
+    }
+
+    if (sector === 'recebimento') setRecSnapshots(nextList);
+    else setExpSnapshots(nextList);
+
+    if (nextList.length === 0) {
+      if (sector === 'recebimento') {
+        setRecActiveId('');
+        setRecBeforeId('');
+        setRecAfterId('');
+      } else {
+        setExpActiveId('');
+        setExpBeforeId('');
+        setExpAfterId('');
+      }
+      setFilesModalOpen(false);
+      return;
+    }
+
+    const baseline = findBaselineSnapshot(nextList) || nextList[0];
+    const latest = nextList[nextList.length - 1];
+    if (baseline && latest) {
+      if (sector === 'recebimento') {
+        setRecBeforeId(baseline.id);
+        setRecAfterId(latest.id);
+        setRecActiveId((prev) =>
+          nextList.some((s) => s.id === prev) ? prev : latest.id
+        );
+      } else {
+        setExpBeforeId(baseline.id);
+        setExpAfterId(latest.id);
+        setExpActiveId((prev) =>
+          nextList.some((s) => s.id === prev) ? prev : latest.id
+        );
+      }
+    }
+
+    if (activeUser?.emailVerified) {
+      const ok = await syncSectorSnapshotsToCloud(sector, nextList, activeUser);
+      if (!ok) syncRef.current = '';
+    }
+  };
+
+  const handleClearAllSector = async (sector: 'recebimento' | 'expedicao') => {
+    const confirmed = sector === 'recebimento' ? confirmClearRec : confirmClearExp;
+    const setConfirm =
+      sector === 'recebimento' ? setConfirmClearRec : setConfirmClearExp;
+    if (!confirmed) {
+      setConfirm(true);
+      setTimeout(() => setConfirm(false), 3500);
+      return;
+    }
+    await clearAllSnapshots(sector);
+    if (auth.currentUser?.emailVerified) {
+      try {
+        await clearCloudPanelSnapshots(getSectorCloudPanelId(panelId, sector));
+        if (sector === 'recebimento') setHasRecCloudPanel(false);
+        else setHasExpCloudPanel(false);
+      } catch (err) {
+        console.warn(`Erro ao limpar histórico ${sector} na nuvem:`, err);
+      }
+    }
+    if (sector === 'recebimento') {
+      lastAutoRecSyncKeyRef.current = '';
+      setRecCloudHashes(new Map());
+      setRecSnapshots([]);
+      setRecActiveId('');
+      setRecBeforeId('');
+      setRecAfterId('');
+      setRecFilter(DEFAULT_GLOBAL_FILTER);
+      setConfirmClearRec(false);
+    } else {
+      lastAutoExpSyncKeyRef.current = '';
+      setExpCloudHashes(new Map());
+      setExpSnapshots([]);
+      setExpActiveId('');
+      setExpBeforeId('');
+      setExpAfterId('');
+      setExpFilter(DEFAULT_GLOBAL_FILTER);
+      setConfirmClearExp(false);
+    }
+    setUploadNotice(null);
+    setCloudError(null);
+  };
+
+  const handleAdminSignIn = async () => {
+    setCloudError(null);
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      const u = cred.user;
+      const allowed =
+        u.emailVerified &&
+        (u.email === 'thiagin.rodrigues@gmail.com' ||
+          (cloudPanelOwnerUid !== null && u.uid === cloudPanelOwnerUid) ||
+          (sorterCloudOwnerUid !== null && u.uid === sorterCloudOwnerUid) ||
+          (generalCloudOwnerUid !== null && u.uid === generalCloudOwnerUid) ||
+          (recCloudOwnerUid !== null && u.uid === recCloudOwnerUid) ||
+          (expCloudOwnerUid !== null && u.uid === expCloudOwnerUid));
+      if (!allowed) {
+        setCloudError('Apenas o administrador do painel pode anexar ou alterar arquivos.');
+      }
+    } catch {
+      setCloudError('Não foi possível entrar com a conta Google.');
+    }
+  };
+
+  const handleSheetChange = (idx: number) => {
+    if (activeModuleTab === 'estoque_geral') {
+      if (!activeGeneralStockFile) return;
+      const updated: GeneralStockFileRecord = {
+        ...activeGeneralStockFile,
+        selectedSheetIndex: idx,
+      };
+      const nextList = generalStockFiles.map((f) =>
+        f.id === updated.id ? updated : f
+      );
+      const activeUser = auth.currentUser;
+      if (activeUser?.emailVerified) {
+        const sig = `${computeGeneralStockMappingHash(generalStockMapping)}::${nextList
+          .map((r) => computeGeneralStockReportHash(r, generalStockMapping))
+          .join('|')}`;
+        lastAutoGeneralSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+      }
+      setGeneralStockFiles(nextList);
+      void saveGeneralStockFile(updated);
+      if (activeUser?.emailVerified) {
+        void syncGeneralStockToCloud(nextList, generalStockMapping, activeUser);
+      }
+      return;
+    }
+
+    if (activeModuleTab === 'sorter') {
+      if (!activeSorterSnapshot) return;
+      const sheet = activeSorterSnapshot.workbook.sheets[idx];
+      const detected = detectDefaultSorterCriteria(sheet);
+      const ext = sheet ? extractSorterRawRows(sheet, detected) : null;
+      void updateActiveSorterSnapshot((s) => ({
+        ...s,
+        selectedSheetIndex: idx,
+        criteria: detected,
+        maxFileTimestampMs: ext?.maxFileTimestampMs ?? s.maxFileTimestampMs,
+      }));
+      return;
+    }
+
+    if (activeModuleTab === 'recebimento' || activeModuleTab === 'expedicao') {
+      const derived = activeModuleTab === 'recebimento' ? recDerived : expDerived;
+      if (!derived.activeSnapshot) return;
+      const sheet = derived.activeSnapshot.workbook.sheets[idx];
+      const detected = sheet
+        ? detectDefaultSectorCriteria(sheet, derived.activeSnapshot.criteria)
+        : derived.activeSnapshot.criteria;
+      void updateActiveSectorSnapshot(activeModuleTab, (s) => ({
+        ...s,
+        selectedSheetIndex: idx,
+        criteria: detected,
+      }));
+      return;
+    }
+
+    if (!activeSnapshot) return;
+    const sheet = activeSnapshot.workbook.sheets[idx];
+    const nextCriteria: CriteriaConfig = {
+      ...activeSnapshot.criteria,
+      hasHeaderRow: sheet ? sheet.hasDetectedHeader : activeSnapshot.criteria.hasHeaderRow,
+    };
+    void updateActiveSnapshot((s) => ({
+      ...s,
+      selectedSheetIndex: idx,
+      criteria: nextCriteria,
+    }));
+  };
+
+  const canExportActiveTab = useMemo(() => {
+    if (activeModuleTab === 'estoque_geral') {
+      return Boolean(activeGeneralStockFile || generalStockMapping);
+    }
+    if (activeModuleTab === 'inventario') return Boolean(filteredExtraction || overviewExtraction);
+    if (activeModuleTab === 'sorter') return Boolean(activeSorterSnapshot);
+    if (activeModuleTab === 'recebimento') {
+      return Boolean(recDerived.filteredExtraction || recDerived.extraction);
+    }
+    if (activeModuleTab === 'expedicao') {
+      return Boolean(expDerived.filteredExtraction || expDerived.extraction);
+    }
+    return false;
+  }, [
+    activeModuleTab,
+    activeGeneralStockFile,
+    generalStockMapping,
+    filteredExtraction,
+    overviewExtraction,
+    activeSorterSnapshot,
+    recDerived.filteredExtraction,
+    recDerived.extraction,
+    expDerived.filteredExtraction,
+    expDerived.extraction,
+  ]);
+
+  const handleExportActiveTabExcel = () => {
+    if (activeModuleTab === 'estoque_geral') {
+      if (activeGeneralStockFile) {
+        const analytics = extractGeneralStockReportAnalytics(
+          activeGeneralStockFile,
+          generalStockMapping
+        );
+        exportGeneralStockTabToExcel(
+          analytics,
+          activeGeneralStockFile.label,
+          generalStockMapping
+        );
+        return;
+      }
+      if (generalStockMapping) {
+        exportGeneralStockMappingToExcel(generalStockMapping);
+        return;
+      }
+    }
+
+    if (activeModuleTab === 'inventario') {
+      const src = filteredExtraction || overviewExtraction;
+      if (!src) return;
+      exportTransientTabToExcel({
+        tabTitle: 'Picking',
+        filePrefix: 'picking',
+        records: src.records,
+        snapshotLabel: activeSnapshot?.label || 'picking',
+        includePickingFamilies: true,
+      });
+      return;
+    }
+
+    if (activeModuleTab === 'sorter' && activeSorterSnapshot) {
+      const analytics = extractSorterAnalytics(activeSorterSnapshot, {
+        selectedDateKeys: sorterDateKeys,
+        selectedSorter: sorterFilter,
+      });
+      exportSorterTabToExcel(analytics, activeSorterSnapshot.label);
+      return;
+    }
+
+    if (activeModuleTab === 'recebimento') {
+      const src = recDerived.filteredExtraction || recDerived.extraction;
+      if (!src) return;
+      exportTransientTabToExcel({
+        tabTitle: 'Recebimento',
+        filePrefix: 'recebimento',
+        records: src.records,
+        snapshotLabel: recDerived.activeSnapshot?.label || 'recebimento',
+        includePickingFamilies: false,
+      });
+      return;
+    }
+
+    if (activeModuleTab === 'expedicao') {
+      const src = expDerived.filteredExtraction || expDerived.extraction;
+      if (!src) return;
+      exportTransientTabToExcel({
+        tabTitle: 'Expedição',
+        filePrefix: 'expedicao',
+        records: src.records,
+        snapshotLabel: expDerived.activeSnapshot?.label || 'expedicao',
+        includePickingFamilies: false,
+      });
+    }
+  };
+
+  const handleShare = async () => {
+    if (
+      generalStockFiles.length === 0 &&
+      !generalStockMapping &&
+      snapshots.length === 0 &&
+      sorterSnapshots.length === 0 &&
+      recSnapshots.length === 0 &&
+      expSnapshots.length === 0
+    ) {
+      return;
+    }
+    setCloudError(null);
+    lastAutoSyncKeyRef.current = '';
+    lastAutoSorterSyncKeyRef.current = '';
+    lastAutoGeneralSyncKeyRef.current = '';
+    lastAutoRecSyncKeyRef.current = '';
+    lastAutoExpSyncKeyRef.current = '';
+
+    let publishedNow = false;
+    let user = auth.currentUser;
+    const generalNeedsSync =
+      needsGeneralCloudPublish ||
+      ((generalStockFiles.length > 0 || Boolean(generalStockMapping)) &&
+        generalCloudHashes.size === 0 &&
+        !generalCloudMappingHash);
+    const pickingNeedsSync =
+      needsCloudPublish || (snapshots.length > 0 && cloudSnapshotHashes.size === 0);
+    const sorterNeedsSync =
+      needsSorterCloudPublish || (sorterSnapshots.length > 0 && sorterCloudHashes.size === 0);
+    const recNeedsSync =
+      needsRecCloudPublish || (recSnapshots.length > 0 && recCloudHashes.size === 0);
+    const expNeedsSync =
+      needsExpCloudPublish || (expSnapshots.length > 0 && expCloudHashes.size === 0);
+
+    const hasLocalChanges =
+      generalNeedsSync || pickingNeedsSync || sorterNeedsSync || recNeedsSync || expNeedsSync;
+
+    if (!user && hasLocalChanges && !isFirestoreQuotaExceeded()) {
+      try {
+        const cred = await signInWithPopup(auth, googleProvider);
+        user = cred.user;
+      } catch {
+        setCloudError(
+          'Entre com sua conta Google para publicar os dados na nuvem e liberar o link para outras pessoas.'
+        );
+        return;
+      }
+    }
+
+    if (user?.emailVerified && !isFirestoreQuotaExceeded()) {
+      if (generalNeedsSync && (generalStockFiles.length > 0 || generalStockMapping)) {
+        const okGeneral = await syncGeneralStockToCloud(
+          generalStockFiles,
+          generalStockMapping,
+          user
+        );
+        if (!okGeneral) return;
+        publishedNow = true;
+      }
+      if (pickingNeedsSync && snapshots.length > 0) {
+        const okPicking = await syncSnapshotsToCloud(snapshots, user);
+        if (!okPicking) return;
+        publishedNow = true;
+      }
+      if (sorterNeedsSync && sorterSnapshots.length > 0) {
+        const okSorter = await syncSorterSnapshotsToCloud(sorterSnapshots, user);
+        if (!okSorter) return;
+        publishedNow = true;
+      }
+      if (recNeedsSync && recSnapshots.length > 0) {
+        const okRec = await syncSectorSnapshotsToCloud('recebimento', recSnapshots, user);
+        if (!okRec) return;
+        publishedNow = true;
+      }
+      if (expNeedsSync && expSnapshots.length > 0) {
+        const okExp = await syncSectorSnapshotsToCloud('expedicao', expSnapshots, user);
+        if (!okExp) return;
+        publishedNow = true;
+      }
+    }
+
+    const shareUrl = buildShareUrl(panelId, true);
+    setLastShareUrl(shareUrl);
+
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      copied = true;
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = shareUrl;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+
+    setShareCopied(copied);
+    if (copied) {
+      setTimeout(() => setShareCopied(false), 2600);
+    }
+
+    const syncedDatesText =
+      lastPublishedDatesRef.current.length > 0
+        ? ` (${lastPublishedDatesRef.current.join(', ')})`
+        : '';
+
+    setUploadNotice(
+      publishedNow
+        ? `Link ao vivo atualizado${syncedDatesText}! Qualquer alteração em ESTOQUE GERAL, PICKING, SORTER, RECEBIMENTO ou EXPEDIÇÃO atualizará este mesmo link automaticamente.`
+        : 'Link ao vivo copiado! Qualquer alteração em ESTOQUE GERAL, PICKING, SORTER, RECEBIMENTO ou EXPEDIÇÃO atualizará este mesmo link automaticamente.'
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-[#090B10] text-slate-100 flex">
+      {/* Hidden multi-file input */}
+      <input
+        id="hidden-workbook-upload"
+        name="workbookFiles"
+        aria-label="Selecionar planilhas para upload"
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept=".xlsx,.xls,.xlsm,.xlsb,.ods,.csv,.tsv,.txt,.xml,.html"
+        onChange={(e) => {
+          const files = Array.from(e.target.files || []);
+          if (files.length > 0) handleFilesSelected(files);
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+
+      {/* Mobile Sidebar Backdrop */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/60 lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
+
+      {/* Left Sidebar — Warm Cream Canvas (Fixed while scrolling) */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-[#EAE6DF] bg-[#FAF8F5] text-zinc-900 transition-transform lg:translate-x-0 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        {/* Brand Header */}
+        <div className="flex items-center justify-between gap-2 px-5 pt-6 pb-7">
+          <div className="flex min-w-0 items-center gap-3">
+            <CeaSymbolBadge transparentBg sizeClass="h-11 w-[52px]" />
+            <div className="min-w-0 font-serif text-[14px] font-bold leading-tight tracking-tight text-zinc-900">
+              POSIÇÕES
+              <br />
+              TRANSITÓRIAS
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-200/60 lg:hidden shrink-0"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Navigation Links: ESTOQUE GERAL (Principal) + PICKING, SORTER, RECEBIMENTO, EXPEDIÇÃO */}
+        <nav className="flex-1 space-y-1.5 overflow-y-auto px-3">
+          {/* ESTOQUE GERAL — Aba Principal + Sub-abas */}
+          <div className="space-y-1">
+            <div
+              className={`flex w-full items-center justify-between rounded-xl transition-all ${
+                activeModuleTab === 'estoque_geral'
+                  ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
+                  : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveModuleTab('estoque_geral');
+                  setMobileMenuOpen(false);
+                }}
+                className="flex flex-1 items-center gap-2.5 px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider whitespace-nowrap min-w-0"
+              >
+                <LayoutGrid className="h-4 w-4 shrink-0" />
+                <span>ESTOQUE GERAL</span>
+              </button>
+              <button
+                type="button"
+                aria-expanded={generalExpanded}
+                aria-label="Expandir subabas de ESTOQUE GERAL"
+                onClick={() => setGeneralExpanded((prev) => !prev)}
+                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    generalExpanded ? 'rotate-0' : '-rotate-90'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {generalExpanded && (
+              <div className="ml-3 space-y-1 border-l border-[#E2DDD4] pl-2.5">
+                <button
+                  type="button"
+                  disabled={generalStockFiles.length === 0 && !generalStockMapping}
+                  onClick={() => {
+                    setActiveModuleTab('estoque_geral');
+                    setGeneralSection('overview');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
+                    generalStockFiles.length === 0 && !generalStockMapping
+                      ? 'cursor-not-allowed text-zinc-400'
+                      : activeModuleTab === 'estoque_geral' && generalSection === 'overview'
+                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                  }`}
+                >
+                  <Boxes className="h-3.5 w-3.5 shrink-0" />
+                  <span>VISÃO GERAL</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={generalStockFiles.length === 0}
+                  onClick={() => {
+                    setActiveModuleTab('estoque_geral');
+                    setGeneralSection('history');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all ${
+                    generalStockFiles.length === 0
+                      ? 'cursor-not-allowed text-zinc-400'
+                      : activeModuleTab === 'estoque_geral' && generalSection === 'history'
+                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                  }`}
+                >
+                  <History className="h-3.5 w-3.5 shrink-0" />
+                  <span className="leading-tight">
+                    HISTÓRICO E<br />
+                    COMPARATIVO
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="my-2 border-t border-[#EAE6DF]" />
+
+          {/* PICKING Parent Tab */}
+          <div className="space-y-1">
+            <div
+              className={`flex w-full items-center justify-between rounded-xl transition-all ${
+                activeModuleTab === 'inventario'
+                  ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
+                  : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveModuleTab('inventario');
+                  setMobileMenuOpen(false);
+                }}
+                className="flex flex-1 items-center gap-2.5 px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider leading-tight min-w-0"
+              >
+                <Layers className="h-4 w-4 shrink-0" />
+                <span>PICKING</span>
+              </button>
+              <button
+                type="button"
+                aria-expanded={inventoryExpanded}
+                aria-label="Expandir subabas de PICKING"
+                onClick={() => setInventoryExpanded((prev) => !prev)}
+                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    inventoryExpanded ? 'rotate-0' : '-rotate-90'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Sub-abas de INVENTÁRIO */}
+            {inventoryExpanded && (
+              <div className="ml-3 space-y-1 border-l border-[#E2DDD4] pl-2.5">
+                <button
+                  type="button"
+                  disabled={!activeSnapshot}
+                  onClick={() => {
+                    setActiveModuleTab('inventario');
+                    setMainSection('overview');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
+                    !activeSnapshot
+                      ? 'cursor-not-allowed text-zinc-400'
+                      : activeModuleTab === 'inventario' && mainSection === 'overview'
+                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                  }`}
+                >
+                  <Boxes className="h-3.5 w-3.5 shrink-0" />
+                  <span>VISÃO GERAL</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!activeSnapshot}
+                  onClick={() => {
+                    setActiveModuleTab('inventario');
+                    setMainSection('recovered');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all ${
+                    !activeSnapshot
+                      ? 'cursor-not-allowed text-zinc-400'
+                      : activeModuleTab === 'inventario' && mainSection === 'recovered'
+                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                  }`}
+                >
+                  <PackageCheck className="h-3.5 w-3.5 shrink-0" />
+                  <span className="leading-tight">
+                    RECUPERADOS E<br />
+                    PENDENTES
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="my-2 border-t border-[#EAE6DF]" />
+
+          {/* SORTER Parent Tab + Sub-tabs */}
+          <div className="space-y-1">
+            <div
+              className={`flex w-full items-center justify-between rounded-xl transition-all ${
+                activeModuleTab === 'sorter'
+                  ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
+                  : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveModuleTab('sorter');
+                  setMobileMenuOpen(false);
+                }}
+                className="flex flex-1 items-center gap-2.5 px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider min-w-0"
+              >
+                <Workflow className="h-4 w-4 shrink-0" />
+                <span>SORTER</span>
+              </button>
+              <button
+                type="button"
+                aria-expanded={sorterExpanded}
+                aria-label="Expandir subabas de SORTER"
+                onClick={() => setSorterExpanded((prev) => !prev)}
+                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    sorterExpanded ? 'rotate-0' : '-rotate-90'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {sorterExpanded && (
+              <div className="ml-3 space-y-1 border-l border-[#E2DDD4] pl-2.5">
+                <button
+                  type="button"
+                  disabled={!activeSorterSnapshot}
+                  onClick={() => {
+                    setActiveModuleTab('sorter');
+                    setSorterSection('overview');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
+                    !activeSorterSnapshot
+                      ? 'cursor-not-allowed text-zinc-400'
+                      : activeModuleTab === 'sorter' && sorterSection === 'overview'
+                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                  }`}
+                >
+                  <Boxes className="h-3.5 w-3.5 shrink-0" />
+                  <span>VISÃO GERAL</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!activeSorterSnapshot}
+                  onClick={() => {
+                    setActiveModuleTab('sorter');
+                    setSorterSection('detailed');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
+                    !activeSorterSnapshot
+                      ? 'cursor-not-allowed text-zinc-400'
+                      : activeModuleTab === 'sorter' && sorterSection === 'detailed'
+                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                  }`}
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
+                  <span>VISÃO DETALHADA</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!activeSorterSnapshot}
+                  onClick={() => {
+                    setActiveModuleTab('sorter');
+                    setSorterSection('history');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all ${
+                    !activeSorterSnapshot
+                      ? 'cursor-not-allowed text-zinc-400'
+                      : activeModuleTab === 'sorter' && sorterSection === 'history'
+                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                  }`}
+                >
+                  <History className="h-3.5 w-3.5 shrink-0" />
+                  <span className="leading-tight">
+                    HISTÓRICO E<br />
+                    COMPARATIVO
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="my-2 border-t border-[#EAE6DF]" />
+
+          {/* RECEBIMENTO Parent Tab + Sub-tabs */}
+          <div className="space-y-1">
+            <div
+              className={`flex w-full items-center justify-between rounded-xl transition-all ${
+                activeModuleTab === 'recebimento'
+                  ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
+                  : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveModuleTab('recebimento');
+                  setMobileMenuOpen(false);
+                }}
+                className="flex flex-1 items-center gap-2.5 px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider min-w-0"
+              >
+                <Inbox className="h-4 w-4 shrink-0" />
+                <span>RECEBIMENTO</span>
+              </button>
+              <button
+                type="button"
+                aria-expanded={recExpanded}
+                aria-label="Expandir subabas de RECEBIMENTO"
+                onClick={() => setRecExpanded((prev) => !prev)}
+                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    recExpanded ? 'rotate-0' : '-rotate-90'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {recExpanded && (
+              <div className="ml-3 space-y-1 border-l border-[#E2DDD4] pl-2.5">
+                <button
+                  type="button"
+                  disabled={!recDerived.activeSnapshot}
+                  onClick={() => {
+                    setActiveModuleTab('recebimento');
+                    setRecSection('overview');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
+                    !recDerived.activeSnapshot
+                      ? 'cursor-not-allowed text-zinc-400'
+                      : activeModuleTab === 'recebimento' && recSection === 'overview'
+                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                  }`}
+                >
+                  <Boxes className="h-3.5 w-3.5 shrink-0" />
+                  <span>VISÃO GERAL</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!recDerived.activeSnapshot}
+                  onClick={() => {
+                    setActiveModuleTab('recebimento');
+                    setRecSection('recovered');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all ${
+                    !recDerived.activeSnapshot
+                      ? 'cursor-not-allowed text-zinc-400'
+                      : activeModuleTab === 'recebimento' && recSection === 'recovered'
+                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                  }`}
+                >
+                  <History className="h-3.5 w-3.5 shrink-0" />
+                  <span className="leading-tight">
+                    HISTÓRICO E<br />
+                    COMPARATIVO
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="my-2 border-t border-[#EAE6DF]" />
+
+          {/* EXPEDIÇÃO Parent Tab + Sub-tabs */}
+          <div className="space-y-1">
+            <div
+              className={`flex w-full items-center justify-between rounded-xl transition-all ${
+                activeModuleTab === 'expedicao'
+                  ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
+                  : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveModuleTab('expedicao');
+                  setMobileMenuOpen(false);
+                }}
+                className="flex flex-1 items-center gap-2.5 px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider min-w-0"
+              >
+                <Truck className="h-4 w-4 shrink-0" />
+                <span>EXPEDIÇÃO</span>
+              </button>
+              <button
+                type="button"
+                aria-expanded={expExpanded}
+                aria-label="Expandir subabas de EXPEDIÇÃO"
+                onClick={() => setExpExpanded((prev) => !prev)}
+                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    expExpanded ? 'rotate-0' : '-rotate-90'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {expExpanded && (
+              <div className="ml-3 space-y-1 border-l border-[#E2DDD4] pl-2.5">
+                <button
+                  type="button"
+                  disabled={!expDerived.activeSnapshot}
+                  onClick={() => {
+                    setActiveModuleTab('expedicao');
+                    setExpSection('overview');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
+                    !expDerived.activeSnapshot
+                      ? 'cursor-not-allowed text-zinc-400'
+                      : activeModuleTab === 'expedicao' && expSection === 'overview'
+                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                  }`}
+                >
+                  <Boxes className="h-3.5 w-3.5 shrink-0" />
+                  <span>VISÃO GERAL</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!expDerived.activeSnapshot}
+                  onClick={() => {
+                    setActiveModuleTab('expedicao');
+                    setExpSection('recovered');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all ${
+                    !expDerived.activeSnapshot
+                      ? 'cursor-not-allowed text-zinc-400'
+                      : activeModuleTab === 'expedicao' && expSection === 'recovered'
+                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                  }`}
+                >
+                  <History className="h-3.5 w-3.5 shrink-0" />
+                  <span className="leading-tight">
+                    HISTÓRICO E<br />
+                    COMPARATIVO
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+        </nav>
+
+        {/* Minimal Clean Footer — Management controls hidden in shared/read-only mode */}
+        {(canManageFiles || !isSharedLinkMode) && (
+          <div className="px-4 py-4 border-t border-[#EAE6DF]">
+            {canManageFiles ? (
+              activeModuleTab === 'estoque_geral' ? (
+                generalStockFiles.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={handleClearAllGeneralStock}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {confirmClearGeneralStock ? 'Confirmar limpeza?' : 'Limpar relatórios CDA'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      generalUploadIntentRef.current = 'auto';
+                      fileInputRef.current?.click();
+                    }}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                  >
+                    <Paperclip className="h-3.5 w-3.5" />
+                    Anexar Planilha Geral
+                  </button>
+                )
+              ) : activeModuleTab === 'sorter' ? (
+                sorterSnapshots.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={handleClearAllSorter}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {confirmClearSorter ? 'Confirmar limpeza Sorter?' : 'Limpar histórico Sorter'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                  >
+                    <Paperclip className="h-3.5 w-3.5" />
+                    Anexar Planilha Sorter
+                  </button>
+                )
+              ) : activeModuleTab === 'recebimento' ? (
+                recSnapshots.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearAllSector('recebimento')}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {confirmClearRec ? 'Confirmar limpeza?' : 'Limpar Recebimento'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                  >
+                    <Paperclip className="h-3.5 w-3.5" />
+                    Anexar Planilha Recebimento
+                  </button>
+                )
+              ) : activeModuleTab === 'expedicao' ? (
+                expSnapshots.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearAllSector('expedicao')}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {confirmClearExp ? 'Confirmar limpeza?' : 'Limpar Expedição'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                  >
+                    <Paperclip className="h-3.5 w-3.5" />
+                    Anexar Planilha Expedição
+                  </button>
+                )
+              ) : snapshots.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={handleClearAll}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {confirmClear ? 'Confirmar limpeza?' : 'Limpar histórico'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={downloadTemplateXlsx}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Baixar Modelo (.xlsx)
+                </button>
+              )
+            ) : (
+              <button
+                type="button"
+                onClick={handleAdminSignIn}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-[11px] font-medium text-zinc-400 transition-colors hover:bg-zinc-200/50 hover:text-zinc-700"
+              >
+                <Lock className="h-3 w-3" />
+                Acesso administrador
+              </button>
+            )}
+          </div>
+        )}
+      </aside>
+
+      {/* Main Dark Content Pane — Seasonal Monthly Theme + Shared Header + Shared Ambient Watermark */}
+      <div
+        className="relative flex min-w-0 flex-1 flex-col overflow-x-hidden lg:pl-64"
+        style={
+          {
+            backgroundImage: monthlyTheme.radialBackground,
+            '--beam-color-1': monthlyTheme.beamColor1,
+            '--beam-color-2': monthlyTheme.beamColor2,
+            '--beam-color-3': monthlyTheme.beamColor3 ?? monthlyTheme.beamColor1,
+            '--beam-color-4': monthlyTheme.beamColor4 ?? monthlyTheme.beamColor2,
+          } as React.CSSProperties
+        }
+      >
+        {/* Minimalist Falling Snow Ambient Background in December */}
+        {monthlyTheme.seasonalIcon === 'christmas' && <SnowfallOverlay />}
+
+        {/* Shared Ambient Background Watermark across ALL tabs */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 left-0 lg:left-64 z-0 flex items-center justify-center overflow-hidden opacity-[0.085]"
+        >
+          <SeasonalBrandLockup variant="watermark" theme={monthlyTheme} />
+        </div>
+
+        {/* Top Utility Header */}
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-6 border-b border-white/[0.06] bg-[#090B10]/85 px-6 backdrop-blur-md lg:static lg:z-10 lg:border-b-0 lg:bg-transparent lg:px-10 lg:backdrop-blur-none">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="rounded-lg border border-white/10 p-2 text-slate-300 hover:bg-white/10 lg:hidden"
+              aria-label="Abrir menu"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (activeModuleTab === 'sorter') {
+                  setActiveModuleTab('sorter');
+                  setSorterExpanded(true);
+                  setSorterSection('overview');
+                } else if (activeModuleTab === 'inventario') {
+                  setActiveModuleTab('inventario');
+                  setInventoryExpanded(true);
+                  setMainSection('overview');
+                } else if (activeModuleTab === 'recebimento') {
+                  setActiveModuleTab('recebimento');
+                  setRecExpanded(true);
+                  setRecSection('overview');
+                } else if (activeModuleTab === 'expedicao') {
+                  setActiveModuleTab('expedicao');
+                  setExpExpanded(true);
+                  setExpSection('overview');
+                } else {
+                  setActiveModuleTab('estoque_geral');
+                  setGeneralExpanded(true);
+                  setGeneralSection('overview');
+                }
+              }}
+              className="inline-flex items-center gap-2 font-mono text-[11px] font-medium tracking-wider text-slate-400 transition-colors hover:text-white whitespace-nowrap shrink-0"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>
+                {activeModuleTab === 'estoque_geral'
+                  ? `ESTOQUE GERAL · ${
+                      generalSection === 'overview'
+                        ? 'VISÃO GERAL'
+                        : 'HISTÓRICO E COMPARATIVO'
+                    }`
+                  : activeModuleTab === 'inventario'
+                    ? `PICKING · ${
+                        mainSection === 'overview' ? 'VISÃO GERAL' : 'RECUPERADOS E PENDENTES'
+                      }`
+                    : activeModuleTab === 'sorter'
+                      ? `SORTER · ${
+                          sorterSection === 'overview'
+                            ? 'VISÃO GERAL'
+                            : sorterSection === 'detailed'
+                              ? 'VISÃO DETALHADA'
+                              : 'HISTÓRICO E COMPARATIVO'
+                        }`
+                      : activeModuleTab === 'recebimento'
+                        ? `RECEBIMENTO · ${
+                            recSection === 'overview'
+                              ? 'VISÃO GERAL'
+                              : 'HISTÓRICO E COMPARATIVO'
+                          }`
+                        : `EXPEDIÇÃO · ${
+                            expSection === 'overview'
+                              ? 'VISÃO GERAL'
+                              : 'HISTÓRICO E COMPARATIVO'
+                          }`}
+              </span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            {canExportActiveTab && (
+              <button
+                type="button"
+                onClick={handleExportActiveTabExcel}
+                className="glow-card inline-flex items-center gap-2 rounded-full border border-emerald-400/25 bg-emerald-500/12 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-emerald-200 backdrop-blur-md transition-colors hover:border-emerald-300/45 hover:bg-emerald-500/20 hover:text-white whitespace-nowrap shrink-0"
+                title="Exportar a aba atual em tabela Excel (.xlsx)"
+              >
+                <Download className="h-3.5 w-3.5 text-emerald-300" />
+                <span>EXPORTAR EXCEL</span>
+              </button>
+            )}
+
+            {isSharedLinkMode && (
+              <button
+                type="button"
+                onClick={() => void refreshSharedFromServer()}
+                disabled={isRefreshingShared}
+                className="glow-card inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#101217]/80 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-100 backdrop-blur-md transition-colors hover:border-white/35 hover:bg-white/[0.08] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 text-slate-300 ${
+                    isRefreshingShared ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>{isRefreshingShared ? 'ATUALIZANDO...' : 'ATUALIZAR'}</span>
+              </button>
+            )}
+
+            {(() => {
+              const activeWb =
+                activeModuleTab === 'estoque_geral'
+                  ? generalStockWorkbook
+                  : activeModuleTab === 'sorter'
+                    ? sorterWorkbook
+                    : activeModuleTab === 'recebimento'
+                      ? recDerived.workbook
+                      : activeModuleTab === 'expedicao'
+                        ? expDerived.workbook
+                        : workbook;
+              const activeSheetIdx =
+                activeModuleTab === 'estoque_geral'
+                  ? generalStockSheetIndex
+                  : activeModuleTab === 'sorter'
+                    ? sorterSelectedSheetIndex
+                    : activeModuleTab === 'recebimento'
+                      ? recDerived.selectedSheetIndex
+                      : activeModuleTab === 'expedicao'
+                        ? expDerived.selectedSheetIndex
+                        : selectedSheetIndex;
+              if (!canManageFiles || !activeWb || activeWb.sheets.length <= 1) return null;
+              return (
+                <select
+                  id="active-sheet-select"
+                  name="activeSheetIndex"
+                  value={activeSheetIdx}
+                  onChange={(e) => handleSheetChange(Number(e.target.value))}
+                  aria-label="Selecionar aba da planilha"
+                  className="hidden h-9 rounded-full border border-white/15 bg-[#101217]/80 px-3.5 text-xs font-medium text-slate-200 backdrop-blur-md focus:border-blue-500 focus:outline-none sm:block"
+                >
+                  {activeWb.sheets.map((s, idx) => (
+                    <option key={`${s.name}-${idx}`} value={idx}>
+                      Aba: {s.name}
+                    </option>
+                  ))}
+                </select>
+              );
+            })()}
+
+            {canManageFiles && (
+              <button
+                type="button"
+                onClick={() => {
+                  generalUploadIntentRef.current = 'auto';
+                  fileInputRef.current?.click();
+                }}
+                className="glow-card inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#101217]/80 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-100 backdrop-blur-md transition-colors hover:border-white/35 hover:bg-white/[0.08] whitespace-nowrap shrink-0"
+              >
+                <Paperclip className="h-3.5 w-3.5 text-slate-300" />
+                <span>
+                  ANEXAR NOVO ARQUIVO ·{' '}
+                  {MODULE_TABS.find((t) => t.id === activeModuleTab)?.label}
+                </span>
+              </button>
+            )}
+
+            {canManageFiles &&
+              ((activeModuleTab === 'estoque_geral' && generalStockFiles.length > 0) ||
+                (activeModuleTab === 'inventario' && snapshots.length > 0) ||
+                (activeModuleTab === 'sorter' && sorterSnapshots.length > 0) ||
+                (activeModuleTab === 'recebimento' && recSnapshots.length > 0) ||
+                (activeModuleTab === 'expedicao' && expSnapshots.length > 0)) && (
+                <button
+                  type="button"
+                  onClick={() => setFilesModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#101217]/80 px-3.5 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-300 backdrop-blur-md transition-colors hover:border-white/35 hover:text-white whitespace-nowrap shrink-0"
+                  title="Ver e gerenciar arquivos carregados"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
+                  <span>
+                    ARQUIVOS (
+                    {activeModuleTab === 'estoque_geral'
+                      ? generalStockFiles.length
+                      : activeModuleTab === 'sorter'
+                        ? sorterSnapshots.length
+                        : activeModuleTab === 'recebimento'
+                          ? recSnapshots.length
+                          : activeModuleTab === 'expedicao'
+                            ? expSnapshots.length
+                            : snapshots.length}
+                    )
+                  </span>
+                </button>
+              )}
+
+            {canManageFiles && (
+              <button
+                type="button"
+                onClick={handleShare}
+                disabled={
+                  (generalStockFiles.length === 0 &&
+                    !generalStockMapping &&
+                    snapshots.length === 0 &&
+                    sorterSnapshots.length === 0 &&
+                    recSnapshots.length === 0 &&
+                    expSnapshots.length === 0) ||
+                  isSyncingCloud ||
+                  isSyncingSorterCloud ||
+                  isSyncingGeneralCloud ||
+                  isSyncingRecCloud ||
+                  isSyncingExpCloud
+                }
+                className="glow-card inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#101217]/80 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-100 backdrop-blur-md transition-colors hover:border-white/35 hover:bg-white/[0.08] disabled:opacity-40 whitespace-nowrap shrink-0"
+              >
+                {isSyncingCloud ||
+                isSyncingSorterCloud ||
+                isSyncingGeneralCloud ||
+                isSyncingRecCloud ||
+                isSyncingExpCloud ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                    PUBLICANDO...
+                  </>
+                ) : shareCopied ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    LINK COPIADO
+                  </>
+                ) : (
+                  <>
+                    <Link2 className="h-3.5 w-3.5 text-slate-300" />
+                    COMPARTILHAR
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Main Viewport */}
+        <main className="relative z-10 flex-1 px-6 pb-10 pt-2 lg:px-10">
+          {cloudQuotaExceeded && (
+            <div className="mx-auto mb-5 max-w-[1360px] rounded-xl border border-amber-400/35 bg-amber-500/12 px-4 py-3 text-xs text-amber-100 backdrop-blur-md">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-amber-200">
+                      Cota diária gratuita da nuvem (Firestore) atingida hoje
+                    </p>
+                    <p className="text-amber-100/85">
+                      Os dados compartilhados em nuvem ficam temporariamente indisponíveis até a
+                      cota reiniciar automaticamente amanhã ou o plano do banco ser atualizado.
+                    </p>
+                  </div>
+                </div>
+                {!isSharedLinkMode && (
+                  <a
+                    href={FIRESTORE_QUOTA_UPGRADE_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-300/40 bg-amber-400/20 px-3 py-1.5 font-mono text-[11px] font-semibold text-amber-100 transition hover:bg-amber-400/30"
+                  >
+                    VER BANCO NO FIREBASE
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
+          {!storageReady ? (
+            <div className="mx-auto max-w-4xl py-20 text-center font-mono text-xs text-slate-400">
+              Carregando arquivos gravados...
+            </div>
+          ) : (() => {
+            if (activeModuleTab === 'estoque_geral') {
+              if (!activeGeneralStockFile && !generalStockMapping) {
+                if (isSharedLinkMode || true) {
+                  return (
+                    <div className="mx-auto max-w-2xl py-16">
+                      <div className="glow-card rounded-2xl border border-white/[0.08] bg-[#101217]/75 p-8 text-center backdrop-blur-md">
+                        <div className="mx-auto mb-4 flex justify-center">
+                          <CeaSymbolBadge bgColor={monthlyTheme.accentHex} sizeClass="h-12 w-12" />
+                        </div>
+                        <h2 className="text-lg font-bold text-white">
+                          Estoque Geral aguardando arquivos
+                        </h2>
+                        <p className="mt-2 text-sm text-slate-300">
+                          A aba principal ESTOQUE GERAL exibe a visão consolidada por FASE a partir do Relatório de Estoque CDA.
+                        </p>
+                        <div className="mt-6 flex flex-wrap justify-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => void handleLoadGeneralStockDemo()}
+                            className="inline-flex items-center gap-2 rounded-xl px-5 py-2.5 font-mono text-xs font-semibold text-white transition hover:opacity-90 shadow-lg"
+                            style={{ backgroundColor: monthlyTheme.accentHex }}
+                          >
+                            <Sparkles className="h-4 w-4" />
+                            CARREGAR DADOS DE DEMONSTRAÇÃO
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void refreshSharedFromServer()}
+                            className="inline-flex items-center gap-2 rounded-full border border-white/15 px-5 py-2 font-mono text-xs font-semibold text-slate-200 transition hover:bg-white/10"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            Atualizar painel
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <FileDropZone
+                    mode="estoque_geral"
+                    onFilesSelected={(files) => {
+                      generalUploadIntentRef.current = 'auto';
+                      handleFilesSelected(files);
+                    }}
+                    isLoading={isLoading}
+                    error={parseError}
+                  />
+                );
+              }
+
+              return (
+                <div className="mx-auto max-w-[1360px] space-y-6">
+                  {/* Shared Seasonal Operation Header Banner */}
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <SeasonalBrandLockup variant="header" theme={monthlyTheme} />
+
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-4 py-1.5 font-mono text-[11px] font-semibold tracking-wider backdrop-blur-md ${monthlyTheme.pillBorderClass} ${monthlyTheme.pillBgClass} ${monthlyTheme.pillTextClass}`}
+                      >
+                        {monthlyTheme.seasonalIcon === 'christmas' ? (
+                          <Snowflake className="h-3 w-3" />
+                        ) : (
+                          <Sparkles className="h-3 w-3" />
+                        )}
+                        {monthlyTheme.monthLabel}
+                      </span>
+                      <span
+                        className={`rounded-full px-4 py-1.5 font-mono text-[11px] font-bold tracking-wider ${monthlyTheme.campaignBadgeClass}`}
+                      >
+                        {monthlyTheme.campaignTag}
+                      </span>
+                    </div>
+                  </div>
+
+                  {!isSharedLinkMode &&
+                    (needsGeneralCloudPublish ||
+                      needsCloudPublish ||
+                      needsSorterCloudPublish ||
+                      needsRecCloudPublish ||
+                      needsExpCloudPublish) &&
+                    !currentUser?.emailVerified && (
+                      <div className="glow-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100 backdrop-blur-md">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <CloudUpload className="h-4 w-4 shrink-0 text-amber-300" />
+                          <span>
+                            Conecte sua conta Google uma única vez para que qualquer alteração ou nova planilha em qualquer aba atualize o link compartilhado automaticamente.
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleShare}
+                          disabled={
+                            isSyncingCloud ||
+                            isSyncingSorterCloud ||
+                            isSyncingGeneralCloud ||
+                            isSyncingRecCloud ||
+                            isSyncingExpCloud
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-mono text-[11px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
+                          style={{ backgroundColor: monthlyTheme.accentHex }}
+                        >
+                          {isSyncingCloud ||
+                          isSyncingSorterCloud ||
+                          isSyncingGeneralCloud ||
+                          isSyncingRecCloud ||
+                          isSyncingExpCloud ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              SINCRONIZANDO...
+                            </>
+                          ) : (
+                            <>
+                              <CloudUpload className="h-3.5 w-3.5" />
+                              ATIVAR SINCRONIZAÇÃO AO VIVO
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
+
+                  {!isSharedLinkMode && isSyncingGeneralCloud && (
+                    <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 px-4 py-2 font-mono text-[11px] text-blue-200 backdrop-blur-md">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                      <span>Atualizando Estoque Geral no link compartilhado automaticamente...</span>
+                    </div>
+                  )}
+
+                  {cloudError && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-red-200 backdrop-blur-md">
+                      <span>{cloudError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setCloudError(null)}
+                        aria-label="Fechar erro"
+                        className="rounded p-0.5 text-red-300 hover:bg-red-500/20"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {loadingStatus && (
+                    <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/30 bg-blue-500/10 px-4 py-2.5 font-mono text-xs text-blue-200 backdrop-blur-md">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                      <span>{loadingStatus}</span>
+                    </div>
+                  )}
+
+                  {parseError && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-red-200 backdrop-blur-md">
+                      <span>{parseError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setParseError(null)}
+                        aria-label="Fechar erro de leitura"
+                        className="rounded p-0.5 text-red-300 hover:bg-red-500/20"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {uploadNotice && (
+                    <div className="glow-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200 backdrop-blur-md">
+                      <span>{uploadNotice}</span>
+                      <button
+                        type="button"
+                        onClick={() => setUploadNotice(null)}
+                        aria-label="Fechar aviso"
+                        className="rounded p-0.5 text-emerald-300 hover:bg-emerald-500/20"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  <GeneralStockDashboard
+                    reports={generalStockFiles}
+                    activeReport={activeGeneralStockFile}
+                    mapping={generalStockMapping}
+                    activeSubTab={generalSection}
+                    onSelectReport={setActiveGeneralStockId}
+                    onRequestUploadReport={() => {
+                      generalUploadIntentRef.current = 'report';
+                      fileInputRef.current?.click();
+                    }}
+                    onRequestUploadMapping={() => {
+                      generalUploadIntentRef.current = 'mapping';
+                      fileInputRef.current?.click();
+                    }}
+                    readOnly={!canManageFiles}
+                    accentHex={monthlyTheme.accentHex}
+                    accentSoftHex={monthlyTheme.accentSoftHex}
+                  />
+                </div>
+              );
+            }
+
+            const isSorterView = activeModuleTab === 'sorter';
+
+            if (isSorterView) {
+              if (!activeSorterSnapshot) {
+                if (isSharedLinkMode || true) {
+                  return (
+                    <div className="mx-auto max-w-2xl py-16">
+                      <div className="glow-card rounded-2xl border border-white/[0.08] bg-[#101217]/75 p-8 text-center backdrop-blur-md">
+                        <div className="mx-auto mb-4 flex justify-center">
+                          <CeaSymbolBadge bgColor={monthlyTheme.accentHex} sizeClass="h-12 w-12" />
+                        </div>
+                        <h2 className="text-lg font-bold text-white">
+                          Painel Sorter aguardando arquivos
+                        </h2>
+                        <p className="mt-2 text-sm text-slate-300">
+                          Os dados da aba SORTER ainda não foram sincronizados. Você pode carregar dados de demonstração ou atualizar.
+                        </p>
+                        <div className="mt-6 flex flex-wrap justify-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => void handleLoadSorterDemo()}
+                            className="inline-flex items-center gap-2 rounded-xl px-5 py-2.5 font-mono text-xs font-semibold text-white transition hover:opacity-90 shadow-lg"
+                            style={{ backgroundColor: monthlyTheme.accentHex }}
+                          >
+                            <Sparkles className="h-4 w-4" />
+                            CARREGAR SORTER DE DEMONSTRAÇÃO
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void refreshSharedFromServer()}
+                            className="inline-flex items-center gap-2 rounded-full border border-white/15 px-5 py-2 font-mono text-xs font-semibold text-slate-200 transition hover:bg-white/10"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            Atualizar painel
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <FileDropZone
+                    mode="sorter"
+                    onFilesSelected={handleFilesSelected}
+                    isLoading={isLoading}
+                    error={parseError}
+                  />
+                );
+              }
+
+              return (
+                <div className="mx-auto max-w-[1360px] space-y-6">
+                  {/* Shared Seasonal Operation Header Banner */}
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <SeasonalBrandLockup variant="header" theme={monthlyTheme} />
+
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-4 py-1.5 font-mono text-[11px] font-semibold tracking-wider backdrop-blur-md ${monthlyTheme.pillBorderClass} ${monthlyTheme.pillBgClass} ${monthlyTheme.pillTextClass}`}
+                      >
+                        {monthlyTheme.seasonalIcon === 'christmas' ? (
+                          <Snowflake className="h-3 w-3" />
+                        ) : (
+                          <Sparkles className="h-3 w-3" />
+                        )}
+                        {monthlyTheme.monthLabel}
+                      </span>
+                      <span
+                        className={`rounded-full px-4 py-1.5 font-mono text-[11px] font-bold tracking-wider ${monthlyTheme.campaignBadgeClass}`}
+                      >
+                        {monthlyTheme.campaignTag}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Discreet Global Filter Strip: Floating Calendar + Sorter */}
+                  <div className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-1 py-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px] tracking-wider text-slate-500">
+                        <Filter
+                          className="h-3 w-3 opacity-80"
+                          style={{ color: monthlyTheme.accentSoftHex }}
+                        />
+                        <span>FILTROS</span>
+                      </span>
+
+                      <DateMultiPicker
+                        availableDays={sorterAvailableDays}
+                        selectedDateKeys={sorterDateKeys}
+                        onChange={setSorterDateKeys}
+                        accentHex={monthlyTheme.accentHex}
+                      />
+
+                      <div className="inline-flex h-6 items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#0B0D11]/75 px-2.5 font-mono text-[10px] text-slate-300 transition-colors hover:border-white/20">
+                        <Workflow
+                          className="h-2.5 w-2.5 shrink-0 opacity-80"
+                          style={{ color: monthlyTheme.accentSoftHex }}
+                        />
+                        <select
+                          id="sorter-filter-select"
+                          name="sorterFilter"
+                          aria-label="Filtrar por Sorter"
+                          value={sorterFilter}
+                          onChange={(e) => setSorterFilter(e.target.value)}
+                          className="bg-transparent font-mono text-[10px] text-slate-200 focus:outline-none"
+                        >
+                          <option value="ALL" className="bg-[#0B0D11]">
+                            Sorter: Todos
+                          </option>
+                          {sorterAvailableList.map((sName) => (
+                            <option key={sName} value={sName} className="bg-[#0B0D11]">
+                              {sName}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {(sorterDateKeys.length > 0 || sorterFilter !== 'ALL') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSorterDateKeys([]);
+                            setSorterFilter('ALL');
+                          }}
+                          className="inline-flex h-6 items-center gap-1 rounded-full px-2 font-mono text-[10px] text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-white whitespace-nowrap shrink-0"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                          Limpar
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {!isSharedLinkMode &&
+                    (needsGeneralCloudPublish ||
+                      needsCloudPublish ||
+                      needsSorterCloudPublish ||
+                      needsRecCloudPublish ||
+                      needsExpCloudPublish) &&
+                    !currentUser?.emailVerified && (
+                      <div className="glow-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100 backdrop-blur-md">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <CloudUpload className="h-4 w-4 shrink-0 text-amber-300" />
+                          <span>
+                            Conecte sua conta Google uma única vez para que qualquer nova planilha ou alteração em qualquer aba atualize o link compartilhado automaticamente.
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleShare}
+                          disabled={
+                            isSyncingCloud ||
+                            isSyncingSorterCloud ||
+                            isSyncingGeneralCloud ||
+                            isSyncingRecCloud ||
+                            isSyncingExpCloud
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-mono text-[11px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
+                          style={{ backgroundColor: monthlyTheme.accentHex }}
+                        >
+                          {isSyncingCloud ||
+                          isSyncingSorterCloud ||
+                          isSyncingGeneralCloud ||
+                          isSyncingRecCloud ||
+                          isSyncingExpCloud ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              SINCRONIZANDO...
+                            </>
+                          ) : (
+                            <>
+                              <CloudUpload className="h-3.5 w-3.5" />
+                              ATIVAR SINCRONIZAÇÃO AO VIVO
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
+
+                  {!isSharedLinkMode && isSyncingSorterCloud && (
+                    <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 px-4 py-2 font-mono text-[11px] text-blue-200 backdrop-blur-md">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                      <span>Atualizando Sorter no link compartilhado automaticamente...</span>
+                    </div>
+                  )}
+
+                  {cloudError && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-red-200 backdrop-blur-md">
+                      <span>{cloudError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setCloudError(null)}
+                        aria-label="Fechar erro"
+                        className="rounded p-0.5 text-red-300 hover:bg-red-500/20"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {loadingStatus && (
+                    <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/30 bg-blue-500/10 px-4 py-2.5 font-mono text-xs text-blue-200 backdrop-blur-md">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                      <span>{loadingStatus}</span>
+                    </div>
+                  )}
+
+                  {parseError && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-red-200 backdrop-blur-md">
+                      <span>{parseError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setParseError(null)}
+                        aria-label="Fechar erro de leitura"
+                        className="rounded p-0.5 text-red-300 hover:bg-red-500/20"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {(uploadNotice || lastShareUrl) && (
+                    <div className="glow-card space-y-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200 backdrop-blur-md">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <span>{uploadNotice || 'Link público direto para o dashboard:'}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUploadNotice(null);
+                            setLastShareUrl(null);
+                          }}
+                          aria-label="Fechar aviso"
+                          className="rounded p-0.5 text-emerald-300 hover:bg-emerald-500/20"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      {lastShareUrl && !isSharedLinkMode && (
+                        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/25 bg-[#0B0D11]/80 px-3 py-2">
+                          <input
+                            id="sorter-share-url-input"
+                            name="sorterShareUrl"
+                            type="text"
+                            readOnly
+                            value={lastShareUrl}
+                            onFocus={(e) => e.currentTarget.select()}
+                            aria-label="Link público do dashboard"
+                            className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-emerald-100 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await navigator.clipboard.writeText(lastShareUrl);
+                                setShareCopied(true);
+                                setTimeout(() => setShareCopied(false), 2600);
+                              } catch {
+                                setShareCopied(false);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/20 px-3 py-1 font-mono text-[10px] font-semibold text-emerald-100 hover:bg-emerald-500/30 whitespace-nowrap shrink-0"
+                          >
+                            {shareCopied ? (
+                              <>
+                                <Check className="h-3 w-3" />
+                                COPIADO
+                              </>
+                            ) : (
+                              <>
+                                <Link2 className="h-3 w-3" />
+                                COPIAR LINK DIRETO
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <SorterDashboard
+                    snapshots={sorterSnapshots}
+                    activeSnapshot={activeSorterSnapshot}
+                    columns={sorterColumns}
+                    activeSubTab={sorterSection}
+                    selectedDateKeys={sorterDateKeys}
+                    selectedSorter={sorterFilter}
+                    onSelectSorter={setSorterFilter}
+                    onSwitchSubTab={setSorterSection}
+                    onRequestUpload={() => fileInputRef.current?.click()}
+                    readOnly={!canManageFiles}
+                    onSelectSnapshot={(sid) => {
+                      setActiveSorterId(sid);
+                      setSorterDateKeys([]);
+                      setSorterFilter('ALL');
+                    }}
+                    onUpdateCriteria={(nextCriteria) => {
+                      const sh =
+                        activeSorterSnapshot.workbook.sheets[
+                          activeSorterSnapshot.selectedSheetIndex
+                        ] || activeSorterSnapshot.workbook.sheets[0];
+                      const ext = sh && !activeSorterSnapshot.isCloudCompact
+                        ? extractSorterRawRows(sh, nextCriteria)
+                        : null;
+                      void updateActiveSorterSnapshot((s) => ({
+                        ...s,
+                        criteria: nextCriteria,
+                        maxFileTimestampMs:
+                          ext?.maxFileTimestampMs ?? s.maxFileTimestampMs,
+                      }));
+                    }}
+                    accentHex={monthlyTheme.accentHex}
+                    accentSoftHex={monthlyTheme.accentSoftHex}
+                  />
+                </div>
+              );
+            }
+
+            if (activeModuleTab === 'recebimento' || activeModuleTab === 'expedicao') {
+              const sector = activeModuleTab;
+              const sectorLabel = sector === 'recebimento' ? 'RECEBIMENTO' : 'EXPEDIÇÃO';
+              const sectorSnapshots = sector === 'recebimento' ? recSnapshots : expSnapshots;
+              const sectorDerived = sector === 'recebimento' ? recDerived : expDerived;
+              const sectorSection = sector === 'recebimento' ? recSection : expSection;
+              const setSectorSection = sector === 'recebimento' ? setRecSection : setExpSection;
+              const sectorFilter = sector === 'recebimento' ? recFilter : expFilter;
+              const setSectorFilter = sector === 'recebimento' ? setRecFilter : setExpFilter;
+              const isSyncingSector =
+                sector === 'recebimento' ? isSyncingRecCloud : isSyncingExpCloud;
+              const hasActiveSectorFilter =
+                sectorFilter.selectedDateKeys.length > 0 || sectorFilter.position !== 'ALL';
+
+              if (
+                !sectorDerived.activeSnapshot ||
+                !sectorDerived.workbook ||
+                !sectorDerived.activeSheet ||
+                !sectorDerived.extraction ||
+                !sectorDerived.filteredExtraction
+              ) {
+                if (isSharedLinkMode) {
+                  return (
+                    <div className="mx-auto max-w-2xl py-16">
+                      <div className="glow-card rounded-2xl border border-white/[0.08] bg-[#101217]/75 p-8 text-center backdrop-blur-md">
+                        <div className="mx-auto mb-4 flex justify-center">
+                          <CeaSymbolBadge bgColor={monthlyTheme.accentHex} sizeClass="h-12 w-12" />
+                        </div>
+                        <h2 className="text-lg font-bold text-white">
+                          Painel {sectorLabel} aguardando publicação
+                        </h2>
+                        <p className="mt-2 text-sm text-slate-300">
+                          Os dados da aba {sectorLabel} ainda não foram sincronizados pelo administrador. Assim que forem anexados, aparecerão aqui automaticamente.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void refreshSharedFromServer()}
+                          className="mt-6 inline-flex items-center gap-2 rounded-full px-5 py-2 font-mono text-xs font-semibold text-white transition-opacity hover:opacity-90"
+                          style={{ backgroundColor: monthlyTheme.accentHex }}
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          Atualizar painel
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <FileDropZone
+                    mode={sector}
+                    onFilesSelected={handleFilesSelected}
+                    isLoading={isLoading}
+                    error={parseError}
+                  />
+                );
+              }
+
+              return (
+                <div className="mx-auto max-w-[1360px] space-y-6">
+                  {/* Shared Seasonal Operation Header Banner */}
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <SeasonalBrandLockup variant="header" theme={monthlyTheme} />
+
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-4 py-1.5 font-mono text-[11px] font-semibold tracking-wider backdrop-blur-md ${monthlyTheme.pillBorderClass} ${monthlyTheme.pillBgClass} ${monthlyTheme.pillTextClass}`}
+                      >
+                        {monthlyTheme.seasonalIcon === 'christmas' ? (
+                          <Snowflake className="h-3 w-3" />
+                        ) : (
+                          <Sparkles className="h-3 w-3" />
+                        )}
+                        {monthlyTheme.monthLabel}
+                      </span>
+                      <span
+                        className={`rounded-full px-4 py-1.5 font-mono text-[11px] font-bold tracking-wider ${monthlyTheme.campaignBadgeClass}`}
+                      >
+                        {monthlyTheme.campaignTag}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Global Filter Strip */}
+                  <div className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-1 py-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px] tracking-wider text-slate-500">
+                        <Filter
+                          className="h-3 w-3 opacity-80"
+                          style={{ color: monthlyTheme.accentSoftHex }}
+                        />
+                        <span>FILTROS</span>
+                      </span>
+
+                      <DateMultiPicker
+                        availableDays={sectorDerived.availableDays}
+                        selectedDateKeys={sectorFilter.selectedDateKeys}
+                        onChange={(selectedDateKeys) =>
+                          setSectorFilter((prev) => ({ ...prev, selectedDateKeys }))
+                        }
+                        accentHex={monthlyTheme.accentHex}
+                      />
+
+                      <div className="inline-flex h-6 items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#0B0D11]/75 px-2.5 font-mono text-[10px] text-slate-300 transition-colors hover:border-white/20">
+                        <MapPin
+                          className="h-2.5 w-2.5 shrink-0 opacity-80"
+                          style={{ color: monthlyTheme.accentSoftHex }}
+                        />
+                        <select
+                          id={`${sector}-position-filter-select`}
+                          name={`${sector}PositionFilter`}
+                          aria-label="Filtrar por posição ou grupo"
+                          value={sectorFilter.position}
+                          onChange={(e) =>
+                            setSectorFilter((prev) => ({ ...prev, position: e.target.value }))
+                          }
+                          className="bg-transparent font-mono text-[10px] text-slate-200 focus:outline-none"
+                        >
+                          <option value="ALL" className="bg-[#0B0D11]">
+                            Posição / Grupo: Todos
+                          </option>
+                          {sectorDerived.availablePositions.map((code) => (
+                            <option key={code} value={`CODE:${code}`} className="bg-[#0B0D11]">
+                              {code}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {hasActiveSectorFilter && (
+                        <button
+                          type="button"
+                          onClick={() => setSectorFilter(DEFAULT_GLOBAL_FILTER)}
+                          className="inline-flex h-6 items-center gap-1 rounded-full px-2 font-mono text-[10px] text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-white whitespace-nowrap shrink-0"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                          Limpar
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {!isSharedLinkMode &&
+                    (needsGeneralCloudPublish ||
+                      needsCloudPublish ||
+                      needsSorterCloudPublish ||
+                      needsRecCloudPublish ||
+                      needsExpCloudPublish) &&
+                    !currentUser?.emailVerified && (
+                      <div className="glow-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100 backdrop-blur-md">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <CloudUpload className="h-4 w-4 shrink-0 text-amber-300" />
+                          <span>
+                            Conecte sua conta Google uma única vez para que qualquer nova planilha ou alteração em qualquer aba atualize o link compartilhado automaticamente.
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleShare}
+                          disabled={
+                            isSyncingCloud ||
+                            isSyncingSorterCloud ||
+                            isSyncingGeneralCloud ||
+                            isSyncingRecCloud ||
+                            isSyncingExpCloud
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-mono text-[11px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
+                          style={{ backgroundColor: monthlyTheme.accentHex }}
+                        >
+                          {isSyncingCloud ||
+                          isSyncingSorterCloud ||
+                          isSyncingGeneralCloud ||
+                          isSyncingRecCloud ||
+                          isSyncingExpCloud ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              SINCRONIZANDO...
+                            </>
+                          ) : (
+                            <>
+                              <CloudUpload className="h-3.5 w-3.5" />
+                              ATIVAR SINCRONIZAÇÃO AO VIVO
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
+
+                  {!isSharedLinkMode && isSyncingSector && (
+                    <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 px-4 py-2 font-mono text-[11px] text-blue-200 backdrop-blur-md">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                      <span>Atualizando {sectorLabel} no link compartilhado automaticamente...</span>
+                    </div>
+                  )}
+
+                  {cloudError && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-red-200 backdrop-blur-md">
+                      <span>{cloudError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setCloudError(null)}
+                        aria-label="Fechar erro"
+                        className="rounded p-0.5 text-red-300 hover:bg-red-500/20"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {loadingStatus && (
+                    <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/30 bg-blue-500/10 px-4 py-2.5 font-mono text-xs text-blue-200 backdrop-blur-md">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                      <span>{loadingStatus}</span>
+                    </div>
+                  )}
+
+                  {parseError && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-red-200 backdrop-blur-md">
+                      <span>{parseError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setParseError(null)}
+                        aria-label="Fechar erro de leitura"
+                        className="rounded p-0.5 text-red-300 hover:bg-red-500/20"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {(uploadNotice || lastShareUrl) && (
+                    <div className="glow-card space-y-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200 backdrop-blur-md">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <span>{uploadNotice || 'Link público direto para o dashboard:'}</span>
+                        <div className="flex items-center gap-3 shrink-0">
+                          {sectorSnapshots.length >= 2 && sectorSection !== 'recovered' && (
+                            <button
+                              type="button"
+                              onClick={() => setSectorSection('recovered')}
+                              className="font-semibold text-emerald-300 hover:underline whitespace-nowrap shrink-0"
+                            >
+                              Ver Histórico e Comparativo
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setUploadNotice(null);
+                              setLastShareUrl(null);
+                            }}
+                            aria-label="Fechar aviso"
+                            className="rounded p-0.5 text-emerald-300 hover:bg-emerald-500/20"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      {lastShareUrl && !isSharedLinkMode && (
+                        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/25 bg-[#0B0D11]/80 px-3 py-2">
+                          <input
+                            id={`${sector}-share-url-input`}
+                            name={`${sector}ShareUrl`}
+                            type="text"
+                            readOnly
+                            value={lastShareUrl}
+                            onFocus={(e) => e.currentTarget.select()}
+                            aria-label="Link público do dashboard"
+                            className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-emerald-100 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await navigator.clipboard.writeText(lastShareUrl);
+                                setShareCopied(true);
+                                setTimeout(() => setShareCopied(false), 2600);
+                              } catch {
+                                setShareCopied(false);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/20 px-3 py-1 font-mono text-[10px] font-semibold text-emerald-100 hover:bg-emerald-500/30 whitespace-nowrap shrink-0"
+                          >
+                            {shareCopied ? (
+                              <>
+                                <Check className="h-3 w-3" />
+                                COPIADO
+                              </>
+                            ) : (
+                              <>
+                                <Link2 className="h-3 w-3" />
+                                COPIAR LINK DIRETO
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {sectorSection === 'overview' && (
+                    <OverviewDashboard
+                      key={`${sector}_${sectorDerived.baselineSnapshot?.id || 'none'}_${
+                        sectorDerived.activeSnapshot.id
+                      }`}
+                      moduleKind={sector}
+                      extraction={sectorDerived.filteredExtraction}
+                      criteria={sectorDerived.criteria}
+                      columns={sectorDerived.columns}
+                      snapshots={sectorSnapshots}
+                      baselineSnapshotId={sectorDerived.baselineSnapshot?.id || ''}
+                      afterSnapshotId={sectorDerived.afterSnap?.id || ''}
+                      globalFilter={sectorFilter}
+                      readOnly={!canManageFiles}
+                      onUpdateSectorCriteria={(nextCriteria) => {
+                        void updateActiveSectorSnapshot(sector, (s) => ({
+                          ...s,
+                          criteria: nextCriteria,
+                        }));
+                      }}
+                      onRequestUpload={() => fileInputRef.current?.click()}
+                      onOpenDetailedHistory={() => setSectorSection('recovered')}
+                      accentHex={monthlyTheme.accentHex}
+                      accentSoftHex={monthlyTheme.accentSoftHex}
+                    />
+                  )}
+
+                  {sectorSection === 'recovered' && (
+                    <SnapshotCompareView
+                      key={`${sector}_${sectorDerived.baselineSnapshot?.id || 'none'}_${
+                        sectorDerived.afterSnap?.id || ''
+                      }`}
+                      moduleKind={sector}
+                      snapshots={sectorSnapshots}
+                      baselineSnapshotId={sectorDerived.baselineSnapshot?.id || ''}
+                      beforeSnapshotId={sectorDerived.beforeSnap?.id || ''}
+                      afterSnapshotId={sectorDerived.afterSnap?.id || ''}
+                      globalFilter={sectorFilter}
+                      accentHex={monthlyTheme.accentHex}
+                      accentSoftHex={monthlyTheme.accentSoftHex}
+                      readOnly={!canManageFiles}
+                      onRequestUpload={() => fileInputRef.current?.click()}
+                    />
+                  )}
+                </div>
+              );
+            }
+
+            // PICKING view
+            if (
+              !activeSnapshot ||
+              !workbook ||
+              !activeSheet ||
+              !extraction ||
+              !filteredExtraction
+            ) {
+              if (isSharedLinkMode) {
+                return (
+                  <div className="mx-auto max-w-2xl py-16">
+                    <div className="glow-card rounded-2xl border border-white/[0.08] bg-[#101217]/75 p-8 text-center backdrop-blur-md">
+                      <div className="mx-auto mb-4 flex justify-center">
+                        <CeaSymbolBadge bgColor={monthlyTheme.accentHex} sizeClass="h-12 w-12" />
+                      </div>
+                      <h2 className="text-lg font-bold text-white">
+                        Painel aguardando publicação
+                      </h2>
+                      <p className="mt-2 text-sm text-slate-300">
+                        Os dados deste link ainda não foram publicados pelo administrador. Assim que forem publicados em Compartilhar, eles aparecerão aqui automaticamente sem necessidade de cadastro ou login.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void refreshSharedFromServer()}
+                        className="mt-6 inline-flex items-center gap-2 rounded-full px-5 py-2 font-mono text-xs font-semibold text-white transition-opacity hover:opacity-90"
+                        style={{ backgroundColor: monthlyTheme.accentHex }}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Atualizar painel
+                      </button>
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <FileDropZone
+                  mode="picking"
+                  onFilesSelected={handleFilesSelected}
+                  onLoadDemo={handleLoadDemo}
+                  onDownloadTemplate={downloadTemplateXlsx}
+                  isLoading={isLoading}
+                  error={parseError}
+                />
+              );
+            }
+
+            return (
+              <div className="mx-auto max-w-[1360px] space-y-6">
+                {/* Shared Seasonal Operation Header Banner across ALL tabs */}
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <SeasonalBrandLockup variant="header" theme={monthlyTheme} />
+
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-4 py-1.5 font-mono text-[11px] font-semibold tracking-wider backdrop-blur-md ${monthlyTheme.pillBorderClass} ${monthlyTheme.pillBgClass} ${monthlyTheme.pillTextClass}`}
+                    >
+                      {monthlyTheme.seasonalIcon === 'christmas' ? (
+                        <Snowflake className="h-3 w-3" />
+                      ) : (
+                        <Sparkles className="h-3 w-3" />
+                      )}
+                      {monthlyTheme.monthLabel}
+                    </span>
+                    <span
+                      className={`rounded-full px-4 py-1.5 font-mono text-[11px] font-bold tracking-wider ${monthlyTheme.campaignBadgeClass}`}
+                    >
+                      {monthlyTheme.campaignTag}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Discreet Global Filter Strip: Multi-Date Calendar + Posição */}
+                <div className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-1 py-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] tracking-wider text-slate-500">
+                      <Filter
+                        className="h-3 w-3 opacity-80"
+                        style={{ color: monthlyTheme.accentSoftHex }}
+                      />
+                      <span>FILTROS</span>
+                    </span>
+
+                    {/* Interactive Minimalist Multi-Date Calendar Picker */}
+                    <DateMultiPicker
+                      availableDays={availableDays}
+                      selectedDateKeys={globalFilter.selectedDateKeys}
+                      onChange={(selectedDateKeys) =>
+                        setGlobalFilter((prev) => ({ ...prev, selectedDateKeys }))
+                      }
+                      accentHex={monthlyTheme.accentHex}
+                    />
+
+                    {/* Discreet Posição Filter */}
+                    <div className="inline-flex h-6 items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#0B0D11]/75 px-2.5 font-mono text-[10px] text-slate-300 transition-colors hover:border-white/20">
+                      <MapPin
+                        className="h-2.5 w-2.5 shrink-0 opacity-80"
+                        style={{ color: monthlyTheme.accentSoftHex }}
+                      />
+                      <select
+                        id="picking-position-filter-select"
+                        name="pickingPositionFilter"
+                        aria-label="Filtrar por posição"
+                        value={globalFilter.position}
+                        onChange={(e) =>
+                          setGlobalFilter((prev) => ({ ...prev, position: e.target.value }))
+                        }
+                        className="bg-transparent font-mono text-[10px] text-slate-200 focus:outline-none"
+                      >
+                        <option value="ALL" className="bg-[#0B0D11]">
+                          Posição: Todas
+                        </option>
+                        <optgroup label="Grupos Padrão" className="bg-[#0B0D11]">
+                          <option value="FAMILY:PICSHORT">PICSHORT</option>
+                          <option value="FAMILY:SUBIDA">SUBIDA</option>
+                          <option value="FAMILY:RUA">RUA</option>
+                        </optgroup>
+                        {availablePositions.length > 0 && (
+                          <optgroup label="Posições / Variações" className="bg-[#0B0D11]">
+                            {availablePositions.map((code) => (
+                              <option key={code} value={`CODE:${code}`}>
+                                {code}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    </div>
+
+                    {hasActiveFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setGlobalFilter(DEFAULT_GLOBAL_FILTER)}
+                        className="inline-flex h-6 items-center gap-1 rounded-full px-2 font-mono text-[10px] text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-white whitespace-nowrap shrink-0"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                        Limpar
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {!isSharedLinkMode &&
+                  (needsGeneralCloudPublish ||
+                    needsCloudPublish ||
+                    needsSorterCloudPublish ||
+                    needsRecCloudPublish ||
+                    needsExpCloudPublish) &&
+                  !currentUser?.emailVerified && (
+                    <div className="glow-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100 backdrop-blur-md">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <CloudUpload className="h-4 w-4 shrink-0 text-amber-300" />
+                        <span>
+                          Conecte sua conta Google uma única vez para que qualquer nova planilha ou alteração em qualquer aba atualize o link compartilhado automaticamente, sem precisar publicar manualmente.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleShare}
+                        disabled={
+                          isSyncingCloud ||
+                          isSyncingSorterCloud ||
+                          isSyncingGeneralCloud ||
+                          isSyncingRecCloud ||
+                          isSyncingExpCloud
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-mono text-[11px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
+                        style={{ backgroundColor: monthlyTheme.accentHex }}
+                      >
+                        {isSyncingCloud ||
+                        isSyncingSorterCloud ||
+                        isSyncingGeneralCloud ||
+                        isSyncingRecCloud ||
+                        isSyncingExpCloud ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            SINCRONIZANDO...
+                          </>
+                        ) : (
+                          <>
+                            <CloudUpload className="h-3.5 w-3.5" />
+                            ATIVAR SINCRONIZAÇÃO AO VIVO
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                {!isSharedLinkMode && isSyncingCloud && (
+                  <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 px-4 py-2 font-mono text-[11px] text-blue-200 backdrop-blur-md">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                    <span>Atualizando link compartilhado automaticamente...</span>
+                  </div>
+                )}
+
+                {cloudError && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-red-200 backdrop-blur-md">
+                    <span>{cloudError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setCloudError(null)}
+                      aria-label="Fechar erro"
+                      className="rounded p-0.5 text-red-300 hover:bg-red-500/20"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {loadingStatus && (
+                  <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/30 bg-blue-500/10 px-4 py-2.5 font-mono text-xs text-blue-200 backdrop-blur-md">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                    <span>{loadingStatus}</span>
+                  </div>
+                )}
+
+                {parseError && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-red-200 backdrop-blur-md">
+                    <span>{parseError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setParseError(null)}
+                      aria-label="Fechar erro de leitura"
+                      className="rounded p-0.5 text-red-300 hover:bg-red-500/20"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {(uploadNotice || lastShareUrl) && (
+                  <div className="glow-card space-y-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200 backdrop-blur-md">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <span>{uploadNotice || 'Link público direto para o dashboard:'}</span>
+                      <div className="flex items-center gap-3 shrink-0">
+                        {snapshots.length >= 2 && mainSection !== 'recovered' && (
+                          <button
+                            type="button"
+                            onClick={() => setMainSection('recovered')}
+                            className="font-semibold text-emerald-300 hover:underline whitespace-nowrap shrink-0"
+                          >
+                            Ver Recuperados e Pendentes
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUploadNotice(null);
+                            setLastShareUrl(null);
+                          }}
+                          aria-label="Fechar aviso"
+                          className="rounded p-0.5 text-emerald-300 hover:bg-emerald-500/20"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    {lastShareUrl && !isSharedLinkMode && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/25 bg-[#0B0D11]/80 px-3 py-2">
+                        <input
+                          id="picking-share-url-input"
+                          name="pickingShareUrl"
+                          type="text"
+                          readOnly
+                          value={lastShareUrl}
+                          onFocus={(e) => e.currentTarget.select()}
+                          aria-label="Link público do dashboard"
+                          className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-emerald-100 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(lastShareUrl);
+                              setShareCopied(true);
+                              setTimeout(() => setShareCopied(false), 2600);
+                            } catch {
+                              setShareCopied(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/20 px-3 py-1 font-mono text-[10px] font-semibold text-emerald-100 hover:bg-emerald-500/30 whitespace-nowrap shrink-0"
+                        >
+                          {shareCopied ? (
+                            <>
+                              <Check className="h-3 w-3" />
+                              COPIADO
+                            </>
+                          ) : (
+                            <>
+                              <Link2 className="h-3 w-3" />
+                              COPIAR LINK DIRETO
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {mainSection === 'overview' && (
+                  <OverviewDashboard
+                    key={`picking_${baselineSnapshot?.id || 'none'}_${activeSnapshot.id}`}
+                    extraction={filteredExtraction}
+                    criteria={criteria}
+                    columns={columns}
+                    snapshots={snapshots}
+                    baselineSnapshotId={baselineSnapshot?.id || ''}
+                    afterSnapshotId={afterSnap?.id || ''}
+                    globalFilter={globalFilter}
+                    readOnly={!canManageFiles}
+                    onRequestUpload={() => fileInputRef.current?.click()}
+                    onOpenDetailedHistory={() => setMainSection('recovered')}
+                    accentHex={monthlyTheme.accentHex}
+                    accentSoftHex={monthlyTheme.accentSoftHex}
+                  />
+                )}
+
+                {mainSection === 'recovered' && (
+                  <SnapshotCompareView
+                    key={`picking_${baselineSnapshot?.id || 'none'}_${afterSnap?.id || ''}`}
+                    snapshots={snapshots}
+                    baselineSnapshotId={baselineSnapshot?.id || ''}
+                    beforeSnapshotId={beforeSnap?.id || ''}
+                    afterSnapshotId={afterSnap?.id || ''}
+                    globalFilter={globalFilter}
+                    accentHex={monthlyTheme.accentHex}
+                    accentSoftHex={monthlyTheme.accentSoftHex}
+                    readOnly={!canManageFiles}
+                    onRequestUpload={() => fileInputRef.current?.click()}
+                  />
+                )}
+              </div>
+            );
+          })()}
+        </main>
+      </div>
+
+      {/* Trava / Confirmação de Destino dos Arquivos Anexados */}
+      {pendingUploadFiles.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setPendingUploadFiles([])}
+        >
+          <div
+            className="glow-card w-full max-w-lg rounded-2xl border border-white/15 bg-[#101217] p-6 text-slate-100 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div
+                  className="flex h-10 w-10 items-center justify-center rounded-xl text-white shrink-0"
+                  style={{ backgroundColor: monthlyTheme.accentHex }}
+                >
+                  <ShieldAlert className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-white">
+                    {pendingUploadFiles.length === 1
+                      ? 'Confirmar Aba para Leitura do Arquivo'
+                      : `Confirmar Aba para Leitura (${pendingUploadFiles.length} Arquivos)`}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-400">
+                    Trava de segurança para evitar mistura de planilhas entre setores.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingUploadFiles([])}
+                aria-label="Cancelar anexo"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 max-h-40 space-y-2 overflow-y-auto pr-1">
+              {pendingUploadFiles.map((file, idx) => (
+                <div
+                  key={`${file.name}-${file.size}-${idx}`}
+                  className="flex items-center gap-3 rounded-xl border border-white/10 bg-[#0B0D11]/90 px-3.5 py-2.5"
+                >
+                  <FileSpreadsheet
+                    className="h-4 w-4 shrink-0"
+                    style={{ color: monthlyTheme.accentSoftHex }}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-mono text-xs font-semibold text-white">
+                      {file.name}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                      {(file.size / 1024).toFixed(1)} KB
+                      {idx === 0 && (
+                        <>
+                          {' '}
+                          · Aba ativa:{' '}
+                          <strong className="text-slate-200">
+                            {MODULE_TABS.find((t) => t.id === activeModuleTab)?.label}
+                          </strong>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {pendingUploadFiles.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingUploadFiles((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      aria-label={`Remover ${file.name}`}
+                      className="rounded-md p-1 text-slate-500 hover:bg-white/10 hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-5">
+              <div className="mb-2 font-mono text-[11px] font-semibold tracking-wider text-slate-400">
+                SELECIONE PARA QUAL ABA{' '}
+                {pendingUploadFiles.length === 1 ? 'O ARQUIVO DEVE SER LIDO:' : 'OS ARQUIVOS DEVEM SER LIDOS:'}
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                {MODULE_TABS.map((tab) => {
+                  const selected = pendingTargetTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setPendingTargetTab(tab.id)}
+                      className={`flex flex-col items-start rounded-xl border px-3.5 py-2.5 text-left transition-all ${
+                        selected
+                          ? 'border-white/40 bg-white/[0.09] text-white'
+                          : 'border-white/10 bg-[#0B0D11]/70 text-slate-400 hover:border-white/25 hover:text-slate-200'
+                      }`}
+                    >
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <span className="font-mono text-xs font-bold tracking-wider">
+                          {tab.label}
+                        </span>
+                        {tab.configured ? (
+                          <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[9px] font-semibold text-emerald-300">
+                            ATIVA
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[9px] font-semibold text-amber-300">
+                            TRAVADA
+                          </span>
+                        )}
+                      </div>
+                      <span className="mt-1 line-clamp-2 text-[11px] leading-snug text-slate-400">
+                        {tab.id === 'estoque_geral'
+                          ? 'Visão Consolidada e Histórico CDA'
+                          : tab.id === 'inventario'
+                            ? 'Colunas C, L e S · Base 13/11'
+                            : tab.id === 'sorter'
+                              ? 'Colunas F, G e H · Histórico e Alertas'
+                              : tab.id === 'recebimento'
+                                ? 'Posições e Histórico de Recebimento'
+                                : 'Posições e Histórico de Expedição'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {pendingTargetTab === 'estoque_geral' ? (
+              <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-3 text-xs text-emerald-200">
+                <Check className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                <span>
+                  {pendingUploadFiles.length === 1
+                    ? 'O arquivo será processado'
+                    : `Os ${pendingUploadFiles.length} arquivos serão processados`}{' '}
+                  na aba principal <strong className="text-white">ESTOQUE GERAL</strong> para consolidar o{' '}
+                  <strong className="text-white">Relatório de Estoque CDA</strong> por FASE e histórico diário.
+                </span>
+              </div>
+            ) : pendingTargetTab === 'inventario' ? (
+              <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-3 text-xs text-emerald-200">
+                <Check className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                <span>
+                  {pendingUploadFiles.length === 1
+                    ? 'O arquivo será processado'
+                    : `Os ${pendingUploadFiles.length} arquivos serão processados`}{' '}
+                  na aba <strong className="text-white">PICKING</strong>, mantendo a Base 13/11 congelada na Visão Geral e ordenando cada data final no Histórico Diário.
+                </span>
+              </div>
+            ) : pendingTargetTab === 'sorter' ? (
+              <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-3 text-xs text-emerald-200">
+                <Check className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                <span>
+                  {pendingUploadFiles.length === 1
+                    ? 'O arquivo será processado'
+                    : `Os ${pendingUploadFiles.length} arquivos serão processados`}{' '}
+                  na aba <strong className="text-white">SORTER</strong> lendo os totais das{' '}
+                  <strong className="text-white">Colunas F e G</strong>, a{' '}
+                  <strong className="text-white">Diferença</strong> por Sorter na{' '}
+                  <strong className="text-white">Coluna H (SORTER01, SORTER02, SORTER03)</strong> e alimentando o Histórico e Comparativo entre datas.
+                </span>
+              </div>
+            ) : (
+              <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-3 text-xs text-emerald-200">
+                <Check className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                <span>
+                  {pendingUploadFiles.length === 1
+                    ? 'O arquivo será processado'
+                    : `Os ${pendingUploadFiles.length} arquivos serão processados`}{' '}
+                  na aba{' '}
+                  <strong className="text-white">
+                    {MODULE_TABS.find((t) => t.id === pendingTargetTab)?.label}
+                  </strong>{' '}
+                  detectando automaticamente posição/grupo, quantidade e data para montar a Visão Geral e o Histórico Comparativo entre datas.
+                </span>
+              </div>
+            )}
+
+            <div className="mt-5 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setPendingUploadFiles([])}
+                className="rounded-full border border-white/15 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-white/10"
+              >
+                Cancelar
+              </button>
+              {(() => {
+                const pendingMeta = MODULE_TABS.find((t) => t.id === pendingTargetTab);
+                const isTargetConfigured = Boolean(pendingMeta?.configured);
+                return (
+                  <button
+                    type="button"
+                    disabled={!isTargetConfigured || isLoading}
+                    onClick={handleConfirmPendingUpload}
+                    className="inline-flex items-center gap-2 rounded-full px-5 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                    style={{ backgroundColor: monthlyTheme.accentHex }}
+                  >
+                    {isTargetConfigured ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" />
+                        {pendingUploadFiles.length === 1
+                          ? `Confirmar e Ler em ${pendingMeta?.label}`
+                          : `Confirmar e Ler ${pendingUploadFiles.length} Arquivos`}
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="h-3.5 w-3.5" />
+                        Leitura travada em {pendingMeta?.label}
+                      </>
+                    )}
+                  </button>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Arquivos Carregados */}
+      {filesModalOpen && canManageFiles && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setFilesModalOpen(false)}
+        >
+          <div
+            className="glow-card flex max-h-[85vh] w-full max-w-2xl flex-col rounded-2xl border border-white/15 bg-[#101217] p-6 text-slate-100 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-white/[0.08] pb-4">
+              <div>
+                <h2 className="text-base font-bold text-white">
+                  {activeModuleTab === 'estoque_geral'
+                    ? 'Relatórios CDA Carregados em ESTOQUE GERAL'
+                    : activeModuleTab === 'sorter'
+                      ? 'Arquivos Carregados em SORTER (Colunas F, G e H)'
+                      : activeModuleTab === 'recebimento'
+                        ? 'Arquivos Carregados em RECEBIMENTO'
+                        : activeModuleTab === 'expedicao'
+                          ? 'Arquivos Carregados em EXPEDIÇÃO'
+                          : 'Arquivos Carregados em PICKING por Data (Coluna S)'}
+                </h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  {activeModuleTab === 'estoque_geral'
+                    ? 'Relatórios de Estoque CDA consolidados por FASE e Histórico Diário.'
+                    : activeModuleTab === 'sorter'
+                      ? 'Planilhas processadas em SORTER com apuração de Diferença, prazos e Histórico Diário.'
+                      : activeModuleTab === 'recebimento' || activeModuleTab === 'expedicao'
+                        ? 'Planilhas armazenadas por data para Visão Geral e Comparativo Entre Datas.'
+                        : 'Cada data usa a última data da Coluna S do arquivo anexado. Para atualizar uma data, anexe o novo arquivo ou remova o antigo.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFilesModalOpen(false)}
+                aria-label="Fechar lista de arquivos"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 flex-1 space-y-2 overflow-y-auto pr-1">
+              {activeModuleTab === 'estoque_geral'
+                ? generalStockFiles.map((rec) => {
+                    const sh =
+                      rec.workbook.sheets[rec.selectedSheetIndex] || rec.workbook.sheets[0];
+                    return (
+                      <div
+                        key={rec.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#0B0D11]/85 px-4 py-3"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {rec.detectedDate && (
+                              <span className="rounded-md bg-white/[0.08] px-2 py-0.5 font-mono text-[11px] font-bold text-white">
+                                {formatIsoDatePtBr(rec.detectedDate)}
+                              </span>
+                            )}
+                            <span className="rounded-md bg-white/[0.05] px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                              {sh?.name || 'Planilha'}
+                            </span>
+                            <span className="font-mono text-[11px] text-cyan-300 tabular-nums">
+                              {formatPtBrNumber(sh?.rowCount || 0)} linhas
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                              {(rec.workbook.fileSize / 1024).toFixed(1)} KB
+                            </span>
+                          </div>
+                          <div
+                            className="mt-1 truncate font-mono text-xs text-slate-300"
+                            title={rec.workbook.fileName}
+                          >
+                            {rec.workbook.fileName}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {rec.id !== activeGeneralStockFile?.id && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveGeneralStockId(rec.id);
+                                setFilesModalOpen(false);
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1.5 font-mono text-[10px] font-medium text-slate-200 transition-colors hover:bg-white/[0.12] whitespace-nowrap shrink-0"
+                            >
+                              Selecionar
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteGeneralStockFile(rec.id)}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-red-500/25 bg-red-500/10 px-3 py-1.5 font-mono text-[10px] font-medium text-red-300 transition-colors hover:bg-red-500/20 whitespace-nowrap shrink-0"
+                            title="Remover este arquivo"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Remover
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                : activeModuleTab === 'sorter'
+                  ? sorterSnapshots.map((snap) => {
+                    const analytics = extractSorterAnalytics(snap);
+                    return (
+                      <div
+                        key={snap.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#0B0D11]/85 px-4 py-3"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-md bg-white/[0.08] px-2 py-0.5 font-mono text-[11px] font-bold text-white">
+                              {formatIsoDatePtBr(snap.extractedDate)}
+                            </span>
+                            <span className="font-mono text-[11px] text-cyan-300 tabular-nums">
+                              Col. {snap.criteria.colFLetter}:{' '}
+                              {formatPtBrNumber(analytics.geral.totalF)}
+                            </span>
+                            <span className="font-mono text-[11px] text-violet-300 tabular-nums">
+                              Col. {snap.criteria.colGLetter}:{' '}
+                              {formatPtBrNumber(analytics.geral.totalG)}
+                            </span>
+                            <span className="font-mono text-[11px] font-semibold text-white tabular-nums">
+                              Dif.: {formatPtBrNumber(analytics.geral.diff)}
+                            </span>
+                          </div>
+                          <div
+                            className="mt-1 truncate font-mono text-xs text-slate-300"
+                            title={snap.workbook.fileName}
+                          >
+                            {snap.workbook.fileName}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteSorterSnapshot(snap.id)}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-red-500/25 bg-red-500/10 px-3 py-1.5 font-mono text-[10px] font-medium text-red-300 transition-colors hover:bg-red-500/20 whitespace-nowrap shrink-0"
+                          title="Remover este arquivo"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          Remover
+                        </button>
+                      </div>
+                    );
+                  })
+                : (activeModuleTab === 'recebimento'
+                    ? recSnapshots
+                    : activeModuleTab === 'expedicao'
+                      ? expSnapshots
+                      : snapshots
+                  ).map((snap) => {
+                    const finalKey = getSnapshotFinalDateKey(snap);
+                    const finalLabel = formatIsoDatePtBr(finalKey);
+                    const ext = extractTransientDataForSnapshot(snap);
+                    const recs = ext?.records || [];
+                    const isBase = isBaseline1311Snapshot(snap);
+                    const isSector =
+                      activeModuleTab === 'recebimento' || activeModuleTab === 'expedicao';
+                    const dateTotal = isBase
+                      ? recs.reduce(
+                          (acc, r) =>
+                            acc + (r.dateKey <= finalKey || !r.isCalendarDate ? r.quantity : 0),
+                          0
+                        )
+                      : recs.reduce((acc, r) => acc + (r.dateKey === finalKey ? r.quantity : 0), 0);
+
+                    return (
+                      <div
+                        key={snap.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#0B0D11]/85 px-4 py-3"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-md bg-white/[0.08] px-2 py-0.5 font-mono text-[11px] font-bold text-white">
+                              {finalLabel}
+                            </span>
+                            {isBase && (
+                              <span className="rounded-md bg-blue-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
+                                {isSector ? 'BASE INICIAL' : 'BASE 13/11'}
+                              </span>
+                            )}
+                            {recs.length === 0 ? (
+                              <span className="rounded-md bg-amber-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                                0 registros lidos · reanexar arquivo
+                              </span>
+                            ) : (
+                              <span className="font-mono text-[11px] font-semibold text-emerald-300 tabular-nums">
+                                {formatPtBrNumber(dateTotal)} peças {isBase ? 'na base' : 'na data'}
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className="mt-1 truncate font-mono text-xs text-slate-300"
+                            title={snap.workbook.fileName}
+                          >
+                            {snap.workbook.fileName}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (activeModuleTab === 'recebimento' || activeModuleTab === 'expedicao') {
+                              void handleDeleteSectorSnapshot(activeModuleTab, snap.id);
+                            } else {
+                              void handleDeleteSnapshot(snap.id);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-red-500/25 bg-red-500/10 px-3 py-1.5 font-mono text-[10px] font-medium text-red-300 transition-colors hover:bg-red-500/20 whitespace-nowrap shrink-0"
+                          title="Remover este arquivo"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          Remover
+                        </button>
+                      </div>
+                    );
+                  })}
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] pt-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setFilesModalOpen(false);
+                  fileInputRef.current?.click();
+                }}
+                className="inline-flex items-center gap-2 rounded-full px-4 py-2 font-mono text-xs font-semibold text-white transition-opacity hover:opacity-90"
+                style={{ backgroundColor: monthlyTheme.accentHex }}
+              >
+                <Paperclip className="h-3.5 w-3.5" />
+                Anexar / Substituir Arquivos
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilesModalOpen(false)}
+                className="rounded-full border border-white/15 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-white/10"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

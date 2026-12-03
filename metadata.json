@@ -1,0 +1,8 @@
+{
+  "name": "TransitoLog — Painel de Posições Transitórias",
+  "description": "Leitor universal de planilhas Excel para análise e comparação diária de posições transitórias (PICSHORT, SUBIDA, RUA) e critérios dinâmicos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

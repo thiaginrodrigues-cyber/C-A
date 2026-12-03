@@ -1,0 +1,111 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Lora", Georgia, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-festive: "Mountains of Christmas", "Lora", Georgia, serif;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.font-festive {
+  font-family: var(--font-festive);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes snowfall-drift {
+  0% {
+    transform: translate3d(0, -8vh, 0);
+  }
+  50% {
+    transform: translate3d(var(--snow-sway, 14px), 50vh, 0);
+  }
+  100% {
+    transform: translate3d(var(--snow-drift, -8px), 108vh, 0);
+  }
+}
+
+.snow-flake {
+  position: absolute;
+  top: -16px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.28);
+  will-change: transform;
+  animation-name: snowfall-drift;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .snow-flake {
+    animation: none;
+    display: none;
+  }
+}
+
+@property --beam-angle {
+  syntax: '<angle>';
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes border-beam-rotate {
+  0% {
+    --beam-angle: 0deg;
+  }
+  100% {
+    --beam-angle: 360deg;
+  }
+}
+
+@layer components {
+  .glow-card:not(.absolute):not(.fixed):not(.sticky) {
+    position: relative;
+  }
+
+  .glow-card::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: conic-gradient(
+      from var(--beam-angle, 0deg),
+      transparent 0deg,
+      transparent 215deg,
+      var(--beam-color-1, rgba(59, 130, 246, 0.9)) 258deg,
+      var(--beam-color-2, rgba(34, 211, 238, 0.9)) 288deg,
+      var(--beam-color-3, var(--beam-color-1, rgba(59, 130, 246, 0.9))) 318deg,
+      var(--beam-color-4, var(--beam-color-2, rgba(34, 211, 238, 0.9))) 342deg,
+      transparent 360deg
+    );
+    -webkit-mask:
+      linear-gradient(#fff 0 0) content-box,
+      linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#fff 0 0) content-box,
+      linear-gradient(#fff 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+    opacity: 0.72;
+    animation: border-beam-rotate var(--beam-speed, 7s) linear infinite;
+    animation-delay: var(--beam-delay, 0s);
+  }
+
+  .glow-card:hover::before {
+    opacity: 1;
+  }
+}
+
