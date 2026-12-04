@@ -547,9 +547,121 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "HistoricoTotais": {
+      "title": "HistoricoTotais",
+      "description": "Consolidated operational totals summary per upload without raw spreadsheet rows, containing On Hand, Allocated, QTY Alocável, aging deadline tiers, and Phase/Sector grouped metrics.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique summary identifier.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "data": {
+          "type": "string",
+          "description": "Reference date in YYYY-MM-DD format.",
+          "maxLength": 20
+        },
+        "nomeAba": {
+          "type": "string",
+          "description": "Operational tab display name (e.g. ESTOQUE GERAL, PICKING, SORTER, RECEBIMENTO, EXPEDIÇÃO).",
+          "maxLength": 60
+        },
+        "abaId": {
+          "type": "string",
+          "description": "Normalized tab identifier (e.g. estoque_geral, inventario, sorter, recebimento, expedicao).",
+          "maxLength": 40
+        },
+        "panelId": {
+          "type": "string",
+          "description": "Parent panel identifier.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether this summary is published for shared viewing."
+        },
+        "uploadedAtIso": {
+          "type": "string",
+          "description": "ISO timestamp of upload.",
+          "maxLength": 50
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original spreadsheet filename.",
+          "maxLength": 200
+        },
+        "fileSize": {
+          "type": "number",
+          "description": "Original file size in bytes."
+        },
+        "onHand": {
+          "type": "number",
+          "description": "Consolidated On Hand quantity."
+        },
+        "allocated": {
+          "type": "number",
+          "description": "Consolidated Allocated quantity."
+        },
+        "qtyAlocavel": {
+          "type": "number",
+          "description": "Consolidated QTY Alocável quantity."
+        },
+        "totaisPorPrazo": {
+          "type": "object",
+          "description": "Consolidated totals grouped by aging deadline tier (Até 48h, Até 1 Semana, Acima de 1 Semana)."
+        },
+        "porFaseSetor": {
+          "type": "object",
+          "description": "Consolidated totals grouped by Phase or Sector."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "data",
+        "nomeAba",
+        "abaId",
+        "panelId",
+        "ownerUid",
+        "isPublished",
+        "uploadedAtIso",
+        "fileName",
+        "onHand",
+        "allocated",
+        "qtyAlocavel",
+        "totaisPorPrazo",
+        "porFaseSetor",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
+    "/historico_totais/{docId}": {
+      "schema": {
+        "$ref": "#/entities/HistoricoTotais"
+      },
+      "description": "Consolidated operational totals summary documents stored per upload across all 5 warehouse tabs."
+    },
     "/panels/{panelId}": {
       "schema": {
         "$ref": "#/entities/DashboardPanel"
@@ -582,3 +694,4 @@
     }
   }
 }
+

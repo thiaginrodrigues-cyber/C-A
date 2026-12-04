@@ -35,6 +35,9 @@ import type {
   GeneralStockFileRecord,
   GeneralStockMappingConfig,
   GeneralStockMappingRule,
+  HistoricoTotaisDoc,
+  HistoricoTotaisFaseSetorItem,
+  HistoricoTotaisPrazo,
   ParsedCell,
   ParsedSheetData,
   SavedSnapshot,
@@ -47,12 +50,16 @@ import type {
 import { colLetterToIndex, extractTransientData } from './excelParser';
 import {
   buildGeneralStockCloudPayloadData,
+  extractGeneralStockReportAnalytics,
+  getEffectiveAnalyticsIsoDate,
   getReportDefaultIsoDate,
   normalizeCategoryName,
   normalizeCompactKey,
   normalizePlainText,
 } from './generalStockEngine';
-import { buildSorterCloudPayloadData } from './sorterEngine';
+import { buildSorterCloudPayloadData, extractSorterAnalytics } from './sorterEngine';
+import { extractTransientDataForSnapshot } from './inventoryComparison';
+import { classifyCalendarDateTier } from './timeAlertTiers';
 import {
   deduplicateSnapshotsByFinalDate,
   formatIsoDatePtBr,
@@ -62,6 +69,7 @@ import {
   sortGeneralStockFilesChronologically,
   sortSnapshotsChronologically,
 } from './snapshotStorage';
+
 
 export const DEFAULT_PANEL_ID = 'principal';
 
@@ -767,44 +775,13 @@ export async function publishSnapshotsToCloud(
       continue;
     }
 
-    const payload = compactSnapshotForCloud(snap, safePanelId, safeOwnerUid);
-    const snapPath = `panels/${safePanelId}/snapshots/${payload.id}`;
-    const snapRef = doc(db, 'panels', safePanelId, 'snapshots', payload.id);
+    const isSector = safePanelId.endsWith('_recebimento') || safePanelId.endsWith('_expedicao');
+    const sectorName = safePanelId.endsWith('_recebimento') ? 'recebimento' : 'expedicao';
+    const summaryDoc = isSector
+      ? buildHistoricoTotaisForSector(sectorName, snap, safePanelId, safeOwnerUid)
+      : buildHistoricoTotaisForPicking(snap, safePanelId, safeOwnerUid);
 
-    if (existingIds.has(payload.id)) {
-      try {
-        await updateDoc(snapRef, {
-          label: payload.label,
-          fileName: payload.fileName,
-          fileSize: payload.fileSize,
-          extension: payload.extension,
-          sheetName: payload.sheetName,
-          hasDetectedHeader: payload.hasDetectedHeader,
-          extractedDate: payload.extractedDate,
-          extractedAtIso: payload.extractedAtIso,
-          isBaseline: payload.isBaseline,
-          isPublished: true,
-          positionColLetter: payload.positionColLetter,
-          quantityColLetter: payload.quantityColLetter,
-          dateColLetter: payload.dateColLetter,
-          records: payload.records,
-          sampleRows: payload.sampleRows,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, snapPath);
-      }
-    } else {
-      try {
-        await setDoc(snapRef, {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, snapPath);
-      }
-    }
+    await saveHistoricoTotaisToCloud(summaryDoc);
   }
 
   // Delete cloud snapshots removed or superseded locally (e.g. stale dates)
@@ -1303,50 +1280,8 @@ export async function publishSorterSnapshotsToCloud(
       continue;
     }
 
-    const payload = compactSorterSnapshotForCloud(snap, safePanelId, safeOwnerUid);
-    const snapPath = `panels/${safePanelId}/sorterSnapshots/${payload.id}`;
-    const snapRef = doc(db, 'panels', safePanelId, 'sorterSnapshots', payload.id);
-
-    if (existingIds.has(payload.id)) {
-      try {
-        await updateDoc(snapRef, {
-          label: payload.label,
-          fileName: payload.fileName,
-          fileSize: payload.fileSize,
-          extension: payload.extension,
-          sheetName: payload.sheetName,
-          hasDetectedHeader: payload.hasDetectedHeader,
-          extractedDate: payload.extractedDate,
-          extractedAtIso: payload.extractedAtIso,
-          isPublished: true,
-          colFLetter: payload.colFLetter,
-          colGLetter: payload.colGLetter,
-          colHLetter: payload.colHLetter,
-          dateColLetter: payload.dateColLetter,
-          colFHeader: payload.colFHeader,
-          colGHeader: payload.colGHeader,
-          colHHeader: payload.colHHeader,
-          dateHeader: payload.dateHeader,
-          referenceMode: payload.referenceMode,
-          maxFileDateIso: payload.maxFileDateIso,
-          buckets: payload.buckets,
-          sampleRows: payload.sampleRows,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, snapPath);
-      }
-    } else {
-      try {
-        await setDoc(snapRef, {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, snapPath);
-      }
-    }
+    const summaryDoc = buildHistoricoTotaisForSorter(snap, safePanelId, safeOwnerUid);
+    await saveHistoricoTotaisToCloud(summaryDoc);
   }
 
   for (const oldId of existingIds) {
@@ -1693,16 +1628,8 @@ export async function loadCloudGeneralStock(
     collection(db, 'panels', safePanelId, 'generalStockReports'),
     where('isPublished', '==', true)
   );
-  const mappingsPath = `panels/${safePanelId}/generalStockMappings`;
-  const mappingsQuery = query(
-    collection(db, 'panels', safePanelId, 'generalStockMappings'),
-    where('isPublished', '==', true)
-  );
 
   const reportDocs = await readDocsSmart(reportsQuery, reportsPath, forceServer);
-  const mappingDocs = await readDocsSmart(mappingsQuery, mappingsPath, forceServer).catch(
-    () => null
-  );
 
   const reports: GeneralStockFileRecord[] = [];
   reportDocs.forEach((docSnap) => {
@@ -1715,24 +1642,12 @@ export async function loadCloudGeneralStock(
   });
   const sortedReports = sortGeneralStockFilesChronologically(reports);
 
-  let mapping: GeneralStockMappingConfig | null = null;
-  if (mappingDocs) {
-    mappingDocs.forEach((docSnap) => {
-      const candidate = rehydrateCloudGeneralStockMapping(
-        docSnap.data() as CloudGeneralStockMappingDoc
-      );
-      if (!mapping || candidate.uploadedAtIso > mapping.uploadedAtIso) {
-        mapping = candidate;
-      }
-    });
-  }
-
   return {
     exists: true,
     isPublished: Boolean(panelData.isPublished),
     ownerUid: panelData.ownerUid || null,
     reports: sortedReports,
-    mapping,
+    mapping: null,
   };
 }
 
@@ -1744,28 +1659,21 @@ export function subscribeCloudGeneralStock(
   const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
   const panelPath = `panels/${safePanelId}`;
   const reportsPath = `panels/${safePanelId}/generalStockReports`;
-  const mappingsPath = `panels/${safePanelId}/generalStockMappings`;
   const panelRef = doc(db, 'panels', safePanelId);
   const reportsQuery = query(
     collection(db, 'panels', safePanelId, 'generalStockReports'),
-    where('isPublished', '==', true)
-  );
-  const mappingsQuery = query(
-    collection(db, 'panels', safePanelId, 'generalStockMappings'),
     where('isPublished', '==', true)
   );
 
   let latestPanelExists = false;
   let latestPanelData: { isPublished?: boolean; ownerUid?: string } = {};
   let latestReports: GeneralStockFileRecord[] = [];
-  let latestMapping: GeneralStockMappingConfig | null = null;
   let panelReady = false;
   let reportsReady = false;
-  let mappingsReady = false;
   let emitTimer: ReturnType<typeof setTimeout> | null = null;
 
   const scheduleEmit = () => {
-    if (!panelReady || !reportsReady || !mappingsReady) return;
+    if (!panelReady || !reportsReady) return;
     if (emitTimer) clearTimeout(emitTimer);
     emitTimer = setTimeout(() => {
       emitTimer = null;
@@ -1784,7 +1692,7 @@ export function subscribeCloudGeneralStock(
         isPublished: Boolean(latestPanelData.isPublished),
         ownerUid: latestPanelData.ownerUid || null,
         reports: latestReports,
-        mapping: latestMapping,
+        mapping: null,
       });
     }, 120);
   };
@@ -1828,36 +1736,10 @@ export function subscribeCloudGeneralStock(
     }
   );
 
-  const unsubMappings = onSnapshot(
-    mappingsQuery,
-    (snapList) => {
-      mappingsReady = true;
-      let nextMap: GeneralStockMappingConfig | null = null;
-      snapList.forEach((docSnap) => {
-        const candidate = rehydrateCloudGeneralStockMapping(
-          docSnap.data() as CloudGeneralStockMappingDoc
-        );
-        if (!nextMap || candidate.uploadedAtIso > nextMap.uploadedAtIso) {
-          nextMap = candidate;
-        }
-      });
-      latestMapping = nextMap;
-      scheduleEmit();
-    },
-    (err) => {
-      try {
-        handleFirestoreError(err, OperationType.LIST, mappingsPath);
-      } catch (wrapped) {
-        onError?.(wrapped instanceof Error ? wrapped : new Error(String(err)));
-      }
-    }
-  );
-
   return () => {
     if (emitTimer) clearTimeout(emitTimer);
     unsubPanel();
     unsubReports();
-    unsubMappings();
   };
 }
 
@@ -2030,49 +1912,8 @@ export async function publishGeneralStockToCloud(
       continue;
     }
 
-    const payload = compactGeneralStockReportForCloud(
-      rep,
-      mapping,
-      safePanelId,
-      safeOwnerUid
-    );
-    const repPath = `${reportsPath}/${payload.id}`;
-    const repRef = doc(db, 'panels', safePanelId, 'generalStockReports', payload.id);
-
-    if (existingIds.has(payload.id)) {
-      try {
-        await updateDoc(repRef, {
-          label: payload.label,
-          fileName: payload.fileName,
-          fileSize: payload.fileSize,
-          extension: payload.extension,
-          sheetName: payload.sheetName,
-          selectedSheetIndex: payload.selectedSheetIndex,
-          detectedDate: payload.detectedDate,
-          uploadedAtIso: payload.uploadedAtIso,
-          isPublished: true,
-          colPosHeader: payload.colPosHeader,
-          colLHeader: payload.colLHeader,
-          colMHeader: payload.colMHeader,
-          colNHeader: payload.colNHeader,
-          buckets: payload.buckets,
-          sampleRows: payload.sampleRows,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, repPath);
-      }
-    } else {
-      try {
-        await setDoc(repRef, {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, repPath);
-      }
-    }
+    const summaryDoc = buildHistoricoTotaisForGeneralStock(rep, mapping, safePanelId, safeOwnerUid);
+    await saveHistoricoTotaisToCloud(summaryDoc);
   }
 
   for (const oldId of existingIds) {
@@ -2144,3 +1985,593 @@ export async function clearCloudGeneralStockReports(panelId: string): Promise<vo
   }
 }
 
+// ============================================================================
+// COLEÇÃO historico_totais (Resumos consolidados sem linhas brutas de planilha)
+// ============================================================================
+
+export function buildHistoricoTotaisForGeneralStock(
+  report: GeneralStockFileRecord,
+  mapping: GeneralStockMappingConfig | null,
+  panelId: string = DEFAULT_PANEL_ID,
+  ownerUid: string = ''
+): HistoricoTotaisDoc {
+  const analytics = extractGeneralStockReportAnalytics(report, mapping);
+  const data = getEffectiveAnalyticsIsoDate(report, analytics) || getTodayIsoDate();
+  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
+  const safeId = sanitizeFirestoreId(`estoque_geral_${data}_${report.id}`).slice(0, 128);
+
+  const totaisPorPrazo: HistoricoTotaisPrazo = {
+    ate48h: analytics.deadlineTiers?.decision48h.totalL ?? 0,
+    ate1semana: analytics.deadlineTiers?.critical7d.totalL ?? 0,
+    acima1semana: analytics.deadlineTiers?.adjustableOver7d.totalL ?? 0,
+    semData: 0,
+  };
+
+  const porFaseSetor: Record<string, HistoricoTotaisFaseSetorItem> = {};
+  for (const cat of analytics.categories) {
+    porFaseSetor[cat.category] = {
+      nome: cat.category,
+      onHand: cat.totalL,
+      allocated: cat.totalM,
+      qtyAlocavel: cat.diff,
+      total: cat.totalL,
+    };
+  }
+
+  return {
+    id: safeId,
+    data,
+    nomeAba: 'ESTOQUE GERAL',
+    abaId: 'estoque_geral',
+    panelId: safePanelId,
+    ownerUid: sanitizeFirestoreId(ownerUid),
+    isPublished: true,
+    uploadedAtIso: report.uploadedAtIso || new Date().toISOString(),
+    fileName: nonEmptyTrimmed(report.workbook.fileName, 'relatorio_cda.xlsx', 200),
+    fileSize: Number.isFinite(report.workbook.fileSize) && report.workbook.fileSize >= 0 ? report.workbook.fileSize : 0,
+    onHand: analytics.totals.totalL,
+    allocated: analytics.totals.totalM,
+    qtyAlocavel: analytics.totals.diff,
+    totaisPorPrazo,
+    porFaseSetor,
+  };
+}
+
+export function buildHistoricoTotaisForSorter(
+  snapshot: SorterSavedSnapshot,
+  panelId: string = DEFAULT_PANEL_ID,
+  ownerUid: string = ''
+): HistoricoTotaisDoc {
+  const analytics = extractSorterAnalytics(snapshot, { selectedSorter: 'ALL', selectedDateKeys: [] });
+  const data = snapshot.extractedDate || getTodayIsoDate();
+  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
+  const safeId = sanitizeFirestoreId(`sorter_${data}_${snapshot.id}`).slice(0, 128);
+
+  const porFaseSetor: Record<string, HistoricoTotaisFaseSetorItem> = {};
+  for (const s of analytics.bySetor || []) {
+    porFaseSetor[s.setor] = {
+      nome: s.setor,
+      onHand: s.totalF,
+      allocated: s.totalG,
+      qtyAlocavel: s.diff,
+      total: s.diff,
+      ate48h: s.decision48h?.diff ?? 0,
+      ate1semana: s.critical7d?.diff ?? 0,
+      acima1semana: s.adjustableOver7d?.diff ?? 0,
+    };
+  }
+  for (const s of analytics.bySorter || []) {
+    if (!porFaseSetor[s.sorter]) {
+      porFaseSetor[s.sorter] = {
+        nome: s.sorter,
+        onHand: s.totalF,
+        allocated: s.totalG,
+        qtyAlocavel: s.diff,
+        total: s.diff,
+        ate48h: s.decision48h?.diff ?? 0,
+        ate1semana: s.critical7d?.diff ?? 0,
+        acima1semana: s.adjustableOver7d?.diff ?? 0,
+      };
+    }
+  }
+
+  return {
+    id: safeId,
+    data,
+    nomeAba: 'SORTER',
+    abaId: 'sorter',
+    panelId: safePanelId,
+    ownerUid: sanitizeFirestoreId(ownerUid),
+    isPublished: true,
+    uploadedAtIso: snapshot.extractedAtIso || new Date().toISOString(),
+    fileName: nonEmptyTrimmed(snapshot.workbook.fileName, 'sorter.xlsx', 200),
+    fileSize: Number.isFinite(snapshot.workbook.fileSize) && snapshot.workbook.fileSize >= 0 ? snapshot.workbook.fileSize : 0,
+    onHand: analytics.geral.totalF,
+    allocated: analytics.geral.totalG,
+    qtyAlocavel: analytics.geral.diff,
+    totaisPorPrazo: {
+      ate48h: analytics.geral.decision48h?.diff ?? 0,
+      ate1semana: analytics.geral.critical7d?.diff ?? 0,
+      acima1semana: analytics.geral.adjustableOver7d?.diff ?? 0,
+      semData: analytics.geral.undated?.diff ?? 0,
+    },
+    porFaseSetor,
+  };
+}
+
+export function buildHistoricoTotaisForPicking(
+  snapshot: SavedSnapshot,
+  panelId: string = DEFAULT_PANEL_ID,
+  ownerUid: string = ''
+): HistoricoTotaisDoc {
+  const ext = extractTransientDataForSnapshot(snapshot);
+  const data = getSnapshotFinalDateKey(snapshot) || snapshot.extractedDate || getTodayIsoDate();
+  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
+  const safeId = sanitizeFirestoreId(`inventario_${data}_${snapshot.id}`).slice(0, 128);
+
+  const records = ext?.records || [];
+  let onHand = 0;
+  let ate48h = 0;
+  let ate1semana = 0;
+  let acima1semana = 0;
+  const refMs = Date.now();
+
+  const familyMap: Record<string, { onHand: number; allocated: number; qtyAlocavel: number; total: number; ate48h: number; ate1semana: number; acima1semana: number }> = {
+    PICSHORT: { onHand: 0, allocated: 0, qtyAlocavel: 0, total: 0, ate48h: 0, ate1semana: 0, acima1semana: 0 },
+    SUBIDA: { onHand: 0, allocated: 0, qtyAlocavel: 0, total: 0, ate48h: 0, ate1semana: 0, acima1semana: 0 },
+    RUA: { onHand: 0, allocated: 0, qtyAlocavel: 0, total: 0, ate48h: 0, ate1semana: 0, acima1semana: 0 },
+  };
+
+  for (const r of records) {
+    onHand += r.quantity;
+    const tier = classifyCalendarDateTier(r.dateKey, r.isCalendarDate, refMs);
+    if (tier === 'decision_48h') ate48h += r.quantity;
+    else if (tier === 'critical_7d') ate1semana += r.quantity;
+    else if (tier === 'adjustable_over_7d') acima1semana += r.quantity;
+
+    const fam = (r.family as string) || 'PICSHORT';
+    if (!familyMap[fam]) {
+      familyMap[fam] = { onHand: 0, allocated: 0, qtyAlocavel: 0, total: 0, ate48h: 0, ate1semana: 0, acima1semana: 0 };
+    }
+    familyMap[fam].onHand += r.quantity;
+    familyMap[fam].qtyAlocavel += r.quantity;
+    familyMap[fam].total += r.quantity;
+    if (tier === 'decision_48h') familyMap[fam].ate48h += r.quantity;
+    else if (tier === 'critical_7d') familyMap[fam].ate1semana += r.quantity;
+    else if (tier === 'adjustable_over_7d') familyMap[fam].acima1semana += r.quantity;
+  }
+
+  const porFaseSetor: Record<string, HistoricoTotaisFaseSetorItem> = {};
+  for (const [k, v] of Object.entries(familyMap)) {
+    porFaseSetor[k] = {
+      nome: k,
+      ...v,
+    };
+  }
+
+  return {
+    id: safeId,
+    data,
+    nomeAba: 'PICKING',
+    abaId: 'inventario',
+    panelId: safePanelId,
+    ownerUid: sanitizeFirestoreId(ownerUid),
+    isPublished: true,
+    uploadedAtIso: snapshot.extractedAtIso || new Date().toISOString(),
+    fileName: nonEmptyTrimmed(snapshot.workbook.fileName, 'picking.xlsx', 200),
+    fileSize: Number.isFinite(snapshot.workbook.fileSize) && snapshot.workbook.fileSize >= 0 ? snapshot.workbook.fileSize : 0,
+    onHand,
+    allocated: 0,
+    qtyAlocavel: onHand,
+    totaisPorPrazo: {
+      ate48h,
+      ate1semana,
+      acima1semana,
+      semData: 0,
+    },
+    porFaseSetor,
+  };
+}
+
+export function buildHistoricoTotaisForSector(
+  sector: 'recebimento' | 'expedicao',
+  snapshot: SavedSnapshot,
+  panelId: string = DEFAULT_PANEL_ID,
+  ownerUid: string = ''
+): HistoricoTotaisDoc {
+  const ext = extractTransientDataForSnapshot(snapshot);
+  const data = getSnapshotFinalDateKey(snapshot) || snapshot.extractedDate || getTodayIsoDate();
+  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
+  const safeId = sanitizeFirestoreId(`${sector}_${data}_${snapshot.id}`).slice(0, 128);
+
+  const records = ext?.records || [];
+  let onHand = 0;
+  let ate48h = 0;
+  let ate1semana = 0;
+  let acima1semana = 0;
+  const refMs = Date.now();
+
+  const groupMap: Record<string, { onHand: number; allocated: number; qtyAlocavel: number; total: number; ate48h: number; ate1semana: number; acima1semana: number }> = {};
+
+  for (const r of records) {
+    onHand += r.quantity;
+    const tier = classifyCalendarDateTier(r.dateKey, r.isCalendarDate, refMs);
+    if (tier === 'decision_48h') ate48h += r.quantity;
+    else if (tier === 'critical_7d') ate1semana += r.quantity;
+    else if (tier === 'adjustable_over_7d') acima1semana += r.quantity;
+
+    const grp = (r.normalizedCode || r.rawPosition || r.family || 'SETOR').trim().toUpperCase() || 'SETOR';
+    if (!groupMap[grp]) {
+      groupMap[grp] = { onHand: 0, allocated: 0, qtyAlocavel: 0, total: 0, ate48h: 0, ate1semana: 0, acima1semana: 0 };
+    }
+    groupMap[grp].onHand += r.quantity;
+    groupMap[grp].qtyAlocavel += r.quantity;
+    groupMap[grp].total += r.quantity;
+    if (tier === 'decision_48h') groupMap[grp].ate48h += r.quantity;
+    else if (tier === 'critical_7d') groupMap[grp].ate1semana += r.quantity;
+    else if (tier === 'adjustable_over_7d') groupMap[grp].acima1semana += r.quantity;
+  }
+
+  const porFaseSetor: Record<string, HistoricoTotaisFaseSetorItem> = {};
+  for (const [k, v] of Object.entries(groupMap)) {
+    porFaseSetor[k] = {
+      nome: k,
+      ...v,
+    };
+  }
+
+  return {
+    id: safeId,
+    data,
+    nomeAba: sector === 'recebimento' ? 'RECEBIMENTO' : 'EXPEDIÇÃO',
+    abaId: sector,
+    panelId: safePanelId,
+    ownerUid: sanitizeFirestoreId(ownerUid),
+    isPublished: true,
+    uploadedAtIso: snapshot.extractedAtIso || new Date().toISOString(),
+    fileName: nonEmptyTrimmed(snapshot.workbook.fileName, `${sector}.xlsx`, 200),
+    fileSize: Number.isFinite(snapshot.workbook.fileSize) && snapshot.workbook.fileSize >= 0 ? snapshot.workbook.fileSize : 0,
+    onHand,
+    allocated: 0,
+    qtyAlocavel: onHand,
+    totaisPorPrazo: {
+      ate48h,
+      ate1semana,
+      acima1semana,
+      semData: 0,
+    },
+    porFaseSetor,
+  };
+}
+
+export async function saveHistoricoTotaisToCloud(docData: HistoricoTotaisDoc): Promise<boolean> {
+  if (isFirestoreQuotaExceeded()) return false;
+  const path = `historico_totais/${docData.id}`;
+  try {
+    const docRef = doc(db, 'historico_totais', docData.id);
+    const payload = {
+      id: docData.id,
+      data: docData.data,
+      nomeAba: docData.nomeAba,
+      abaId: docData.abaId,
+      panelId: docData.panelId,
+      ownerUid: docData.ownerUid,
+      isPublished: true,
+      uploadedAtIso: docData.uploadedAtIso,
+      fileName: docData.fileName,
+      fileSize: docData.fileSize || 0,
+      onHand: Number(docData.onHand) || 0,
+      allocated: Number(docData.allocated) || 0,
+      qtyAlocavel: Number(docData.qtyAlocavel) || 0,
+      totaisPorPrazo: docData.totaisPorPrazo || { ate48h: 0, ate1semana: 0, acima1semana: 0, semData: 0 },
+      porFaseSetor: docData.porFaseSetor || {},
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    await setDoc(docRef, payload);
+    return true;
+  } catch (error) {
+    if (isQuotaExceededError(error)) {
+      markFirestoreQuotaExceeded();
+      return false;
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+    return false;
+  }
+}
+
+export async function loadCloudHistoricoTotais(
+  panelId: string = DEFAULT_PANEL_ID,
+  forceServer = false
+): Promise<HistoricoTotaisDoc[]> {
+  if (isFirestoreQuotaExceeded()) return [];
+  const colRef = collection(db, 'historico_totais');
+  try {
+    let snaps;
+    if (forceServer) {
+      snaps = await getDocsFromServer(colRef);
+    } else {
+      try {
+        snaps = await getDocsFromCache(colRef);
+        if (snaps.empty) {
+          snaps = await getDocs(colRef);
+        }
+      } catch {
+        snaps = await getDocs(colRef);
+      }
+    }
+    const list: HistoricoTotaisDoc[] = [];
+    snaps.forEach((docSnap) => {
+      if (docSnap.exists()) {
+        const d = docSnap.data() as HistoricoTotaisDoc;
+        list.push({ ...d, id: docSnap.id });
+      }
+    });
+    return list.sort((a, b) => {
+      const cmp = a.data.localeCompare(b.data);
+      if (cmp !== 0) return cmp;
+      return (a.uploadedAtIso || '').localeCompare(b.uploadedAtIso || '');
+    });
+  } catch (error) {
+    if (isQuotaExceededError(error)) {
+      markFirestoreQuotaExceeded();
+      return [];
+    }
+    handleFirestoreError(error, OperationType.LIST, 'historico_totais');
+    return [];
+  }
+}
+
+export function subscribeCloudHistoricoTotais(
+  panelId: string = DEFAULT_PANEL_ID,
+  onUpdate: (docs: HistoricoTotaisDoc[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const colRef = collection(db, 'historico_totais');
+  return onSnapshot(
+    colRef,
+    (snaps) => {
+      const list: HistoricoTotaisDoc[] = [];
+      snaps.forEach((docSnap) => {
+        if (docSnap.exists()) {
+          const d = docSnap.data() as HistoricoTotaisDoc;
+          list.push({ ...d, id: docSnap.id });
+        }
+      });
+      list.sort((a, b) => {
+        const cmp = a.data.localeCompare(b.data);
+        if (cmp !== 0) return cmp;
+        return (a.uploadedAtIso || '').localeCompare(b.uploadedAtIso || '');
+      });
+      onUpdate(list);
+    },
+    (error) => {
+      if (isQuotaExceededError(error)) {
+        markFirestoreQuotaExceeded();
+      }
+      onError?.(error);
+      handleFirestoreError(error, OperationType.GET, 'historico_totais');
+    }
+  );
+}
+
+export async function deleteHistoricoTotaisFromCloud(id: string): Promise<boolean> {
+  if (isFirestoreQuotaExceeded()) return false;
+  const path = `historico_totais/${id}`;
+  try {
+    await deleteDoc(doc(db, 'historico_totais', id));
+    return true;
+  } catch (error) {
+    if (isQuotaExceededError(error)) {
+      markFirestoreQuotaExceeded();
+      return false;
+    }
+    handleFirestoreError(error, OperationType.DELETE, path);
+    return false;
+  }
+}
+
+export function historicoTotaisToGeneralStockFile(doc: HistoricoTotaisDoc): GeneralStockFileRecord {
+  const cloudBuckets: GeneralStockCloudBucket[] = [];
+  const entries = Object.entries(doc.porFaseSetor || {});
+
+  for (const [fase, item] of entries) {
+    cloudBuckets.push({
+      d: doc.data,
+      l: formatIsoDatePtBr(doc.data),
+      s: new Date(doc.data).getTime() || 0,
+      cd: true,
+      p: fase,
+      c: fase,
+      ql: item.onHand,
+      qm: item.allocated,
+      n: 1,
+    });
+  }
+
+  if (cloudBuckets.length === 0) {
+    cloudBuckets.push({
+      d: doc.data,
+      l: formatIsoDatePtBr(doc.data),
+      s: new Date(doc.data).getTime() || 0,
+      cd: true,
+      p: 'Posição de estoque',
+      c: 'Posição de estoque',
+      ql: doc.onHand,
+      qm: doc.allocated,
+      n: 1,
+    });
+  }
+
+  return {
+    id: doc.id,
+    label: `${doc.fileName} (${formatIsoDatePtBr(doc.data)})`,
+    uploadedAtIso: doc.uploadedAtIso,
+    detectedDate: doc.data,
+    workbook: {
+      fileName: doc.fileName,
+      fileSize: doc.fileSize || 0,
+      extension: 'xlsx',
+      loadedAt: doc.uploadedAtIso,
+      sheets: [
+        {
+          name: 'Resumo Consolidado',
+          rowCount: cloudBuckets.length,
+          colCount: 14,
+          rows: [],
+          hasDetectedHeader: true,
+          isCloudCompact: true,
+          detectedMaxCalendarDate: doc.data,
+        },
+      ],
+    },
+    selectedSheetIndex: 0,
+    cloudBuckets,
+    cloudSampleRows: [],
+    cloudHeaders: {
+      pos: 'FASE',
+      colL: 'On Hand',
+      colM: 'Allocated',
+      colN: 'QTY Alocável',
+    },
+    isCloudCompact: true,
+  };
+}
+
+export function historicoTotaisToSorterSnapshot(doc: HistoricoTotaisDoc): SorterSavedSnapshot {
+  const cloudBuckets: SorterCloudBucket[] = [];
+  const entries = Object.entries(doc.porFaseSetor || {});
+
+  for (const [name, item] of entries) {
+    cloudBuckets.push({
+      s: name,
+      d: doc.data,
+      l: formatIsoDatePtBr(doc.data),
+      t: new Date(doc.data).getTime() || 0,
+      h: false,
+      c: true,
+      f: item.onHand,
+      g: item.allocated,
+      n: 1,
+      st: name,
+    });
+  }
+
+  if (cloudBuckets.length === 0) {
+    cloudBuckets.push({
+      s: 'SORTER GERAL',
+      d: doc.data,
+      l: formatIsoDatePtBr(doc.data),
+      t: new Date(doc.data).getTime() || 0,
+      h: false,
+      c: true,
+      f: doc.onHand,
+      g: doc.allocated,
+      n: 1,
+      st: 'SORTER GERAL',
+    });
+  }
+
+  return {
+    id: doc.id,
+    label: `${doc.fileName} (${formatIsoDatePtBr(doc.data)})`,
+    extractedDate: doc.data,
+    extractedAtIso: doc.uploadedAtIso,
+    workbook: {
+      fileName: doc.fileName,
+      fileSize: doc.fileSize || 0,
+      extension: 'xlsx',
+      loadedAt: doc.uploadedAtIso,
+      sheets: [
+        {
+          name: 'Resumo Consolidado Sorter',
+          rowCount: cloudBuckets.length,
+          colCount: 10,
+          rows: [],
+          hasDetectedHeader: true,
+          isCloudCompact: true,
+          detectedMaxCalendarDate: doc.data,
+        },
+      ],
+    },
+    selectedSheetIndex: 0,
+    criteria: {
+      colFLetter: 'F',
+      colGLetter: 'G',
+      colHLetter: 'H',
+      dateColLetter: 'J',
+      hasHeaderRow: true,
+      referenceMode: 'file_max',
+    },
+    maxFileTimestampMs: new Date(doc.data).getTime() || 0,
+    cloudBuckets,
+    cloudSampleRows: [],
+    cloudHeaders: {
+      f: 'On Hand (F)',
+      g: 'Allocated (G)',
+      h: 'SORTER',
+      d: 'DATA',
+    },
+    isCloudCompact: true,
+  };
+}
+
+export function historicoTotaisToSavedSnapshot(
+  doc: HistoricoTotaisDoc,
+  moduleKind: 'picking' | 'recebimento' | 'expedicao' = 'picking'
+): SavedSnapshot {
+  const entries = Object.entries(doc.porFaseSetor || {});
+  const records: CloudCompactRecord[] = [];
+
+  for (const [code, item] of entries) {
+    const fam: TransientFamily =
+      code === 'SUBIDA' || code === 'RUA' || code === 'PICSHORT'
+        ? code
+        : 'PICSHORT';
+
+    records.push({
+      d: doc.data,
+      l: formatIsoDatePtBr(doc.data),
+      s: new Date(doc.data).getTime() || 0,
+      c: true,
+      p: code,
+      f: fam,
+      q: item.onHand,
+      n: 1,
+    });
+  }
+
+  if (records.length === 0) {
+    records.push({
+      d: doc.data,
+      l: formatIsoDatePtBr(doc.data),
+      s: new Date(doc.data).getTime() || 0,
+      c: true,
+      p: 'PICSHORT',
+      f: 'PICSHORT',
+      q: doc.onHand,
+      n: 1,
+    });
+  }
+
+  return rehydrateCloudSnapshot({
+    id: doc.id,
+    panelId: doc.panelId || DEFAULT_PANEL_ID,
+    ownerUid: doc.ownerUid || '',
+    isPublished: true,
+    label: `${doc.fileName} (${formatIsoDatePtBr(doc.data)})`,
+    fileName: doc.fileName,
+    fileSize: doc.fileSize || 0,
+    extension: 'xlsx',
+    sheetName: 'Resumo Consolidado',
+    hasDetectedHeader: true,
+    extractedDate: doc.data,
+    extractedAtIso: doc.uploadedAtIso,
+    isBaseline: doc.data.endsWith('-11-13'),
+    positionColLetter: 'C',
+    quantityColLetter: 'L',
+    dateColLetter: 'S',
+    records,
+    sampleRows: [],
+  });
+}

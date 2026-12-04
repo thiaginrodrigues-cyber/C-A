@@ -103,40 +103,40 @@ export function exportGeneralStockTabToExcel(
   const colNLabel = analytics.headers.colN || 'QTY Alocável (L − M)';
 
   // 1. Resumo por FASE
-  const phaseRows: Record<string, string | number>[] = analytics.categories
-    .filter((c) => c.rowCount > 0 || c.totalL !== 0 || c.totalM !== 0)
+  const phaseRows: Record<string, string | number>[] = (analytics?.categories || [])
+    .filter((c) => (c?.rowCount ?? 0) > 0 || (c?.totalL ?? 0) !== 0 || (c?.totalM ?? 0) !== 0)
     .map((c) => ({
       FASE: c.category,
-      [colLLabel]: c.totalL,
-      [colMLabel]: c.totalM,
-      [colNLabel]: c.diff,
-      'Participação (%)': Number(c.shareL.toFixed(2)),
-      Linhas: c.rowCount,
-      'Posições Distintas': c.variations.length,
+      [colLLabel]: c?.totalL ?? 0,
+      [colMLabel]: c?.totalM ?? 0,
+      [colNLabel]: c?.diff ?? 0,
+      'Participação (%)': Number((c?.shareL ?? 0).toFixed(2)),
+      Linhas: c?.rowCount ?? 0,
+      'Posições Distintas': (c?.variations || []).length,
     }));
 
   phaseRows.push({
     FASE: 'TOTAL GERAL',
-    [colLLabel]: analytics.totals.totalL,
-    [colMLabel]: analytics.totals.totalM,
-    [colNLabel]: analytics.totals.diff,
+    [colLLabel]: analytics?.totals?.totalL ?? 0,
+    [colMLabel]: analytics?.totals?.totalM ?? 0,
+    [colNLabel]: analytics?.totals?.diff ?? 0,
     'Participação (%)': 100,
-    Linhas: analytics.totals.mappedRows,
-    'Posições Distintas': analytics.categories.reduce((s, c) => s + c.variations.length, 0),
+    Linhas: analytics?.totals?.mappedRows ?? 0,
+    'Posições Distintas': (analytics?.categories || []).reduce((s, c) => s + (c?.variations || []).length, 0),
   });
   XLSX.utils.book_append_sheet(wb, autoFitSheet(phaseRows), 'Resumo por FASE');
 
   // 2. Posições por FASE
   const posRows: Record<string, string | number>[] = [];
-  for (const cat of analytics.categories) {
-    for (const v of cat.variations) {
+  for (const cat of (analytics?.categories || [])) {
+    for (const v of (cat?.variations || [])) {
       posRows.push({
         FASE: cat.category,
         'Posição / Endereço': v.rawPosition,
-        [colLLabel]: v.totalL,
-        [colMLabel]: v.totalM,
-        [colNLabel]: v.diff,
-        Linhas: v.rowCount,
+        [colLLabel]: v?.totalL ?? 0,
+        [colMLabel]: v?.totalM ?? 0,
+        [colNLabel]: v?.diff ?? 0,
+        Linhas: v?.rowCount ?? 0,
       });
     }
   }

@@ -161,26 +161,26 @@ export const GeneralStock3DBarChart: React.FC<GeneralStock3DBarChartProps> = ({
             ? `${v.rawPosition.slice(0, 11)}…`
             : v.rawPosition,
         color: selectedCategoryObj.color,
-        totalL: v.totalL,
-        totalM: v.totalM,
-        diff: v.diff,
-        sharePct: v.totalL > 0 ? (v.totalL / totalScopeL) * 100 : 0,
-        rowCount: v.rowCount,
+        totalL: v?.totalL ?? 0,
+        totalM: v?.totalM ?? 0,
+        diff: v?.diff ?? 0,
+        sharePct: (v?.totalL ?? 0) > 0 ? ((v.totalL) / totalScopeL) * 100 : 0,
+        rowCount: v?.rowCount ?? 0,
         isCategory: false,
         categorySummary: selectedCategoryObj,
       }));
     }
 
-    let list = categories.map((c) => ({
+    let list = (categories || []).map((c) => ({
       id: c.category,
       label: c.category,
       shortLabel: getShortPhaseLabel(c.category),
       color: c.color,
-      totalL: c.totalL,
-      totalM: c.totalM,
-      diff: c.diff,
-      sharePct: c.shareL,
-      rowCount: c.rowCount,
+      totalL: c?.totalL ?? 0,
+      totalM: c?.totalM ?? 0,
+      diff: c?.diff ?? 0,
+      sharePct: c?.shareL ?? 0,
+      rowCount: c?.rowCount ?? 0,
       isCategory: true,
       categorySummary: c,
     }));
@@ -912,7 +912,7 @@ export const GeneralStock3DBarChart: React.FC<GeneralStock3DBarChartProps> = ({
               className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.08] px-3.5 py-1 text-[11px] font-medium text-slate-100 transition-colors hover:bg-white/[0.15] whitespace-nowrap shrink-0"
             >
               <Eye className="h-3 w-3" />
-              Detalhar ({formatPtBrNumber(selectedCategoryObj.rowCount)} linhas)
+              Detalhar ({formatPtBrNumber(selectedCategoryObj?.rowCount ?? 0)} linhas)
             </button>
             <button
               type="button"

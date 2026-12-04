@@ -699,6 +699,40 @@ export async function clearAllGeneralStockFiles(): Promise<void> {
 
 const GENERAL_STOCK_MAPPING_DB_NAME = 'transitolog_estoque_geral_mapping_db';
 const GENERAL_STOCK_MAPPING_KEY = 'active_mapping';
+const GENERAL_STOCK_MAPPING_LOCAL_STORAGE_KEY = 'transitolog_de_para_cache_v1';
+
+function sanitizeCachedMapping(mapping: GeneralStockMappingConfig): GeneralStockMappingConfig {
+  if (!mapping || !Array.isArray(mapping.rules)) return mapping;
+  const rules = mapping.rules.map((r) => {
+    const norm = String(r.variation ?? '')
+      .replace(/[\u00A0\u200B\uFEFF]/g, ' ')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toUpperCase();
+    const compact = norm.replace(/[^A-Z0-9]/g, '');
+    const isImported =
+      norm === 'IMPORTED' ||
+      compact === 'IMPORTED' ||
+      norm === 'IMPORTADO' ||
+      compact === 'IMPORTADO' ||
+      /^IMPORTED(?:[\s\-_].*)?$/.test(norm);
+
+    if (isImported) {
+      return {
+        ...r,
+        category: 'Importado' as const,
+        rawCategory: 'Importado',
+      };
+    }
+    return r;
+  });
+  return {
+    ...mapping,
+    rules,
+  };
+}
 
 function openGeneralStockMappingDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -720,9 +754,10 @@ function openGeneralStockMappingDb(): Promise<IDBDatabase> {
 }
 
 export async function loadGeneralStockMapping(): Promise<GeneralStockMappingConfig | null> {
+  let loaded: GeneralStockMappingConfig | null = null;
   try {
     const db = await openGeneralStockMappingDb();
-    return await new Promise<GeneralStockMappingConfig | null>((resolve, reject) => {
+    loaded = await new Promise<GeneralStockMappingConfig | null>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const store = tx.objectStore(STORE_NAME);
       const req = store.get(GENERAL_STOCK_MAPPING_KEY);
@@ -733,24 +768,57 @@ export async function loadGeneralStockMapping(): Promise<GeneralStockMappingConf
       req.onerror = () => reject(req.error);
     });
   } catch {
-    return null;
+    loaded = null;
   }
+
+  // Fallback e sincronização a partir do localStorage
+  if (!loaded && typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const raw = localStorage.getItem(GENERAL_STOCK_MAPPING_LOCAL_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as GeneralStockMappingConfig;
+        if (parsed && Array.isArray(parsed.rules)) {
+          loaded = parsed;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!loaded) return null;
+  return sanitizeCachedMapping(loaded);
 }
 
 export async function saveGeneralStockMapping(
   mapping: GeneralStockMappingConfig
 ): Promise<void> {
+  const sanitized = sanitizeCachedMapping(mapping);
+
+  // 1. Salva no IndexedDB
   try {
     const db = await openGeneralStockMappingDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
-      const req = store.put({ ...mapping, id: GENERAL_STOCK_MAPPING_KEY });
+      const req = store.put({ ...sanitized, id: GENERAL_STOCK_MAPPING_KEY });
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
     });
   } catch {
-    return;
+    // Continua para o localStorage
+  }
+
+  // 2. Salva no cache local do localStorage
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      localStorage.setItem(
+        GENERAL_STOCK_MAPPING_LOCAL_STORAGE_KEY,
+        JSON.stringify({ ...sanitized, id: GENERAL_STOCK_MAPPING_KEY })
+      );
+    } catch {
+      // LocalStorage pode estourar cota em arquivos gigantescos, o IndexedDB já protege
+    }
   }
 }
 
@@ -765,7 +833,15 @@ export async function clearGeneralStockMapping(): Promise<void> {
       req.onerror = () => reject(req.error);
     });
   } catch {
-    return;
+    // Continua para o localStorage
+  }
+
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      localStorage.removeItem(GENERAL_STOCK_MAPPING_LOCAL_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
   }
 }
 

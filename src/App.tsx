@@ -49,6 +49,7 @@ import type {
   GeneralStockFileRecord,
   GeneralStockMappingConfig,
   GlobalFilterState,
+  HistoricoTotaisDoc,
   ParsedWorkbookData,
   SavedSnapshot,
   SorterCriteriaConfig,
@@ -76,6 +77,10 @@ import {
 } from './utils/inventoryComparison';
 import { getRealWorldMonthlyTheme, type MonthlyVisualTheme } from './utils/monthlyTheme';
 import {
+  buildHistoricoTotaisForGeneralStock,
+  buildHistoricoTotaisForPicking,
+  buildHistoricoTotaisForSector,
+  buildHistoricoTotaisForSorter,
   buildShareUrl,
   clearCloudGeneralStockReports,
   clearCloudPanelSnapshots,
@@ -84,17 +89,24 @@ import {
   computeGeneralStockReportHash,
   computePickingSnapshotHash,
   computeSorterSnapshotHash,
+  deleteHistoricoTotaisFromCloud,
   getPanelIdFromUrl,
   getSectorCloudPanelId,
+  historicoTotaisToGeneralStockFile,
+  historicoTotaisToSavedSnapshot,
+  historicoTotaisToSorterSnapshot,
   isReadOnlyQueryParam,
   loadCloudGeneralStock,
+  loadCloudHistoricoTotais,
   loadCloudPanelSnapshots,
   loadCloudSorterSnapshots,
   publishGeneralStockToCloud,
   publishSnapshotsToCloud,
   publishSorterSnapshotsToCloud,
   sanitizeFirestoreId,
+  saveHistoricoTotaisToCloud,
   subscribeCloudGeneralStock,
+  subscribeCloudHistoricoTotais,
   subscribeCloudPanelSnapshots,
   subscribeCloudSorterSnapshots,
 } from './utils/cloudSync';
@@ -721,6 +733,7 @@ function AppContent() {
   const [filesModalOpen, setFilesModalOpen] = useState(false);
   const [pendingUploadFiles, setPendingUploadFiles] = useState<File[]>([]);
   const [pendingTargetTab, setPendingTargetTab] = useState<ModuleTab>('estoque_geral');
+  const [historicoTotaisList, setHistoricoTotaisList] = useState<HistoricoTotaisDoc[]>([]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
@@ -876,7 +889,7 @@ function AppContent() {
         if (generalCloudResult) applyCloudGeneralResult(generalCloudResult);
         return;
       }
-      const [cloudResult, sorterCloudResult, recCloudResult, expCloudResult] = await Promise.all([
+      const [cloudResult, sorterCloudResult, recCloudResult, expCloudResult, totaisDocs] = await Promise.all([
         loadCloudPanelSnapshots(panelId, forceServer).catch(handleRefreshErr),
         loadCloudSorterSnapshots(panelId, forceServer).catch(handleRefreshErr),
         loadCloudPanelSnapshots(getSectorCloudPanelId(panelId, 'recebimento'), forceServer).catch(
@@ -885,6 +898,7 @@ function AppContent() {
         loadCloudPanelSnapshots(getSectorCloudPanelId(panelId, 'expedicao'), forceServer).catch(
           handleRefreshErr
         ),
+        loadCloudHistoricoTotais(panelId, forceServer).catch(handleRefreshErr),
       ]);
       if (cloudResult) {
         cloudBootstrapOkRef.current.picking = true;
@@ -905,6 +919,9 @@ function AppContent() {
       if (expCloudResult) {
         cloudBootstrapOkRef.current.exp = true;
         applyCloudSectorResult('expedicao', expCloudResult);
+      }
+      if (totaisDocs) {
+        setHistoricoTotaisList(totaisDocs);
       }
     } finally {
       setIsRefreshingShared(false);
@@ -945,7 +962,7 @@ function AppContent() {
         loadCloudGeneralStock(panelId).catch(handleBootstrapErr('Estoque Geral')),
       ]);
 
-      const [cloudResult, sorterCloudResult, recCloudResult, expCloudResult] = await Promise.all([
+      const [cloudResult, sorterCloudResult, recCloudResult, expCloudResult, totaisDocs] = await Promise.all([
         loadCloudPanelSnapshots(panelId).catch(handleBootstrapErr('Picking')),
         loadCloudSorterSnapshots(panelId).catch(handleBootstrapErr('Sorter')),
         loadCloudPanelSnapshots(getSectorCloudPanelId(panelId, 'recebimento')).catch(
@@ -954,9 +971,14 @@ function AppContent() {
         loadCloudPanelSnapshots(getSectorCloudPanelId(panelId, 'expedicao')).catch(
           handleBootstrapErr('Expedição')
         ),
+        loadCloudHistoricoTotais(panelId).catch(handleBootstrapErr('Histórico Totais')),
       ]);
 
       if (cancelled) return;
+
+      if (totaisDocs && totaisDocs.length > 0) {
+        setHistoricoTotaisList(totaisDocs);
+      }
 
       cloudBootstrapOkRef.current = {
         picking: cloudResult !== null,
@@ -1522,6 +1544,25 @@ function AppContent() {
     needsExpCloudPublish,
   ]);
 
+  // Real-time live updates for historico_totais collection across all 5 tabs
+  useEffect(() => {
+    if (!storageReady || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
+
+    const unsub = subscribeCloudHistoricoTotais(
+      panelId,
+      (docs) => {
+        setHistoricoTotaisList(docs);
+      },
+      (err) => {
+        if (!markQuotaStateIfNeeded(err)) {
+          console.warn('Erro na escuta em tempo real da coleção historico_totais:', err);
+        }
+      }
+    );
+
+    return () => unsub();
+  }, [panelId, storageReady, cloudQuotaExceeded]);
+
   const snapshotSyncSignature = useMemo(
     () => snapshots.map((s) => computePickingSnapshotHash(s)).join('|'),
     [snapshots]
@@ -2043,6 +2084,56 @@ function AppContent() {
   const generalStockWorkbook = activeGeneralStockFile?.workbook || null;
   const generalStockSheetIndex = activeGeneralStockFile?.selectedSheetIndex ?? 0;
 
+  // Historical records derived exclusively from historico_totais documents in Cloud Firestore
+  const generalStockHistoryReports = useMemo(() => {
+    const docs = historicoTotaisList.filter((d) => d.nomeAba === 'ESTOQUE GERAL');
+    if (docs.length === 0) return undefined;
+    return sortGeneralStockFilesChronologically(docs.map(historicoTotaisToGeneralStockFile));
+  }, [historicoTotaisList]);
+
+  const sorterHistorySnapshots = useMemo(() => {
+    const docs = historicoTotaisList.filter((d) => d.nomeAba === 'SORTER');
+    if (docs.length === 0) return undefined;
+    return docs.map(historicoTotaisToSorterSnapshot).sort((a, b) => {
+      const d = a.extractedDate.localeCompare(b.extractedDate);
+      if (d !== 0) return d;
+      return a.extractedAtIso.localeCompare(b.extractedAtIso);
+    });
+  }, [historicoTotaisList]);
+
+  const pickingHistorySnapshots = useMemo(() => {
+    const docs = historicoTotaisList.filter((d) => d.nomeAba === 'PICKING');
+    if (docs.length === 0) return snapshots;
+    const list = deduplicateSnapshotsByFinalDate(
+      sortSnapshotsChronologically(
+        docs.map((d) => historicoTotaisToSavedSnapshot(d, 'picking'))
+      )
+    );
+    return list.length > 0 ? list : snapshots;
+  }, [historicoTotaisList, snapshots]);
+
+  const recHistorySnapshots = useMemo(() => {
+    const docs = historicoTotaisList.filter((d) => d.nomeAba === 'RECEBIMENTO');
+    if (docs.length === 0) return recSnapshots;
+    const list = deduplicateSnapshotsByFinalDate(
+      sortSnapshotsChronologically(
+        docs.map((d) => historicoTotaisToSavedSnapshot(d, 'recebimento'))
+      )
+    );
+    return list.length > 0 ? list : recSnapshots;
+  }, [historicoTotaisList, recSnapshots]);
+
+  const expHistorySnapshots = useMemo(() => {
+    const docs = historicoTotaisList.filter((d) => d.nomeAba === 'EXPEDIÇÃO');
+    if (docs.length === 0) return expSnapshots;
+    const list = deduplicateSnapshotsByFinalDate(
+      sortSnapshotsChronologically(
+        docs.map((d) => historicoTotaisToSavedSnapshot(d, 'expedicao'))
+      )
+    );
+    return list.length > 0 ? list : expSnapshots;
+  }, [historicoTotaisList, expSnapshots]);
+
   const addAndPersistSnapshotsBatch = async (
     items: {
       wb: ParsedWorkbookData;
@@ -2095,6 +2186,21 @@ function AppContent() {
 
       await saveSnapshot(newSnap, 'picking');
       createdSnapshots.push(newSnap);
+
+      try {
+        const summaryDoc = buildHistoricoTotaisForPicking(
+          newSnap,
+          panelId,
+          auth.currentUser?.uid || 'anonymous'
+        );
+        await saveHistoricoTotaisToCloud(summaryDoc);
+        setHistoricoTotaisList((prev) => [
+          ...prev.filter((d) => d.id !== summaryDoc.id),
+          summaryDoc,
+        ]);
+      } catch (err) {
+        console.warn('Falha ao gravar resumo consolidado em historico_totais para Picking:', err);
+      }
     }
 
     const nextList = deduplicateSnapshotsByFinalDate([...snapshots, ...createdSnapshots]);
@@ -2203,6 +2309,21 @@ function AppContent() {
 
       await saveSorterSnapshot(newSnap);
       createdSnapshots.push(newSnap);
+
+      try {
+        const summaryDoc = buildHistoricoTotaisForSorter(
+          newSnap,
+          panelId,
+          auth.currentUser?.uid || 'anonymous'
+        );
+        await saveHistoricoTotaisToCloud(summaryDoc);
+        setHistoricoTotaisList((prev) => [
+          ...prev.filter((d) => d.id !== summaryDoc.id),
+          summaryDoc,
+        ]);
+      } catch (err) {
+        console.warn('Falha ao gravar resumo consolidado em historico_totais para Sorter:', err);
+      }
     }
 
     // Replace existing entry with same fileName + extractedDate so re-uploads don't duplicate
@@ -2287,6 +2408,23 @@ function AppContent() {
       };
       await saveGeneralStockFile(record);
       createdRecords.push(record);
+
+      try {
+        const effectiveMap = mappingOverride ?? generalStockMapping;
+        const summaryDoc = buildHistoricoTotaisForGeneralStock(
+          record,
+          effectiveMap,
+          panelId,
+          auth.currentUser?.uid || 'anonymous'
+        );
+        await saveHistoricoTotaisToCloud(summaryDoc);
+        setHistoricoTotaisList((prev) => [
+          ...prev.filter((d) => d.id !== summaryDoc.id),
+          summaryDoc,
+        ]);
+      } catch (err) {
+        console.warn('Falha ao gravar resumo consolidado em historico_totais para Estoque Geral:', err);
+      }
     }
 
     const replacedNames = new Set(createdRecords.map((r) => r.workbook.fileName));
@@ -2399,6 +2537,22 @@ function AppContent() {
       };
       await saveSnapshot(newSnap, sector);
       createdSnapshots.push(newSnap);
+
+      try {
+        const summaryDoc = buildHistoricoTotaisForSector(
+          sector,
+          newSnap,
+          panelId,
+          auth.currentUser?.uid || 'anonymous'
+        );
+        await saveHistoricoTotaisToCloud(summaryDoc);
+        setHistoricoTotaisList((prev) => [
+          ...prev.filter((d) => d.id !== summaryDoc.id),
+          summaryDoc,
+        ]);
+      } catch (err) {
+        console.warn(`Falha ao gravar resumo consolidado em historico_totais para ${sectorLabel}:`, err);
+      }
     }
 
     const nextList = deduplicateSnapshotsByFinalDate([
@@ -2835,6 +2989,8 @@ function AppContent() {
 
   const handleDeleteSnapshot = async (snapshotId: string) => {
     await deleteSnapshotById(snapshotId, 'picking');
+    void deleteHistoricoTotaisFromCloud(snapshotId);
+    setHistoricoTotaisList((prev) => prev.filter((d) => d.id !== snapshotId));
     const nextList = deduplicateSnapshotsByFinalDate(
       snapshots.filter((s) => s.id !== snapshotId)
     );
@@ -2882,6 +3038,8 @@ function AppContent() {
 
   const handleDeleteSorterSnapshot = async (snapshotId: string) => {
     await deleteSorterSnapshotById(snapshotId);
+    void deleteHistoricoTotaisFromCloud(snapshotId);
+    setHistoricoTotaisList((prev) => prev.filter((d) => d.id !== snapshotId));
     const nextList = sorterSnapshots.filter((s) => s.id !== snapshotId);
     const activeUser = auth.currentUser;
     if (activeUser?.emailVerified) {
@@ -2939,6 +3097,7 @@ function AppContent() {
     lastPublishedDatesRef.current = [];
     setCloudSnapshotHashes(new Map());
     setSnapshots([]);
+    setHistoricoTotaisList((prev) => prev.filter((d) => d.nomeAba !== 'PICKING'));
     setActiveSnapshotId('');
     setBeforeSnapshotId('');
     setAfterSnapshotId('');
@@ -2966,6 +3125,7 @@ function AppContent() {
     lastAutoSorterSyncKeyRef.current = '';
     setSorterCloudHashes(new Map());
     setSorterSnapshots([]);
+    setHistoricoTotaisList((prev) => prev.filter((d) => d.nomeAba !== 'SORTER'));
     setActiveSorterId('');
     setConfirmClearSorter(false);
     setUploadNotice(null);
@@ -2974,6 +3134,8 @@ function AppContent() {
 
   const handleDeleteGeneralStockFile = async (recordId: string) => {
     await deleteGeneralStockFileById(recordId);
+    void deleteHistoricoTotaisFromCloud(recordId);
+    setHistoricoTotaisList((prev) => prev.filter((d) => d.id !== recordId));
     const nextList = generalStockFiles.filter((f) => f.id !== recordId);
     const activeUser = auth.currentUser;
     if (activeUser?.emailVerified) {
@@ -3035,6 +3197,7 @@ function AppContent() {
     lastAutoGeneralSyncKeyRef.current = '';
     setGeneralCloudHashes(new Map());
     setGeneralStockFiles([]);
+    setHistoricoTotaisList((prev) => prev.filter((d) => d.nomeAba !== 'ESTOQUE GERAL'));
     setActiveGeneralStockId('');
     setConfirmClearGeneralStock(false);
     setUploadNotice(null);
@@ -3071,6 +3234,8 @@ function AppContent() {
     snapshotId: string
   ) => {
     await deleteSnapshotById(snapshotId, sector);
+    void deleteHistoricoTotaisFromCloud(snapshotId);
+    setHistoricoTotaisList((prev) => prev.filter((d) => d.id !== snapshotId));
     const list = sector === 'recebimento' ? recSnapshots : expSnapshots;
     const nextList = deduplicateSnapshotsByFinalDate(
       list.filter((s) => s.id !== snapshotId)
@@ -3159,6 +3324,7 @@ function AppContent() {
       lastAutoRecSyncKeyRef.current = '';
       setRecCloudHashes(new Map());
       setRecSnapshots([]);
+      setHistoricoTotaisList((prev) => prev.filter((d) => d.nomeAba !== 'RECEBIMENTO'));
       setRecActiveId('');
       setRecBeforeId('');
       setRecAfterId('');
@@ -3168,6 +3334,7 @@ function AppContent() {
       lastAutoExpSyncKeyRef.current = '';
       setExpCloudHashes(new Map());
       setExpSnapshots([]);
+      setHistoricoTotaisList((prev) => prev.filter((d) => d.nomeAba !== 'EXPEDIÇÃO'));
       setExpActiveId('');
       setExpBeforeId('');
       setExpAfterId('');
@@ -4574,6 +4741,7 @@ function AppContent() {
 
                   <GeneralStockDashboard
                     reports={generalStockFiles}
+                    historyReports={generalStockHistoryReports}
                     activeReport={activeGeneralStockFile}
                     mapping={generalStockMapping}
                     activeSubTab={generalSection}
@@ -4876,6 +5044,7 @@ function AppContent() {
 
                   <SorterDashboard
                     snapshots={sorterSnapshots}
+                    historySnapshots={sorterHistorySnapshots}
                     activeSnapshot={activeSorterSnapshot}
                     columns={sorterColumns}
                     activeSubTab={sorterSection}
@@ -5244,7 +5413,7 @@ function AppContent() {
                         sectorDerived.afterSnap?.id || ''
                       }`}
                       moduleKind={sector}
-                      snapshots={sectorSnapshots}
+                      snapshots={sector === 'recebimento' ? recHistorySnapshots : expHistorySnapshots}
                       baselineSnapshotId={sectorDerived.baselineSnapshot?.id || ''}
                       beforeSnapshotId={sectorDerived.beforeSnap?.id || ''}
                       afterSnapshotId={sectorDerived.afterSnap?.id || ''}
@@ -5579,7 +5748,7 @@ function AppContent() {
                 {mainSection === 'recovered' && (
                   <SnapshotCompareView
                     key={`picking_${baselineSnapshot?.id || 'none'}_${afterSnap?.id || ''}`}
-                    snapshots={snapshots}
+                    snapshots={pickingHistorySnapshots}
                     baselineSnapshotId={baselineSnapshot?.id || ''}
                     beforeSnapshotId={beforeSnap?.id || ''}
                     afterSnapshotId={afterSnap?.id || ''}

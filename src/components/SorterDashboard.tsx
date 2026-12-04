@@ -43,6 +43,7 @@ interface SorterDashboardProps {
   activeSubTab: SorterSubTab;
   selectedDateKeys: string[];
   selectedSorter: string;
+  historySnapshots?: SorterSavedSnapshot[];
   onSelectSorter: (sorter: string) => void;
   onSwitchSubTab?: (tab: SorterSubTab) => void;
   onRequestUpload?: () => void;
@@ -111,6 +112,7 @@ export const SorterDashboard: React.FC<SorterDashboardProps> = ({
   activeSubTab,
   selectedDateKeys,
   selectedSorter,
+  historySnapshots,
   onSelectSorter,
   onSwitchSubTab,
   onRequestUpload,
@@ -425,7 +427,7 @@ export const SorterDashboard: React.FC<SorterDashboardProps> = ({
   if (activeSubTab === 'history') {
     return (
       <SorterHistoryView
-        snapshots={snapshots}
+        snapshots={historySnapshots && historySnapshots.length > 0 ? historySnapshots : snapshots}
         selectedSorter={selectedSorter}
         selectedDateKeys={selectedDateKeys}
         onRequestUpload={onRequestUpload}

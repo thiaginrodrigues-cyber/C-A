@@ -45,6 +45,7 @@ interface GeneralStockDashboardProps {
   reports: GeneralStockFileRecord[];
   activeReport: GeneralStockFileRecord | null;
   mapping: GeneralStockMappingConfig | null;
+  historyReports?: GeneralStockFileRecord[];
   activeSubTab?: 'overview' | 'history';
   onSelectReport: (reportId: string) => void;
   onRequestUploadReport: () => void;
@@ -71,6 +72,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
   reports,
   activeReport,
   mapping,
+  historyReports,
   activeSubTab = 'overview',
   onSelectReport,
   onRequestUploadReport,
@@ -110,7 +112,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
   }, [modalTierKey]);
 
   const effectiveReport = useMemo(() => {
-    return activeReport || reports[reports.length - 1] || null;
+    return activeReport || (reports && reports.length > 0 ? reports[reports.length - 1] : null);
   }, [activeReport, reports]);
 
   const reportKey = effectiveReport?.id || '';
@@ -137,45 +139,46 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
   }, [effectiveReport, mapping, selectedDateKeys, selectedTier]);
 
   const searchedCategories = useMemo(() => {
-    if (!analytics) return [];
+    if (!analytics || !analytics.categories) return [];
     const q = normalizePlainText(positionSearch);
-    if (!q) return analytics.categories;
-    return analytics.categories.filter((c) => {
-      if (normalizePlainText(c.category).includes(q)) return true;
-      return c.variations.some((v) => normalizePlainText(v.rawPosition).includes(q));
+    if (!q) return analytics.categories || [];
+    return (analytics.categories || []).filter((c) => {
+      if (!c) return false;
+      if (normalizePlainText(c.category || '').includes(q)) return true;
+      return (c.variations || []).some((v) => normalizePlainText(v?.rawPosition || '').includes(q));
     });
   }, [analytics, positionSearch]);
 
   const cardCategories = useMemo(() => {
     const base = showOnlyActiveCards
-      ? searchedCategories.filter(
-          (c) => c.rowCount > 0 || c.category === selectedPhase
+      ? (searchedCategories || []).filter(
+          (c) => (c?.rowCount ?? 0) > 0 || c?.category === selectedPhase
         )
-      : searchedCategories;
-    const list = base.length > 0 ? [...base] : [...searchedCategories];
+      : (searchedCategories || []);
+    const list = base.length > 0 ? [...base] : [...(searchedCategories || [])];
     list.sort((a, b) => {
-      if (activeMetric === 'totalM') return Math.abs(b.totalM) - Math.abs(a.totalM);
-      if (activeMetric === 'diff') return Math.abs(b.diff) - Math.abs(a.diff);
-      return Math.abs(b.totalL) - Math.abs(a.totalL);
+      if (activeMetric === 'totalM') return Math.abs(b?.totalM ?? 0) - Math.abs(a?.totalM ?? 0);
+      if (activeMetric === 'diff') return Math.abs(b?.diff ?? 0) - Math.abs(a?.diff ?? 0);
+      return Math.abs(b?.totalL ?? 0) - Math.abs(a?.totalL ?? 0);
     });
     return list;
   }, [searchedCategories, showOnlyActiveCards, selectedPhase, activeMetric]);
 
   const focusedCategoryObj = useMemo(() => {
-    if (!selectedPhase || !analytics) return null;
-    return analytics.categories.find((c) => c.category === selectedPhase) || null;
+    if (!selectedPhase || !analytics?.categories) return null;
+    return (analytics.categories || []).find((c) => c?.category === selectedPhase) || null;
   }, [selectedPhase, analytics]);
 
   const availableDays: AvailableDateOption[] = useMemo(() => {
-    if (baseAnalytics && baseAnalytics.availableDays.length > 0) {
-      return baseAnalytics.availableDays.map((d) => ({
+    if (baseAnalytics && (baseAnalytics.availableDays || []).length > 0) {
+      return (baseAnalytics.availableDays || []).map((d) => ({
         key: d.key,
         label: d.label,
-        sortValue: d.sortValue,
-        isCalendarDate: d.isCalendarDate,
+        sortValue: d.sortValue ?? 0,
+        isCalendarDate: Boolean(d.isCalendarDate),
       }));
     }
-    return reports.map((r) => {
+    return (reports || []).map((r) => {
       const iso = getReportDefaultIsoDate(r);
       return {
         key: iso,
@@ -187,8 +190,8 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
   }, [baseAnalytics, reports]);
 
   const auditCategory = useMemo(() => {
-    if (!auditCategoryKey || !analytics) return null;
-    return analytics.categories.find((c) => c.category === auditCategoryKey) || null;
+    if (!auditCategoryKey || !analytics?.categories) return null;
+    return (analytics.categories || []).find((c) => c?.category === auditCategoryKey) || null;
   }, [auditCategoryKey, analytics]);
 
   const filteredMappingRules = useMemo(() => {
@@ -327,7 +330,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
     return (
       <>
         <GeneralStockHistoryView
-          reports={reports}
+          reports={historyReports && historyReports.length > 0 ? historyReports : reports}
           mapping={mapping}
           onRequestUploadReport={onRequestUploadReport}
           readOnly={readOnly}
@@ -364,45 +367,46 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
     positionSearch.trim() !== '';
 
   const reportIso = getReportDefaultIsoDate(effectiveReport);
-  const activeDistribution = analytics.categories.filter((c) => c.totalL > 0);
-  const totalPositiveL = activeDistribution.reduce((acc, c) => acc + c.totalL, 0);
+  const activeDistribution = (analytics?.categories || []).filter((c) => (c?.totalL ?? 0) > 0);
+  const totalPositiveL = activeDistribution.reduce((acc, c) => acc + (c?.totalL ?? 0), 0);
 
   // Hero totals dynamically reflect the focused FASE or the overall scope (respecting search)
   const heroTotalL = focusedCategoryObj
-    ? focusedCategoryObj.totalL
+    ? (focusedCategoryObj.totalL ?? 0)
     : positionSearch.trim()
-      ? searchedCategories.reduce((acc, c) => acc + c.totalL, 0)
-      : analytics.totals.totalL;
+      ? (searchedCategories || []).reduce((acc, c) => acc + (c?.totalL ?? 0), 0)
+      : (analytics?.totals?.totalL ?? 0);
   const heroTotalM = focusedCategoryObj
-    ? focusedCategoryObj.totalM
+    ? (focusedCategoryObj.totalM ?? 0)
     : positionSearch.trim()
-      ? searchedCategories.reduce((acc, c) => acc + c.totalM, 0)
-      : analytics.totals.totalM;
+      ? (searchedCategories || []).reduce((acc, c) => acc + (c?.totalM ?? 0), 0)
+      : (analytics?.totals?.totalM ?? 0);
   const heroDiff = heroTotalL - heroTotalM;
 
   const exportCategories = focusedCategoryObj
     ? [focusedCategoryObj]
-    : searchedCategories;
+    : (searchedCategories || []);
 
   const handleExportSummary = () => {
     const rows: (string | number)[][] = [
       [
         'FASE',
-        analytics.headers.colL,
-        analytics.headers.colM,
-        analytics.headers.colN,
+        analytics?.headers?.colL || 'Coluna L',
+        analytics?.headers?.colM || 'Coluna M',
+        analytics?.headers?.colN || 'Diferença',
         '% Participação',
         'Qtd Linhas',
       ],
     ];
     for (const c of exportCategories) {
+      if (!c) continue;
       rows.push([
-        c.category,
-        c.totalL,
-        c.totalM,
-        c.diff,
-        Number(c.shareL.toFixed(2)),
-        c.rowCount,
+        c.category || '',
+        c.totalL ?? 0,
+        c.totalM ?? 0,
+        c.diff ?? 0,
+        Number((c.shareL ?? 0).toFixed(2)),
+        c.rowCount ?? 0,
       ]);
     }
     rows.push([
@@ -411,9 +415,9 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
       heroTotalM,
       heroDiff,
       Number(
-        exportCategories.reduce((acc, c) => acc + c.shareL, 0).toFixed(2)
+        exportCategories.reduce((acc, c) => acc + (c?.shareL ?? 0), 0).toFixed(2)
       ),
-      exportCategories.reduce((acc, c) => acc + c.rowCount, 0),
+      exportCategories.reduce((acc, c) => acc + (c?.rowCount ?? 0), 0),
     ]);
     exportRowsToXlsx(`estoque_geral_${reportIso}.xlsx`, 'Estoque Geral', rows);
   };
@@ -472,16 +476,16 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {reports.length > 1 && (
+          {(reports || []).length > 1 && (
             <select
               id={`${uid}-report-select`}
               name="general-stock-report-select"
               aria-label="Selecionar data do Relatório de Estoque CDA"
-              value={effectiveReport.id}
+              value={effectiveReport?.id || ''}
               onChange={(e) => onSelectReport(e.target.value)}
               className="h-8 rounded-full bg-white/[0.045] px-3.5 font-mono text-[10.5px] text-slate-200 backdrop-blur-md focus:bg-white/[0.08] focus:outline-none"
             >
-              {reports.map((r) => (
+              {(reports || []).map((r) => (
                 <option key={r.id} value={r.id} className="bg-[#0E1117]">
                   {formatIsoDatePtBr(getReportDefaultIsoDate(r))}
                 </option>
@@ -499,7 +503,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
             }`}
           >
             <ArrowRightLeft className="h-3 w-3" />
-            <span>{mapping ? `De/Para (${mapping.rules.length})` : 'Anexar De/Para'}</span>
+            <span>{mapping ? `De/Para (${mapping?.rules?.length || 0})` : 'Anexar De/Para'}</span>
           </button>
 
           {mapping && (
@@ -556,7 +560,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
               <span className="font-semibold text-white">{focusedCategoryObj.category}</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono text-[11px] tabular-nums">
-                {focusedCategoryObj.shareL.toLocaleString('pt-BR', {
+                {(focusedCategoryObj.shareL ?? 0).toLocaleString('pt-BR', {
                   minimumFractionDigits: 1,
                   maximumFractionDigits: 1,
                 })}
@@ -588,8 +592,8 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
         <div className="grid grid-cols-1 gap-6 sm:grid-cols-3 sm:gap-10">
           <div className="relative">
             <div className="text-[11px] font-medium tracking-wide text-cyan-300/90">
-              <span className="block truncate" title={analytics.headers.colL}>
-                {analytics.headers.colL}
+              <span className="block truncate" title={analytics?.headers?.colL || 'Coluna L'}>
+                {analytics?.headers?.colL || 'Coluna L'}
               </span>
             </div>
             <div className="mt-1 font-mono text-3xl font-bold tracking-tight text-white tabular-nums sm:text-[36px]">
@@ -599,8 +603,8 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
 
           <div className="relative">
             <div className="text-[11px] font-medium tracking-wide text-violet-300/90">
-              <span className="block truncate" title={analytics.headers.colM}>
-                {analytics.headers.colM}
+              <span className="block truncate" title={analytics?.headers?.colM || 'Coluna M'}>
+                {analytics?.headers?.colM || 'Coluna M'}
               </span>
             </div>
             <div className="mt-1 font-mono text-3xl font-bold tracking-tight text-slate-100 tabular-nums sm:text-[36px]">
@@ -610,8 +614,8 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
 
           <div className="relative">
             <div className="text-[11px] font-medium tracking-wide text-emerald-300/90">
-              <span className="block truncate" title={analytics.headers.colN}>
-                {analytics.headers.colN}
+              <span className="block truncate" title={analytics?.headers?.colN || 'Diferença (L − M)'}>
+                {analytics?.headers?.colN || 'Diferença (L − M)'}
               </span>
             </div>
             <div
@@ -661,7 +665,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
       </div>
 
       {/* Minimalist 3-Tier Time Alert Strip (PRAZOS) */}
-      {analytics.deadlineTiers && (
+      {analytics?.deadlineTiers && (
         <section aria-label="Alertas de prazo" className="space-y-2.5">
           <div className="flex items-center justify-between px-1">
             <h2 className="font-mono text-[10.5px] font-semibold tracking-wider text-slate-400">
@@ -684,10 +688,10 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
               const meta = TIME_ALERT_TIER_META[tierKey];
               const stats =
                 tierKey === 'decision_48h'
-                  ? analytics.deadlineTiers!.decision48h
+                  ? analytics.deadlineTiers?.decision48h
                   : tierKey === 'critical_7d'
-                    ? analytics.deadlineTiers!.critical7d
-                    : analytics.deadlineTiers!.adjustableOver7d;
+                    ? analytics.deadlineTiers?.critical7d
+                    : analytics.deadlineTiers?.adjustableOver7d;
               const isSelected = selectedTier === tierKey;
               const TierIcon =
                 tierKey === 'decision_48h'
@@ -720,15 +724,15 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                   </div>
 
                   <div className="mt-2.5 font-mono text-2xl font-bold tracking-tight text-white tabular-nums">
-                    {formatQty(stats.diff)}
+                    {formatQty(stats?.diff ?? 0)}
                   </div>
 
                   <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/[0.06] pt-2 font-mono text-[10.5px] text-slate-400 tabular-nums">
                     <span className="truncate">
-                      {analytics.headers.colN}
+                      {analytics?.headers?.colN || 'Diferença'}
                     </span>
                     <span className="truncate">
-                      {stats.shareL.toLocaleString('pt-BR', {
+                      {(stats?.shareL ?? 0).toLocaleString('pt-BR', {
                         minimumFractionDigits: 1,
                         maximumFractionDigits: 1,
                       })}
@@ -745,7 +749,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
       {/* Centerpiece: Floating Open-Air 3D Bar Stage */}
       <GeneralStock3DBarChart
         categories={searchedCategories}
-        headers={analytics.headers}
+        headers={analytics?.headers || { pos: 'Posição (Col. C)', colL: 'Coluna L', colM: 'Coluna M', colN: 'Diferença (L − M)' }}
         activeMetric={activeMetric}
         onMetricChange={setActiveMetric}
         selectedPhase={selectedPhase}
@@ -775,7 +779,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                 onClick={() => setSelectedPhase(null)}
                 className="rounded-full bg-white/[0.07] px-3 py-1 text-[11px] font-medium text-slate-100 transition-colors hover:bg-white/[0.14] whitespace-nowrap shrink-0"
               >
-                Todas ({analytics.categories.length})
+                Todas ({(analytics?.categories || []).length})
               </button>
             )}
             <button
@@ -793,22 +797,22 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
             const isSelected = selectedPhase === c.category;
             const isHovered = hoveredSegment === c.category;
             const isDimmed = Boolean(selectedPhase && !isSelected && !isHovered);
-            const isInactive = c.rowCount === 0;
-            const isNeg = c.diff < -0.0001;
+            const isInactive = (c?.rowCount ?? 0) === 0;
+            const isNeg = (c?.diff ?? 0) < -0.0001;
 
             const focalValue =
               activeMetric === 'totalM'
-                ? c.totalM
+                ? (c?.totalM ?? 0)
                 : activeMetric === 'diff'
-                  ? c.diff
-                  : c.totalL;
+                  ? (c?.diff ?? 0)
+                  : (c?.totalL ?? 0);
 
             const focalLabel =
               activeMetric === 'totalM'
-                ? analytics.headers.colM
+                ? (analytics?.headers?.colM || 'Coluna M')
                 : activeMetric === 'diff'
-                  ? analytics.headers.colN
-                  : analytics.headers.colL;
+                  ? (analytics?.headers?.colN || 'Diferença')
+                  : (analytics?.headers?.colL || 'Coluna L');
 
             return (
               <div
@@ -857,7 +861,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
 
                   <div className="flex items-center gap-1 shrink-0">
                     <span className="font-mono text-[10.5px] text-slate-400 tabular-nums">
-                      {c.shareL.toLocaleString('pt-BR', {
+                      {(c?.shareL ?? 0).toLocaleString('pt-BR', {
                         minimumFractionDigits: 1,
                         maximumFractionDigits: 1,
                       })}
@@ -903,18 +907,18 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                   <div className="min-w-0">
                     <span className="block truncate text-[9px] text-slate-500">
                       {activeMetric === 'totalM'
-                        ? analytics.headers.colL
-                        : analytics.headers.colM}
+                        ? (analytics?.headers?.colL || 'Coluna L')
+                        : (analytics?.headers?.colM || 'Coluna M')}
                     </span>
                     <span className="block truncate font-semibold text-violet-200/90">
-                      {formatQty(activeMetric === 'totalM' ? c.totalL : c.totalM)}
+                      {formatQty(activeMetric === 'totalM' ? (c?.totalL ?? 0) : (c?.totalM ?? 0))}
                     </span>
                   </div>
                   <div className="min-w-0 text-right">
                     <span className="block truncate text-[9px] text-slate-500">
                       {activeMetric === 'diff'
-                        ? analytics.headers.colL
-                        : analytics.headers.colN}
+                        ? (analytics?.headers?.colL || 'Coluna L')
+                        : (analytics?.headers?.colN || 'Diferença')}
                     </span>
                     <span
                       className={`block truncate font-semibold ${
@@ -926,8 +930,8 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                       }`}
                     >
                       {activeMetric === 'diff'
-                        ? formatQty(c.totalL)
-                        : formatDiffQty(c.diff)}
+                        ? formatQty(c?.totalL ?? 0)
+                        : formatDiffQty(c?.diff ?? 0)}
                     </span>
                   </div>
                 </div>
@@ -985,7 +989,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                 <div className="mb-2 font-mono text-[10px] font-semibold tracking-wider text-slate-400">
                   VARIAÇÕES ENCONTRADAS
                 </div>
-                {auditCategory.variations.length === 0 ? (
+                {(auditCategory.variations || []).length === 0 ? (
                   <p className="text-xs text-slate-500">
                     Nenhum registro encontrado para esta FASE nos filtros atuais.
                   </p>
@@ -996,37 +1000,37 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                         <th className="py-2 pr-3 font-medium">Posição</th>
                         <th className="py-2 px-3 text-right font-medium">Linhas</th>
                         <th className="py-2 px-3 text-right font-medium">
-                          {analytics.headers.colL}
+                          {analytics?.headers?.colL || 'Coluna L'}
                         </th>
                         <th className="py-2 px-3 text-right font-medium">
-                          {analytics.headers.colM}
+                          {analytics?.headers?.colM || 'Coluna M'}
                         </th>
                         <th className="py-2 pl-3 text-right font-medium">
-                          {analytics.headers.colN}
+                          {analytics?.headers?.colN || 'Diferença'}
                         </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/[0.06]">
-                      {auditCategory.variations.map((v) => (
+                      {(auditCategory.variations || []).map((v) => (
                         <tr key={v.rawPosition} className="hover:bg-white/[0.04]">
                           <td className="py-2 pr-3 font-mono font-medium text-white">
                             {v.rawPosition}
                           </td>
                           <td className="py-2 px-3 text-right font-mono text-slate-400 tabular-nums">
-                            {formatPtBrNumber(v.rowCount)}
+                            {formatPtBrNumber(v?.rowCount ?? 0)}
                           </td>
                           <td className="py-2 px-3 text-right font-mono font-semibold text-cyan-300 tabular-nums">
-                            {formatQty(v.totalL)}
+                            {formatQty(v?.totalL ?? 0)}
                           </td>
                           <td className="py-2 px-3 text-right font-mono text-violet-300 tabular-nums">
-                            {formatQty(v.totalM)}
+                            {formatQty(v?.totalM ?? 0)}
                           </td>
                           <td
                             className={`py-2 pl-3 text-right font-mono font-bold tabular-nums ${
-                              v.diff < -0.0001 ? 'text-red-300' : 'text-emerald-300'
+                              (v?.diff ?? 0) < -0.0001 ? 'text-red-300' : 'text-emerald-300'
                             }`}
                           >
-                            {formatDiffQty(v.diff)}
+                            {formatDiffQty(v?.diff ?? 0)}
                           </td>
                         </tr>
                       ))}
@@ -1035,10 +1039,10 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                 )}
               </div>
 
-              {auditCategory.rows.length > 0 && (
+              {(auditCategory.rows || []).length > 0 && (
                 <div>
                   <div className="mb-2 font-mono text-[10px] font-semibold tracking-wider text-slate-400">
-                    LINHAS DO RELATÓRIO ({formatPtBrNumber(auditCategory.rows.length)})
+                    LINHAS DO RELATÓRIO ({formatPtBrNumber((auditCategory.rows || []).length)})
                   </div>
                   <table className="w-full border-collapse text-left text-xs">
                     <thead>
@@ -1046,18 +1050,18 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                         <th className="py-2 pr-3 font-medium">Linha</th>
                         <th className="py-2 px-3 font-medium">Posição</th>
                         <th className="py-2 px-3 text-right font-medium">
-                          {analytics.headers.colL}
+                          {analytics?.headers?.colL || 'Coluna L'}
                         </th>
                         <th className="py-2 px-3 text-right font-medium">
-                          {analytics.headers.colM}
+                          {analytics?.headers?.colM || 'Coluna M'}
                         </th>
                         <th className="py-2 pl-3 text-right font-medium">
-                          {analytics.headers.colN}
+                          {analytics?.headers?.colN || 'Diferença'}
                         </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/[0.06]">
-                      {auditCategory.rows.slice(0, 250).map((row, idx) => (
+                      {(auditCategory.rows || []).slice(0, 250).map((row, idx) => (
                         <tr key={`${row.rowNumber}-${idx}`} className="hover:bg-white/[0.04]">
                           <td className="py-1.5 pr-3 font-mono text-slate-500 tabular-nums">
                             #{row.rowNumber}
@@ -1066,25 +1070,25 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                             {row.rawPosition}
                           </td>
                           <td className="py-1.5 px-3 text-right font-mono text-white tabular-nums">
-                            {formatQty(row.qtyL)}
+                            {formatQty(row?.qtyL ?? 0)}
                           </td>
                           <td className="py-1.5 px-3 text-right font-mono text-slate-300 tabular-nums">
-                            {formatQty(row.qtyM)}
+                            {formatQty(row?.qtyM ?? 0)}
                           </td>
                           <td
                             className={`py-1.5 pl-3 text-right font-mono font-semibold tabular-nums ${
-                              row.diff < -0.0001 ? 'text-red-300' : 'text-emerald-300'
+                              (row?.diff ?? 0) < -0.0001 ? 'text-red-300' : 'text-emerald-300'
                             }`}
                           >
-                            {formatDiffQty(row.diff)}
+                            {formatDiffQty(row?.diff ?? 0)}
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
-                  {auditCategory.rows.length > 250 && (
+                  {(auditCategory.rows || []).length > 250 && (
                     <p className="mt-3 text-center font-mono text-[11px] text-slate-500">
-                      Exibindo as primeiras 250 linhas de {formatPtBrNumber(auditCategory.rows.length)}.
+                      Exibindo as primeiras 250 linhas de {formatPtBrNumber((auditCategory.rows || []).length)}.
                     </p>
                   )}
                 </div>
@@ -1115,7 +1119,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
       )}
       {/* Full-Screen Breakdown Modal when Clicking Any Alert Tier */}
       {modalTierKey &&
-        analytics.deadlineTiers &&
+        analytics?.deadlineTiers &&
         typeof document !== 'undefined' &&
         (() => {
           const tierKey = modalTierKey;
@@ -1128,10 +1132,11 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                 : ShieldAlert;
           const tierStats =
             tierKey === 'decision_48h'
-              ? analytics.deadlineTiers.decision48h
+              ? analytics.deadlineTiers?.decision48h
               : tierKey === 'critical_7d'
-                ? analytics.deadlineTiers.critical7d
-                : analytics.deadlineTiers.adjustableOver7d;
+                ? analytics.deadlineTiers?.critical7d
+                : analytics.deadlineTiers?.adjustableOver7d;
+          if (!tierStats || !meta) return null;
           const tierCategories = tierStats.categories || [];
           const tierPositions = tierStats.positions || [];
 
@@ -1232,26 +1237,26 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                 <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
                   <div>
                     <div className="text-[11px] font-medium text-slate-400">
-                      {analytics.headers.colN}
+                      {analytics?.headers?.colN || 'Diferença'}
                     </div>
                     <div className="mt-0.5 font-mono text-xl font-bold text-white tabular-nums sm:text-2xl">
-                      {formatQty(tierStats.diff)}
+                      {formatQty(tierStats.diff ?? 0)}
                     </div>
                   </div>
                   <div>
                     <div className="text-[11px] font-medium text-slate-400">
-                      {analytics.headers.colL}
+                      {analytics?.headers?.colL || 'Coluna L'}
                     </div>
                     <div className="mt-0.5 font-mono text-xl font-bold text-slate-200 tabular-nums sm:text-2xl">
-                      {formatQty(tierStats.totalL)}
+                      {formatQty(tierStats.totalL ?? 0)}
                     </div>
                   </div>
                   <div>
                     <div className="text-[11px] font-medium text-slate-400">
-                      {analytics.headers.colM}
+                      {analytics?.headers?.colM || 'Coluna M'}
                     </div>
                     <div className="mt-0.5 font-mono text-xl font-bold text-slate-200 tabular-nums sm:text-2xl">
-                      {formatQty(tierStats.totalM)}
+                      {formatQty(tierStats.totalM ?? 0)}
                     </div>
                   </div>
                   <div>
@@ -1259,7 +1264,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                       Participação no total
                     </div>
                     <div className={`mt-0.5 font-mono text-xl font-bold tabular-nums sm:text-2xl ${meta.textClass}`}>
-                      {tierStats.shareL.toLocaleString('pt-BR', {
+                      {(tierStats.shareL ?? 0).toLocaleString('pt-BR', {
                         minimumFractionDigits: 1,
                         maximumFractionDigits: 1,
                       })}
@@ -1306,10 +1311,10 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                             />
                             <span className="text-xs font-medium">{cat.category}</span>
                             <span className="font-mono text-xs font-semibold text-white tabular-nums">
-                              {formatQty(cat.diff)}
+                              {formatQty(cat?.diff ?? 0)}
                             </span>
                             <span className="font-mono text-[10.5px] text-slate-400 tabular-nums">
-                              {cat.shareL.toLocaleString('pt-BR', {
+                              {(cat?.shareL ?? 0).toLocaleString('pt-BR', {
                                 minimumFractionDigits: 1,
                                 maximumFractionDigits: 1,
                               })}
@@ -1337,13 +1342,13 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                         <th className="py-3 px-4 font-medium">Grupo</th>
                         <th className="py-3 px-4 text-right font-medium">Linhas</th>
                         <th className="py-3 px-4 text-right font-medium">
-                          {analytics.headers.colN}
+                          {analytics?.headers?.colN || 'Diferença'}
                         </th>
                         <th className="py-3 px-4 text-right font-medium">
-                          {analytics.headers.colL}
+                          {analytics?.headers?.colL || 'Coluna L'}
                         </th>
                         <th className="py-3 px-4 text-right font-medium">
-                          {analytics.headers.colM}
+                          {analytics?.headers?.colM || 'Coluna M'}
                         </th>
                         <th className="py-3 pl-4 text-right font-medium">% no prazo</th>
                       </tr>
@@ -1367,19 +1372,19 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                             </span>
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono text-slate-400 tabular-nums">
-                            {formatPtBrNumber(pos.rowCount)}
+                            {formatPtBrNumber(pos?.rowCount ?? 0)}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono font-semibold text-white tabular-nums">
-                            {formatQty(pos.diff)}
+                            {formatQty(pos?.diff ?? 0)}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono text-slate-300 tabular-nums">
-                            {formatQty(pos.totalL)}
+                            {formatQty(pos?.totalL ?? 0)}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono text-slate-400 tabular-nums">
-                            {formatQty(pos.totalM)}
+                            {formatQty(pos?.totalM ?? 0)}
                           </td>
                           <td className="py-2.5 pl-4 text-right font-mono text-slate-400 tabular-nums">
-                            {pos.shareL.toLocaleString('pt-BR', {
+                            {(pos?.shareL ?? 0).toLocaleString('pt-BR', {
                               minimumFractionDigits: 1,
                               maximumFractionDigits: 1,
                             })}

@@ -61,7 +61,7 @@ export const GENERAL_STOCK_CATEGORY_COLORS: Record<GeneralStockCategory, string>
   CQ: '#FBBF24',
   Devolução: '#A78BFA',
   Importado: '#818CF8',
-  Pendencias: '#FB7185',
+  'Pendencias Importado': '#FB7185',
   Picking: '#22B8CF',
   'Posição de estoque': '#3B82F6',
   'Pré Sorter': '#EC4899',
@@ -74,7 +74,7 @@ export const GENERAL_STOCK_CATEGORY_COLORS: Record<GeneralStockCategory, string>
 
 export const CRITICAL_GENERAL_CATEGORIES = new Set<GeneralStockCategory>([
   'Avaria',
-  'Pendencias',
+  'Pendencias Importado',
   'Sem endereço',
   'Sem utilização',
   'CQ',
@@ -104,8 +104,11 @@ const CATEGORY_LOOKUP = new Map<string, GeneralStockCategory>([
   ['DEVOLUCOES', 'Devolução'],
   ['IMPORTADO', 'Importado'],
   ['IMPORTADOS', 'Importado'],
-  ['PENDENCIA', 'Pendencias'],
-  ['PENDENCIAS', 'Pendencias'],
+  ['IMPORTED', 'Importado'],
+  ['PENDENCIA', 'Pendencias Importado'],
+  ['PENDENCIAS', 'Pendencias Importado'],
+  ['PENDENCIAS IMPORTADO', 'Pendencias Importado'],
+  ['PENDENCIA IMPORTADO', 'Pendencias Importado'],
   ['PICKING', 'Picking'],
   ['POSICAO DE ESTOQUE', 'Posição de estoque'],
   ['POSICAO ESTOQUE', 'Posição de estoque'],
@@ -121,6 +124,15 @@ const CATEGORY_LOOKUP = new Map<string, GeneralStockCategory>([
   ['SUBIDA', 'Picking'],
 ]);
 
+export function isImportedPosition(rawPosition: unknown): boolean {
+  const norm = normalizePlainText(rawPosition);
+  if (!norm) return false;
+  if (norm === 'IMPORTED' || norm === 'IMPORTADO' || norm === 'IMPORTADOS') return true;
+  const compact = normalizeCompactKey(rawPosition);
+  if (compact === 'IMPORTED' || compact === 'IMPORTADO' || compact === 'IMPORTADOS') return true;
+  return /^IMPORTED(?:[\s\-_].*)?$/.test(norm);
+}
+
 export function isForcedPickingPosition(rawPosition: unknown): boolean {
   return classifyTransientPosition(rawPosition) !== null;
 }
@@ -129,6 +141,9 @@ export function resolveEffectiveGeneralStockCategory(
   rawPosition: unknown,
   candidateCategory: GeneralStockCategory | null
 ): GeneralStockCategory | null {
+  if (isImportedPosition(rawPosition)) {
+    return 'Importado';
+  }
   if (isForcedPickingPosition(rawPosition)) {
     return 'Picking';
   }
@@ -303,7 +318,8 @@ export function extractMappingFromWorkbook(
     const rawCategory = getCellText(row[4]); // Coluna E
     if (!variation && !rawCategory) continue;
 
-    const normalizedCategory = normalizeCategoryName(rawCategory);
+    const isImported = isImportedPosition(variation);
+    const normalizedCategory = isImported ? 'Importado' : normalizeCategoryName(rawCategory);
     const category = resolveEffectiveGeneralStockCategory(variation, normalizedCategory);
     if (!variation || !category) {
       ignoredRowsCount++;
@@ -317,12 +333,15 @@ export function extractMappingFromWorkbook(
       continue;
     }
 
+    const finalCategory = isImported ? 'Importado' : category;
+    const finalRawCategory = isImported ? 'Importado' : rawCategory;
+
     ruleMap.set(normalizedKey, {
       variation,
       normalizedKey,
       compactKey,
-      category,
-      rawCategory,
+      category: finalCategory,
+      rawCategory: finalRawCategory,
     });
   }
 
@@ -343,6 +362,242 @@ export function extractMappingFromWorkbook(
   };
 }
 
+export const DEFAULT_GENERAL_STOCK_RULES: GeneralStockMappingRule[] = [
+  {
+    variation: 'IMPORTED',
+    normalizedKey: 'IMPORTED',
+    compactKey: 'IMPORTED',
+    category: 'Importado',
+    rawCategory: 'Importado',
+  },
+  {
+    variation: 'IMPORTADO',
+    normalizedKey: 'IMPORTADO',
+    compactKey: 'IMPORTADO',
+    category: 'Importado',
+    rawCategory: 'Importado',
+  },
+  {
+    variation: 'IMPORTADOS',
+    normalizedKey: 'IMPORTADOS',
+    compactKey: 'IMPORTADOS',
+    category: 'Importado',
+    rawCategory: 'Importado',
+  },
+  {
+    variation: 'AVARIA',
+    normalizedKey: 'AVARIA',
+    compactKey: 'AVARIA',
+    category: 'Avaria',
+    rawCategory: 'Avaria',
+  },
+  {
+    variation: 'AVARIAS',
+    normalizedKey: 'AVARIAS',
+    compactKey: 'AVARIAS',
+    category: 'Avaria',
+    rawCategory: 'Avaria',
+  },
+  {
+    variation: 'CQ',
+    normalizedKey: 'CQ',
+    compactKey: 'CQ',
+    category: 'CQ',
+    rawCategory: 'CQ',
+  },
+  {
+    variation: 'CONTROLE DE QUALIDADE',
+    normalizedKey: 'CONTROLE DE QUALIDADE',
+    compactKey: 'CONTROLEDEQUALIDADE',
+    category: 'CQ',
+    rawCategory: 'CQ',
+  },
+  {
+    variation: 'DEVOLUCAO',
+    normalizedKey: 'DEVOLUCAO',
+    compactKey: 'DEVOLUCAO',
+    category: 'Devolução',
+    rawCategory: 'Devolução',
+  },
+  {
+    variation: 'DEVOLUCOES',
+    normalizedKey: 'DEVOLUCOES',
+    compactKey: 'DEVOLUCOES',
+    category: 'Devolução',
+    rawCategory: 'Devolução',
+  },
+  {
+    variation: 'PENDENCIA',
+    normalizedKey: 'PENDENCIA',
+    compactKey: 'PENDENCIA',
+    category: 'Pendencias Importado',
+    rawCategory: 'Pendencias Importado',
+  },
+  {
+    variation: 'PENDENCIAS',
+    normalizedKey: 'PENDENCIAS',
+    compactKey: 'PENDENCIAS',
+    category: 'Pendencias Importado',
+    rawCategory: 'Pendencias Importado',
+  },
+  {
+    variation: 'PENDENCIA IMPORTADO',
+    normalizedKey: 'PENDENCIA IMPORTADO',
+    compactKey: 'PENDENCIAIMPORTADO',
+    category: 'Pendencias Importado',
+    rawCategory: 'Pendencias Importado',
+  },
+  {
+    variation: 'PENDENCIAS IMPORTADO',
+    normalizedKey: 'PENDENCIAS IMPORTADO',
+    compactKey: 'PENDENCIASIMPORTADO',
+    category: 'Pendencias Importado',
+    rawCategory: 'Pendencias Importado',
+  },
+  {
+    variation: 'PICKING',
+    normalizedKey: 'PICKING',
+    compactKey: 'PICKING',
+    category: 'Picking',
+    rawCategory: 'Picking',
+  },
+  {
+    variation: 'PICSHORT',
+    normalizedKey: 'PICSHORT',
+    compactKey: 'PICSHORT',
+    category: 'Picking',
+    rawCategory: 'Picking',
+  },
+  {
+    variation: 'SUBIDA',
+    normalizedKey: 'SUBIDA',
+    compactKey: 'SUBIDA',
+    category: 'Picking',
+    rawCategory: 'Picking',
+  },
+  {
+    variation: 'RUA',
+    normalizedKey: 'RUA',
+    compactKey: 'RUA',
+    category: 'Picking',
+    rawCategory: 'Picking',
+  },
+  {
+    variation: 'POSICAO DE ESTOQUE',
+    normalizedKey: 'POSICAO DE ESTOQUE',
+    compactKey: 'POSICAODEESTOQUE',
+    category: 'Posição de estoque',
+    rawCategory: 'Posição de estoque',
+  },
+  {
+    variation: 'POSICAO ESTOQUE',
+    normalizedKey: 'POSICAO ESTOQUE',
+    compactKey: 'POSICAOESTOQUE',
+    category: 'Posição de estoque',
+    rawCategory: 'Posição de estoque',
+  },
+  {
+    variation: 'POSICOES DE ESTOQUE',
+    normalizedKey: 'POSICOES DE ESTOQUE',
+    compactKey: 'POSICOESDEESTOQUE',
+    category: 'Posição de estoque',
+    rawCategory: 'Posição de estoque',
+  },
+  {
+    variation: 'PRE SORTER',
+    normalizedKey: 'PRE SORTER',
+    compactKey: 'PRESORTER',
+    category: 'Pré Sorter',
+    rawCategory: 'Pré Sorter',
+  },
+  {
+    variation: 'PRE-SORTER',
+    normalizedKey: 'PRE-SORTER',
+    compactKey: 'PRESORTER',
+    category: 'Pré Sorter',
+    rawCategory: 'Pré Sorter',
+  },
+  {
+    variation: 'RECEBIMENTO',
+    normalizedKey: 'RECEBIMENTO',
+    compactKey: 'RECEBIMENTO',
+    category: 'Recebimento',
+    rawCategory: 'Recebimento',
+  },
+  {
+    variation: 'REINTEGRACAO',
+    normalizedKey: 'REINTEGRACAO',
+    compactKey: 'REINTEGRACAO',
+    category: 'Reintegração',
+    rawCategory: 'Reintegração',
+  },
+  {
+    variation: 'REINTEGRACOES',
+    normalizedKey: 'REINTEGRACOES',
+    compactKey: 'REINTEGRACOES',
+    category: 'Reintegração',
+    rawCategory: 'Reintegração',
+  },
+  {
+    variation: 'SEM ENDERECO',
+    normalizedKey: 'SEM ENDERECO',
+    compactKey: 'SEMENDERECO',
+    category: 'Sem endereço',
+    rawCategory: 'Sem endereço',
+  },
+  {
+    variation: 'SEM UTILIZACAO',
+    normalizedKey: 'SEM UTILIZACAO',
+    compactKey: 'SEMUTILIZACAO',
+    category: 'Sem utilização',
+    rawCategory: 'Sem utilização',
+  },
+];
+
+export function getDefaultGeneralStockMapping(): GeneralStockMappingConfig {
+  return {
+    id: 'default-static-mapping',
+    fileName: 'Tabela Padrão (Código)',
+    sheetName: 'PADRÃO',
+    uploadedAtIso: new Date().toISOString(),
+    rules: DEFAULT_GENERAL_STOCK_RULES,
+    ignoredRowsCount: 0,
+  };
+}
+
+export function sanitizeGeneralStockMapping(
+  mapping: GeneralStockMappingConfig
+): GeneralStockMappingConfig {
+  if (!mapping || !Array.isArray(mapping.rules)) {
+    return mapping;
+  }
+  const rules = mapping.rules.map((r) => {
+    if (
+      isImportedPosition(r.variation) ||
+      r.normalizedKey === 'IMPORTED' ||
+      r.compactKey === 'IMPORTED'
+    ) {
+      return {
+        ...r,
+        category: 'Importado' as const,
+        rawCategory: 'Importado',
+      };
+    }
+    const eff = resolveEffectiveGeneralStockCategory(r.variation, r.category);
+    if (eff && eff !== r.category) {
+      return {
+        ...r,
+        category: eff,
+      };
+    }
+    return r;
+  });
+  return {
+    ...mapping,
+    rules,
+  };
+}
+
 export interface CompiledMappingLookup {
   exactMap: Map<string, GeneralStockMappingRule>;
   compactMap: Map<string, GeneralStockMappingRule>;
@@ -350,34 +605,55 @@ export interface CompiledMappingLookup {
 }
 
 export function compileMappingLookup(
-  mapping: GeneralStockMappingConfig | null
+  mapping?: GeneralStockMappingConfig | null
 ): CompiledMappingLookup {
   const exactMap = new Map<string, GeneralStockMappingRule>();
   const compactMap = new Map<string, GeneralStockMappingRule>();
   const wildcardRules: { prefix: string; rule: GeneralStockMappingRule }[] = [];
 
-  if (!mapping || !Array.isArray(mapping.rules)) {
-    return { exactMap, compactMap, wildcardRules };
-  }
-
-  for (const rawRule of mapping.rules) {
-    if (!rawRule || typeof rawRule.normalizedKey !== 'string' || !rawRule.normalizedKey) continue;
-    const effectiveCategory =
-      resolveEffectiveGeneralStockCategory(rawRule.variation, rawRule.category) || rawRule.category;
-    const rule: GeneralStockMappingRule =
-      effectiveCategory === rawRule.category
-        ? rawRule
-        : { ...rawRule, category: effectiveCategory };
-    if (!exactMap.has(rule.normalizedKey)) {
-      exactMap.set(rule.normalizedKey, rule);
-    }
-    if (rule.compactKey && !compactMap.has(rule.compactKey)) {
+  // 1. Tabela padrão do código como consulta estática em memória
+  for (const baseRule of DEFAULT_GENERAL_STOCK_RULES) {
+    const isImported = isImportedPosition(baseRule.variation) || baseRule.normalizedKey === 'IMPORTED';
+    const effectiveCategory = isImported ? 'Importado' : baseRule.category;
+    const rule: GeneralStockMappingRule = {
+      ...baseRule,
+      category: effectiveCategory,
+      rawCategory: isImported ? 'Importado' : baseRule.rawCategory,
+    };
+    exactMap.set(rule.normalizedKey, rule);
+    if (rule.compactKey) {
       compactMap.set(rule.compactKey, rule);
     }
-    if (rule.normalizedKey.includes('*')) {
-      const prefix = rule.normalizedKey.replace(/\*+$/, '').trim();
-      if (prefix) {
-        wildcardRules.push({ prefix, rule });
+  }
+
+  // 2. Sobreposição do De/Para do usuário (local / planilha)
+  if (mapping && Array.isArray(mapping.rules)) {
+    for (const rawRule of mapping.rules) {
+      if (!rawRule || typeof rawRule.normalizedKey !== 'string' || !rawRule.normalizedKey) continue;
+      const isImported =
+        isImportedPosition(rawRule.variation) ||
+        rawRule.normalizedKey === 'IMPORTED' ||
+        rawRule.compactKey === 'IMPORTED';
+
+      let effectiveCategory = isImported
+        ? 'Importado'
+        : resolveEffectiveGeneralStockCategory(rawRule.variation, rawRule.category) || rawRule.category;
+
+      const rule: GeneralStockMappingRule = {
+        ...rawRule,
+        category: effectiveCategory,
+        rawCategory: isImported ? 'Importado' : rawRule.rawCategory,
+      };
+
+      exactMap.set(rule.normalizedKey, rule);
+      if (rule.compactKey) {
+        compactMap.set(rule.compactKey, rule);
+      }
+      if (rule.normalizedKey.includes('*')) {
+        const prefix = rule.normalizedKey.replace(/\*+$/, '').trim();
+        if (prefix) {
+          wildcardRules.push({ prefix, rule });
+        }
       }
     }
   }
@@ -412,6 +688,14 @@ export function resolvePositionWithMapping(
       };
     }
     return { category: null, matchedRuleVariation: null };
+  }
+
+  // Regra fixa explícita: IMPORTED sempre mapeia para a fase IMPORTADO (removendo de PENDÊNCIA / PENDENCIA)
+  if (isImportedPosition(rawPosition) || norm === 'IMPORTED' || normalizeCompactKey(rawPosition) === 'IMPORTED') {
+    return {
+      category: 'Importado',
+      matchedRuleVariation: 'IMPORTED → Importado',
+    };
   }
 
   const exact = lookup.exactMap.get(norm);
@@ -598,7 +882,8 @@ function formatMonthLabelPt(monthKey: string): string {
   return `${MONTH_SHORT_PT[idx] || m[2]}/${m[1]}`;
 }
 
-export function getReportDefaultIsoDate(report: GeneralStockFileRecord): string {
+export function getReportDefaultIsoDate(report?: GeneralStockFileRecord | null): string {
+  if (!report) return getTodayIsoDate();
   return (
     report.detectedDate ||
     detectIsoDateFromFilename(report.workbook?.fileName || '') ||
@@ -608,17 +893,17 @@ export function getReportDefaultIsoDate(report: GeneralStockFileRecord): string 
 }
 
 export function findBestGeneralStockReportSheetIndex(
-  sheets: ParsedSheetData[]
+  sheets?: ParsedSheetData[] | null
 ): number {
-  if (sheets.length === 0) return 0;
+  if (!sheets || sheets.length === 0) return 0;
   let bestIdx = 0;
   let bestScore = -1;
 
   for (let i = 0; i < sheets.length; i++) {
     const s = sheets[i];
-    if (!s || s.rowCount === 0) continue;
-    const hasCols = s.colCount >= 13 ? 100000 : 0;
-    const score = hasCols + s.rowCount;
+    if (!s || (s.rowCount ?? 0) === 0) continue;
+    const hasCols = (s.colCount ?? 0) >= 13 ? 100000 : 0;
+    const score = hasCols + (s.rowCount ?? 0);
     if (score > bestScore) {
       bestScore = score;
       bestIdx = i;
@@ -675,7 +960,7 @@ function recordDeadlineTierEntry(
   // Posição de estoque não é posição transitória — não entra nos alertas de prazo
   if (category === 'Posição de estoque') return;
   const qtyAlocavel = qtyL - qtyM;
-  if (qtyAlocavel < 0) return;
+  if (qtyAlocavel < 0 || !acc) return;
 
   const target =
     tier === 'decision_48h'
@@ -684,29 +969,31 @@ function recordDeadlineTierEntry(
         ? acc.critical7d
         : acc.adjustableOver7d;
 
-  target.totalL += qtyL;
-  target.totalM += qtyM;
-  target.rowCount += rowCount;
+  if (!target) return;
 
-  const catEntry = target.categories.get(category) || { totalL: 0, totalM: 0, rowCount: 0 };
-  catEntry.totalL += qtyL;
-  catEntry.totalM += qtyM;
-  catEntry.rowCount += rowCount;
-  target.categories.set(category, catEntry);
+  target.totalL = (target.totalL ?? 0) + (qtyL ?? 0);
+  target.totalM = (target.totalM ?? 0) + (qtyM ?? 0);
+  target.rowCount = (target.rowCount ?? 0) + (rowCount ?? 0);
+
+  const catEntry = target.categories?.get(category) || { totalL: 0, totalM: 0, rowCount: 0 };
+  catEntry.totalL = (catEntry.totalL ?? 0) + (qtyL ?? 0);
+  catEntry.totalM = (catEntry.totalM ?? 0) + (qtyM ?? 0);
+  catEntry.rowCount = (catEntry.rowCount ?? 0) + (rowCount ?? 0);
+  target.categories?.set(category, catEntry);
 
   const cleanPos = (rawPosition || '').trim() || category;
   const posKey = `${category}__${cleanPos}`;
-  const posEntry = target.positions.get(posKey) || {
+  const posEntry = target.positions?.get(posKey) || {
     rawPosition: cleanPos,
     category,
     totalL: 0,
     totalM: 0,
     rowCount: 0,
   };
-  posEntry.totalL += qtyL;
-  posEntry.totalM += qtyM;
-  posEntry.rowCount += rowCount;
-  target.positions.set(posKey, posEntry);
+  posEntry.totalL = (posEntry.totalL ?? 0) + (qtyL ?? 0);
+  posEntry.totalM = (posEntry.totalM ?? 0) + (qtyM ?? 0);
+  posEntry.rowCount = (posEntry.rowCount ?? 0) + (rowCount ?? 0);
+  target.positions?.set(posKey, posEntry);
 }
 
 function emptyGeneralStockDeadlineTiers(): GeneralStockDeadlineTiers {
@@ -718,51 +1005,56 @@ function emptyGeneralStockDeadlineTiers(): GeneralStockDeadlineTiers {
 }
 
 function finalizeGeneralStockDeadlineTiers(
-  acc: DeadlineTiersAccumulator
+  acc?: DeadlineTiersAccumulator | null
 ): GeneralStockDeadlineTiers {
-  const diff48h = Math.max(0, acc.decision48h.totalL - acc.decision48h.totalM);
-  const diff7d = Math.max(0, acc.critical7d.totalL - acc.critical7d.totalM);
-  const diffOver7d = Math.max(0, acc.adjustableOver7d.totalL - acc.adjustableOver7d.totalM);
+  if (!acc) return emptyGeneralStockDeadlineTiers();
+
+  const diff48h = Math.max(0, (acc.decision48h?.totalL ?? 0) - (acc.decision48h?.totalM ?? 0));
+  const diff7d = Math.max(0, (acc.critical7d?.totalL ?? 0) - (acc.critical7d?.totalM ?? 0));
+  const diffOver7d = Math.max(0, (acc.adjustableOver7d?.totalL ?? 0) - (acc.adjustableOver7d?.totalM ?? 0));
   const totalPosDiff = diff48h + diff7d + diffOver7d;
 
-  const assignStats = (b: DeadlineTierBucketAccumulator): GeneralStockDeadlineTierStats => {
-    const bucketDiff = Math.max(0, b.totalL - b.totalM);
-    const categories: GeneralStockDeadlineTierCategoryItem[] = Array.from(b.categories.entries())
+  const assignStats = (b?: DeadlineTierBucketAccumulator | null): GeneralStockDeadlineTierStats => {
+    if (!b) {
+      return { totalL: 0, totalM: 0, diff: 0, rowCount: 0, shareL: 0, categories: [], positions: [] };
+    }
+    const bucketDiff = Math.max(0, (b.totalL ?? 0) - (b.totalM ?? 0));
+    const categories: GeneralStockDeadlineTierCategoryItem[] = Array.from(b.categories?.entries?.() || [])
       .map(([category, v]) => {
-        const vDiff = v.totalL - v.totalM;
+        const vDiff = (v?.totalL ?? 0) - (v?.totalM ?? 0);
         return {
           category,
-          color: GENERAL_STOCK_CATEGORY_COLORS[category],
-          totalL: v.totalL,
-          totalM: v.totalM,
+          color: GENERAL_STOCK_CATEGORY_COLORS[category] || '#94A3B8',
+          totalL: v?.totalL ?? 0,
+          totalM: v?.totalM ?? 0,
           diff: vDiff,
-          rowCount: v.rowCount,
+          rowCount: v?.rowCount ?? 0,
           shareL: bucketDiff > 0 && vDiff > 0 ? (vDiff / bucketDiff) * 100 : 0,
         };
       })
       .sort((x, y) => y.diff - x.diff || y.totalL - x.totalL);
 
-    const positions: GeneralStockDeadlineTierPositionItem[] = Array.from(b.positions.values())
+    const positions: GeneralStockDeadlineTierPositionItem[] = Array.from(b.positions?.values?.() || [])
       .map((v) => {
-        const vDiff = v.totalL - v.totalM;
+        const vDiff = (v?.totalL ?? 0) - (v?.totalM ?? 0);
         return {
-          rawPosition: v.rawPosition,
-          category: v.category,
-          color: GENERAL_STOCK_CATEGORY_COLORS[v.category],
-          totalL: v.totalL,
-          totalM: v.totalM,
+          rawPosition: v?.rawPosition || '',
+          category: v?.category || ('Posição de estoque' as GeneralStockCategory),
+          color: GENERAL_STOCK_CATEGORY_COLORS[v?.category] || '#94A3B8',
+          totalL: v?.totalL ?? 0,
+          totalM: v?.totalM ?? 0,
           diff: vDiff,
-          rowCount: v.rowCount,
+          rowCount: v?.rowCount ?? 0,
           shareL: bucketDiff > 0 && vDiff > 0 ? (vDiff / bucketDiff) * 100 : 0,
         };
       })
       .sort((x, y) => y.diff - x.diff || y.totalL - x.totalL);
 
     return {
-      totalL: b.totalL,
-      totalM: b.totalM,
+      totalL: b.totalL ?? 0,
+      totalM: b.totalM ?? 0,
       diff: bucketDiff,
-      rowCount: b.rowCount,
+      rowCount: b.rowCount ?? 0,
       shareL: totalPosDiff > 0 && bucketDiff > 0 ? (bucketDiff / totalPosDiff) * 100 : 0,
       categories,
       positions,
@@ -786,22 +1078,81 @@ export interface GeneralStockAnalyticsOptions {
   includeOngoingDay?: boolean;
 }
 
+export function createEmptyGeneralStockAnalytics(
+  headers?: Partial<GeneralStockReportAnalytics['headers']>
+): GeneralStockReportAnalytics {
+  return {
+    headers: {
+      pos: headers?.pos || 'Posição (Col. C)',
+      colL: headers?.colL || 'Coluna L',
+      colM: headers?.colM || 'Coluna M',
+      colN: headers?.colN || 'Diferença (L − M)',
+    },
+    totals: {
+      totalL: 0,
+      totalM: 0,
+      diff: 0,
+      mappedRows: 0,
+      unmappedRows: 0,
+      unmappedTotalL: 0,
+      unmappedTotalM: 0,
+      unmappedDiff: 0,
+      divergenceCategoriesCount: 0,
+      criticalCategoriesCount: 0,
+    },
+    categories: GENERAL_STOCK_CATEGORIES.map((cat) => ({
+      category: cat,
+      color: GENERAL_STOCK_CATEGORY_COLORS[cat] || '#94A3B8',
+      rowCount: 0,
+      totalL: 0,
+      totalM: 0,
+      diff: 0,
+      shareL: 0,
+      hasDivergence: false,
+      isCriticalCategory: CRITICAL_GENERAL_CATEGORIES.has(cat),
+      alertLevel: 'ok',
+      variations: [],
+      rows: [],
+    })),
+    unmapped: [],
+    availableMonths: [],
+    availableDays: [],
+    hasInSheetDates: false,
+    deadlineTiers: emptyGeneralStockDeadlineTiers(),
+  };
+}
+
 export function extractGeneralStockReportAnalytics(
-  report: GeneralStockFileRecord,
-  mapping: GeneralStockMappingConfig | null,
+  report?: GeneralStockFileRecord | null,
+  mapping?: GeneralStockMappingConfig | null,
   options?: GeneralStockAnalyticsOptions
 ): GeneralStockReportAnalytics {
-  return extractGeneralStockReportCore(report, mapping, options).analytics;
+  if (!report) {
+    return createEmptyGeneralStockAnalytics();
+  }
+  try {
+    return extractGeneralStockReportCore(report, mapping, options).analytics;
+  } catch (err) {
+    console.warn('Erro ao processar dados de Estoque Geral:', err);
+    return createEmptyGeneralStockAnalytics();
+  }
 }
 
 function extractGeneralStockReportCore(
-  report: GeneralStockFileRecord,
-  mapping: GeneralStockMappingConfig | null,
+  report?: GeneralStockFileRecord | null,
+  mapping?: GeneralStockMappingConfig | null,
   options?: GeneralStockAnalyticsOptions
 ): {
   analytics: GeneralStockReportAnalytics;
   unmappedRawRows: GeneralStockRowRecord[];
 } {
+  if (!report) {
+    return {
+      analytics: createEmptyGeneralStockAnalytics(),
+      unmappedRawRows: [],
+    };
+  }
+
   if (report.isCloudCompact && report.cloudBuckets) {
     return {
       analytics: extractAnalyticsFromCloudBuckets(report, mapping, options),
@@ -809,52 +1160,22 @@ function extractGeneralStockReportCore(
     };
   }
 
-  const sheet =
-    report.workbook.sheets[report.selectedSheetIndex] || report.workbook.sheets[0];
-
-  if (!sheet || sheet.rows.length === 0) {
+  const sheets = report.workbook?.sheets;
+  if (!sheets || !Array.isArray(sheets) || sheets.length === 0) {
     return {
-      analytics: {
-      headers: {
-        pos: 'Posição (Col. C)',
-        colL: 'Coluna L',
-        colM: 'Coluna M',
-        colN: 'Diferença (L − M)',
-      },
-      totals: {
-        totalL: 0,
-        totalM: 0,
-        diff: 0,
-        mappedRows: 0,
-        unmappedRows: 0,
-        unmappedTotalL: 0,
-        unmappedTotalM: 0,
-        unmappedDiff: 0,
-        divergenceCategoriesCount: 0,
-        criticalCategoriesCount: 0,
-      },
-      categories: GENERAL_STOCK_CATEGORIES.map((cat) => ({
-        category: cat,
-        color: GENERAL_STOCK_CATEGORY_COLORS[cat],
-        rowCount: 0,
-        totalL: 0,
-        totalM: 0,
-        diff: 0,
-        shareL: 0,
-        hasDivergence: false,
-        isCriticalCategory: CRITICAL_GENERAL_CATEGORIES.has(cat),
-        alertLevel: 'ok',
-        variations: [],
-        rows: [],
-      })),
-      unmapped: [],
-      availableMonths: [],
-      availableDays: [],
-      hasInSheetDates: false,
-      deadlineTiers: emptyGeneralStockDeadlineTiers(),
-    },
-    unmappedRawRows: [],
-  };
+      analytics: createEmptyGeneralStockAnalytics(),
+      unmappedRawRows: [],
+    };
+  }
+
+  const sheet =
+    sheets[report.selectedSheetIndex ?? 0] || sheets[0];
+
+  if (!sheet || !sheet.rows || !Array.isArray(sheet.rows) || sheet.rows.length === 0) {
+    return {
+      analytics: createEmptyGeneralStockAnalytics(),
+      unmappedRawRows: [],
+    };
   }
 
   const headerRowIdx = findReportHeaderRowIndex(sheet);
@@ -1138,10 +1459,30 @@ function extractGeneralStockReportCore(
     totalL += row.qtyL;
     totalM += row.qtyM;
 
-    const bucket = catBuckets.get(row.category)!;
-    bucket.rowCount += 1;
-    bucket.totalL += row.qtyL;
-    bucket.totalM += row.qtyM;
+    const bucket = catBuckets.get(row.category);
+    if (!bucket) {
+      unmappedRawRows.push(row);
+      unmappedRows++;
+      unmappedTotalL += row.qtyL ?? 0;
+      unmappedTotalM += row.qtyM ?? 0;
+      const existing = unmappedMap.get(row.rawPosition) || {
+        rawPosition: row.rawPosition,
+        rowCount: 0,
+        totalL: 0,
+        totalM: 0,
+        diff: 0,
+      };
+      existing.rowCount += 1;
+      existing.totalL += row.qtyL ?? 0;
+      existing.totalM += row.qtyM ?? 0;
+      existing.diff = existing.totalL - existing.totalM;
+      unmappedMap.set(row.rawPosition, existing);
+      continue;
+    }
+
+    bucket.rowCount = (bucket.rowCount ?? 0) + 1;
+    bucket.totalL = (bucket.totalL ?? 0) + (row.qtyL ?? 0);
+    bucket.totalM = (bucket.totalM ?? 0) + (row.qtyM ?? 0);
     bucket.diff = bucket.totalL - bucket.totalM;
     bucket.rows.push(row);
 
@@ -1151,15 +1492,15 @@ function extractGeneralStockReportCore(
       totalM: 0,
       diff: 0,
     };
-    varBucket.rowCount += 1;
-    varBucket.totalL += row.qtyL;
-    varBucket.totalM += row.qtyM;
+    varBucket.rowCount = (varBucket.rowCount ?? 0) + 1;
+    varBucket.totalL = (varBucket.totalL ?? 0) + (row.qtyL ?? 0);
+    varBucket.totalM = (varBucket.totalM ?? 0) + (row.qtyM ?? 0);
     varBucket.diff = varBucket.totalL - varBucket.totalM;
     bucket.variations.set(row.rawPosition, varBucket);
   }
 
   const totalAbsL = Array.from(catBuckets.values()).reduce(
-    (acc, b) => acc + Math.max(0, b.totalL),
+    (acc, b) => acc + Math.max(0, b?.totalL ?? 0),
     0
   );
 
@@ -1167,10 +1508,14 @@ function extractGeneralStockReportCore(
   let criticalCategoriesCount = 0;
 
   let categories: GeneralStockCategorySummary[] = GENERAL_STOCK_CATEGORIES.map((cat) => {
-    const b = catBuckets.get(cat)!;
-    const hasDivergence = Math.abs(b.diff) > 0.0001;
+    const b = catBuckets.get(cat);
+    const bDiff = b?.diff ?? 0;
+    const bTotalL = b?.totalL ?? 0;
+    const bTotalM = b?.totalM ?? 0;
+    const bRowCount = b?.rowCount ?? 0;
+    const hasDivergence = Math.abs(bDiff) > 0.0001;
     const isCriticalCategory = CRITICAL_GENERAL_CATEGORIES.has(cat);
-    const hasVolume = Math.abs(b.totalL) > 0.0001 || Math.abs(b.totalM) > 0.0001;
+    const hasVolume = Math.abs(bTotalL) > 0.0001 || Math.abs(bTotalM) > 0.0001;
 
     if (hasDivergence) divergenceCategoriesCount++;
     if (isCriticalCategory && hasVolume) criticalCategoriesCount++;
@@ -1181,44 +1526,44 @@ function extractGeneralStockReportCore(
         ? 'attention'
         : 'ok';
 
-    const variations = Array.from(b.variations.entries())
+    const variations = Array.from(b?.variations?.entries?.() || [])
       .map(([rawPosition, v]) => ({
         rawPosition,
-        rowCount: v.rowCount,
-        totalL: v.totalL,
-        totalM: v.totalM,
-        diff: v.diff,
+        rowCount: v?.rowCount ?? 0,
+        totalL: v?.totalL ?? 0,
+        totalM: v?.totalM ?? 0,
+        diff: v?.diff ?? 0,
       }))
       .sort((a, bVar) => Math.abs(bVar.totalL) - Math.abs(a.totalL));
 
     return {
       category: cat,
-      color: GENERAL_STOCK_CATEGORY_COLORS[cat],
-      rowCount: b.rowCount,
-      totalL: b.totalL,
-      totalM: b.totalM,
-      diff: b.diff,
-      shareL: totalAbsL > 0 && b.totalL > 0 ? (b.totalL / totalAbsL) * 100 : 0,
+      color: GENERAL_STOCK_CATEGORY_COLORS[cat] || '#94A3B8',
+      rowCount: bRowCount,
+      totalL: bTotalL,
+      totalM: bTotalM,
+      diff: bDiff,
+      shareL: totalAbsL > 0 && bTotalL > 0 ? (bTotalL / totalAbsL) * 100 : 0,
       hasDivergence,
       isCriticalCategory,
       alertLevel,
       variations,
-      rows: b.rows,
+      rows: b?.rows || [],
     };
   });
 
   if (options?.selectedCategory && options.selectedCategory !== 'ALL') {
-    categories = categories.filter((c) => c.category === options.selectedCategory);
+    categories = categories.filter((c) => c?.category === options.selectedCategory);
   }
 
   if (options?.alertFilter === 'WITH_DIFF') {
-    categories = categories.filter((c) => c.hasDivergence);
+    categories = categories.filter((c) => c?.hasDivergence);
   } else if (options?.alertFilter === 'CRITICAL') {
     categories = categories.filter(
-      (c) => c.alertLevel === 'divergence' || c.alertLevel === 'attention'
+      (c) => c?.alertLevel === 'divergence' || c?.alertLevel === 'attention'
     );
   } else if (options?.alertFilter === 'ZERO_DIFF') {
-    categories = categories.filter((c) => !c.hasDivergence && c.rowCount > 0);
+    categories = categories.filter((c) => !c?.hasDivergence && (c?.rowCount ?? 0) > 0);
   }
 
   // Preserve exact alphabetical FASE order matching GENERAL_STOCK_CATEGORIES
@@ -1263,10 +1608,13 @@ function extractGeneralStockReportCore(
 }
 
 function extractAnalyticsFromCloudBuckets(
-  report: GeneralStockFileRecord,
-  mapping: GeneralStockMappingConfig | null,
+  report?: GeneralStockFileRecord | null,
+  mapping?: GeneralStockMappingConfig | null,
   options?: GeneralStockAnalyticsOptions
 ): GeneralStockReportAnalytics {
+  if (!report) {
+    return createEmptyGeneralStockAnalytics();
+  }
   const headers = report.cloudHeaders || {
     pos: 'Posição',
     colL: 'Coluna L',
@@ -1372,21 +1720,21 @@ function extractAnalyticsFromCloudBuckets(
     );
 
     if (!category) {
-      unmappedRows += b.n;
-      unmappedTotalL += b.ql;
-      unmappedTotalM += b.qm;
-      const existing = unmappedMap.get(b.p) || {
-        rawPosition: b.p,
+      unmappedRows += b.n ?? 0;
+      unmappedTotalL += b.ql ?? 0;
+      unmappedTotalM += b.qm ?? 0;
+      const existing = unmappedMap.get(b.p || '') || {
+        rawPosition: b.p || '',
         rowCount: 0,
         totalL: 0,
         totalM: 0,
         diff: 0,
       };
-      existing.rowCount += b.n;
-      existing.totalL += b.ql;
-      existing.totalM += b.qm;
+      existing.rowCount += b.n ?? 0;
+      existing.totalL += b.ql ?? 0;
+      existing.totalM += b.qm ?? 0;
       existing.diff = existing.totalL - existing.totalM;
-      unmappedMap.set(b.p, existing);
+      unmappedMap.set(b.p || '', existing);
       continue;
     }
 
@@ -1406,7 +1754,7 @@ function extractAnalyticsFromCloudBuckets(
       b.p,
       b.ql,
       b.qm,
-      b.n
+      b.n ?? 0
     );
 
     if (
@@ -1416,14 +1764,33 @@ function extractAnalyticsFromCloudBuckets(
       continue;
     }
 
-    mappedRows += b.n;
-    totalL += b.ql;
-    totalM += b.qm;
+    const cb = catBuckets.get(category);
+    if (!cb) {
+      unmappedRows += b.n ?? 0;
+      unmappedTotalL += b.ql ?? 0;
+      unmappedTotalM += b.qm ?? 0;
+      const existing = unmappedMap.get(b.p || '') || {
+        rawPosition: b.p || '',
+        rowCount: 0,
+        totalL: 0,
+        totalM: 0,
+        diff: 0,
+      };
+      existing.rowCount += b.n ?? 0;
+      existing.totalL += b.ql ?? 0;
+      existing.totalM += b.qm ?? 0;
+      existing.diff = existing.totalL - existing.totalM;
+      unmappedMap.set(b.p || '', existing);
+      continue;
+    }
 
-    const cb = catBuckets.get(category)!;
-    cb.rowCount += b.n;
-    cb.totalL += b.ql;
-    cb.totalM += b.qm;
+    mappedRows += b.n ?? 0;
+    totalL += b.ql ?? 0;
+    totalM += b.qm ?? 0;
+
+    cb.rowCount = (cb.rowCount ?? 0) + (b.n ?? 0);
+    cb.totalL = (cb.totalL ?? 0) + (b.ql ?? 0);
+    cb.totalM = (cb.totalM ?? 0) + (b.qm ?? 0);
     cb.diff = cb.totalL - cb.totalM;
 
     const varBucket = cb.variations.get(b.p) || {
@@ -1432,9 +1799,9 @@ function extractAnalyticsFromCloudBuckets(
       totalM: 0,
       diff: 0,
     };
-    varBucket.rowCount += b.n;
-    varBucket.totalL += b.ql;
-    varBucket.totalM += b.qm;
+    varBucket.rowCount = (varBucket.rowCount ?? 0) + (b.n ?? 0);
+    varBucket.totalL = (varBucket.totalL ?? 0) + (b.ql ?? 0);
+    varBucket.totalM = (varBucket.totalM ?? 0) + (b.qm ?? 0);
     varBucket.diff = varBucket.totalL - varBucket.totalM;
     cb.variations.set(b.p, varBucket);
   }
@@ -1486,25 +1853,27 @@ function extractAnalyticsFromCloudBuckets(
       continue;
     }
 
-    const cb = catBuckets.get(category)!;
-    cb.rows.push({
-      rowNumber: sr.r,
-      rawPosition: sr.p,
-      category,
-      matchedRuleVariation: resolved.matchedRuleVariation,
-      qtyL: sr.ql,
-      qtyM: sr.qm,
-      diff: sr.ql - sr.qm,
-      dateKey: sr.d,
-      dateLabel: sr.dl,
-      monthKey,
-      monthLabel,
-      isCalendarDate: srIsCal,
-    });
+    const cb = catBuckets.get(category);
+    if (cb) {
+      cb.rows.push({
+        rowNumber: sr.r,
+        rawPosition: sr.p,
+        category,
+        matchedRuleVariation: resolved.matchedRuleVariation,
+        qtyL: sr.ql,
+        qtyM: sr.qm,
+        diff: sr.ql - sr.qm,
+        dateKey: sr.d,
+        dateLabel: sr.dl,
+        monthKey,
+        monthLabel,
+        isCalendarDate: srIsCal,
+      });
+    }
   }
 
   const totalAbsL = Array.from(catBuckets.values()).reduce(
-    (acc, b) => acc + Math.max(0, b.totalL),
+    (acc, b) => acc + Math.max(0, b?.totalL ?? 0),
     0
   );
 
@@ -1512,10 +1881,14 @@ function extractAnalyticsFromCloudBuckets(
   let criticalCategoriesCount = 0;
 
   let categories: GeneralStockCategorySummary[] = GENERAL_STOCK_CATEGORIES.map((cat) => {
-    const b = catBuckets.get(cat)!;
-    const hasDivergence = Math.abs(b.diff) > 0.0001;
+    const b = catBuckets.get(cat);
+    const bDiff = b?.diff ?? 0;
+    const bTotalL = b?.totalL ?? 0;
+    const bTotalM = b?.totalM ?? 0;
+    const bRowCount = b?.rowCount ?? 0;
+    const hasDivergence = Math.abs(bDiff) > 0.0001;
     const isCriticalCategory = CRITICAL_GENERAL_CATEGORIES.has(cat);
-    const hasVolume = Math.abs(b.totalL) > 0.0001 || Math.abs(b.totalM) > 0.0001;
+    const hasVolume = Math.abs(bTotalL) > 0.0001 || Math.abs(bTotalM) > 0.0001;
 
     if (hasDivergence) divergenceCategoriesCount++;
     if (isCriticalCategory && hasVolume) criticalCategoriesCount++;
@@ -1526,44 +1899,44 @@ function extractAnalyticsFromCloudBuckets(
         ? 'attention'
         : 'ok';
 
-    const variations = Array.from(b.variations.entries())
+    const variations = Array.from(b?.variations?.entries?.() || [])
       .map(([rawPosition, v]) => ({
         rawPosition,
-        rowCount: v.rowCount,
-        totalL: v.totalL,
-        totalM: v.totalM,
-        diff: v.diff,
+        rowCount: v?.rowCount ?? 0,
+        totalL: v?.totalL ?? 0,
+        totalM: v?.totalM ?? 0,
+        diff: v?.diff ?? 0,
       }))
       .sort((a, bVar) => Math.abs(bVar.totalL) - Math.abs(a.totalL));
 
     return {
       category: cat,
-      color: GENERAL_STOCK_CATEGORY_COLORS[cat],
-      rowCount: b.rowCount,
-      totalL: b.totalL,
-      totalM: b.totalM,
-      diff: b.diff,
-      shareL: totalAbsL > 0 && b.totalL > 0 ? (b.totalL / totalAbsL) * 100 : 0,
+      color: GENERAL_STOCK_CATEGORY_COLORS[cat] || '#94A3B8',
+      rowCount: bRowCount,
+      totalL: bTotalL,
+      totalM: bTotalM,
+      diff: bDiff,
+      shareL: totalAbsL > 0 && bTotalL > 0 ? (bTotalL / totalAbsL) * 100 : 0,
       hasDivergence,
       isCriticalCategory,
       alertLevel,
       variations,
-      rows: b.rows,
+      rows: b?.rows || [],
     };
   });
 
   if (options?.selectedCategory && options.selectedCategory !== 'ALL') {
-    categories = categories.filter((c) => c.category === options.selectedCategory);
+    categories = categories.filter((c) => c?.category === options.selectedCategory);
   }
 
   if (options?.alertFilter === 'WITH_DIFF') {
-    categories = categories.filter((c) => c.hasDivergence);
+    categories = categories.filter((c) => c?.hasDivergence);
   } else if (options?.alertFilter === 'CRITICAL') {
     categories = categories.filter(
-      (c) => c.alertLevel === 'divergence' || c.alertLevel === 'attention'
+      (c) => c?.alertLevel === 'divergence' || c?.alertLevel === 'attention'
     );
   } else if (options?.alertFilter === 'ZERO_DIFF') {
-    categories = categories.filter((c) => !c.hasDivergence && c.rowCount > 0);
+    categories = categories.filter((c) => !c?.hasDivergence && (c?.rowCount ?? 0) > 0);
   }
 
   const unmapped = Array.from(unmappedMap.values()).sort(
@@ -1680,21 +2053,21 @@ export interface GeneralStockComparisonResult {
   categories: GeneralStockCompareCategoryRow[];
 }
 
-function getEffectiveAnalyticsIsoDate(
-  report: GeneralStockFileRecord,
-  analytics: GeneralStockReportAnalytics
+export function getEffectiveAnalyticsIsoDate(
+  report?: GeneralStockFileRecord | null,
+  analytics?: GeneralStockReportAnalytics | null
 ): string {
-  if (analytics.hasInSheetDates) {
-    const completedDays = analytics.availableDays.filter((d) => d.isCalendarDate);
+  if (analytics?.hasInSheetDates && (analytics.availableDays || []).length > 0) {
+    const completedDays = (analytics.availableDays || []).filter((d) => d?.isCalendarDate);
     const last = completedDays[completedDays.length - 1];
-    if (last) return last.key;
+    if (last?.key) return last.key;
   }
   return getReportDefaultIsoDate(report);
 }
 
 export function computeGeneralStockHistory(
-  reports: GeneralStockFileRecord[],
-  mapping: GeneralStockMappingConfig | null
+  reports?: GeneralStockFileRecord[] | null,
+  mapping?: GeneralStockMappingConfig | null
 ): {
   rows: GeneralStockDailyHistoryRow[];
   periodSummary: {
@@ -1708,12 +2081,13 @@ export function computeGeneralStockHistory(
     netDeltaDiff: number;
   } | null;
 } {
-  if (reports.length === 0) return { rows: [], periodSummary: null };
+  if (!reports || reports.length === 0) return { rows: [], periodSummary: null };
   const ordered = sortGeneralStockFilesChronologically(reports);
   const rows: GeneralStockDailyHistoryRow[] = [];
   let prevAnalytics: GeneralStockReportAnalytics | null = null;
 
   for (const rep of ordered) {
+    if (!rep) continue;
     const an = extractGeneralStockReportAnalytics(rep, mapping);
     const iso = getEffectiveAnalyticsIsoDate(rep, an);
     const dateLabel = formatIsoDatePtBr(iso);
@@ -1722,7 +2096,7 @@ export function computeGeneralStockHistory(
       (prevAnalytics?.categories || []).map((c) => [c.category, c])
     );
 
-    const phaseDeltas: GeneralStockHistoryPhaseDelta[] = an.categories.map((cat) => {
+    const phaseDeltas: GeneralStockHistoryPhaseDelta[] = (an?.categories || []).map((cat) => {
       const prev = prevCatMap.get(cat.category);
       const prevL = prev?.totalL ?? 0;
       const prevDiff = prev?.diff ?? 0;
@@ -1730,11 +2104,11 @@ export function computeGeneralStockHistory(
         category: cat.category,
         color: cat.color,
         prevL,
-        currL: cat.totalL,
-        deltaL: cat.totalL - prevL,
+        currL: cat?.totalL ?? 0,
+        deltaL: (cat?.totalL ?? 0) - prevL,
         prevDiff,
-        currDiff: cat.diff,
-        deltaDiff: cat.diff - prevDiff,
+        currDiff: cat?.diff ?? 0,
+        deltaDiff: (cat?.diff ?? 0) - prevDiff,
       };
     });
 
@@ -1742,16 +2116,16 @@ export function computeGeneralStockHistory(
       report: rep,
       dateKey: iso,
       dateLabel,
-      totalL: an.totals.totalL,
-      totalM: an.totals.totalM,
-      diff: an.totals.diff,
-      prevTotalL: prevAnalytics ? prevAnalytics.totals.totalL : null,
-      prevTotalM: prevAnalytics ? prevAnalytics.totals.totalM : null,
-      prevDiff: prevAnalytics ? prevAnalytics.totals.diff : null,
-      deltaL: prevAnalytics ? an.totals.totalL - prevAnalytics.totals.totalL : null,
-      deltaM: prevAnalytics ? an.totals.totalM - prevAnalytics.totals.totalM : null,
-      deltaDiff: prevAnalytics ? an.totals.diff - prevAnalytics.totals.diff : null,
-      unmappedRows: an.totals.unmappedRows,
+      totalL: an?.totals?.totalL ?? 0,
+      totalM: an?.totals?.totalM ?? 0,
+      diff: an?.totals?.diff ?? 0,
+      prevTotalL: prevAnalytics ? (prevAnalytics.totals?.totalL ?? null) : null,
+      prevTotalM: prevAnalytics ? (prevAnalytics.totals?.totalM ?? null) : null,
+      prevDiff: prevAnalytics ? (prevAnalytics.totals?.diff ?? null) : null,
+      deltaL: prevAnalytics ? (an?.totals?.totalL ?? 0) - (prevAnalytics.totals?.totalL ?? 0) : null,
+      deltaM: prevAnalytics ? (an?.totals?.totalM ?? 0) - (prevAnalytics.totals?.totalM ?? 0) : null,
+      deltaDiff: prevAnalytics ? (an?.totals?.diff ?? 0) - (prevAnalytics.totals?.diff ?? 0) : null,
+      unmappedRows: an?.totals?.unmappedRows ?? 0,
       phaseDeltas,
     });
 
@@ -1778,15 +2152,15 @@ export function computeGeneralStockHistory(
 }
 
 export function computeGeneralStockComparison(
-  beforeReport: GeneralStockFileRecord,
-  afterReport: GeneralStockFileRecord,
-  mapping: GeneralStockMappingConfig | null
+  beforeReport?: GeneralStockFileRecord | null,
+  afterReport?: GeneralStockFileRecord | null,
+  mapping?: GeneralStockMappingConfig | null
 ): GeneralStockComparisonResult {
   const beforeAn = extractGeneralStockReportAnalytics(beforeReport, mapping);
   const afterAn = extractGeneralStockReportAnalytics(afterReport, mapping);
 
-  const beforeMap = new Map(beforeAn.categories.map((c) => [c.category, c]));
-  const afterMap = new Map(afterAn.categories.map((c) => [c.category, c]));
+  const beforeMap = new Map((beforeAn?.categories || []).map((c) => [c.category, c]));
+  const afterMap = new Map((afterAn?.categories || []).map((c) => [c.category, c]));
 
   const categories: GeneralStockCompareCategoryRow[] = GENERAL_STOCK_CATEGORIES.map((cat) => {
     const bCat = beforeMap.get(cat);
@@ -1833,7 +2207,7 @@ export function computeGeneralStockComparison(
 
     return {
       category: cat,
-      color: GENERAL_STOCK_CATEGORY_COLORS[cat],
+      color: GENERAL_STOCK_CATEGORY_COLORS[cat] || '#94A3B8',
       beforeL,
       beforeM,
       beforeDiff,
@@ -1850,33 +2224,52 @@ export function computeGeneralStockComparison(
       Math.abs(y.deltaL) + Math.abs(y.afterL) - (Math.abs(x.deltaL) + Math.abs(x.afterL))
   );
 
+  const beforeTotalL = beforeAn?.totals?.totalL ?? 0;
+  const beforeTotalM = beforeAn?.totals?.totalM ?? 0;
+  const beforeDiff = beforeAn?.totals?.diff ?? 0;
+  const afterTotalL = afterAn?.totals?.totalL ?? 0;
+  const afterTotalM = afterAn?.totals?.totalM ?? 0;
+  const afterDiff = afterAn?.totals?.diff ?? 0;
+
   return {
     beforeDateLabel: formatIsoDatePtBr(getEffectiveAnalyticsIsoDate(beforeReport, beforeAn)),
     afterDateLabel: formatIsoDatePtBr(getEffectiveAnalyticsIsoDate(afterReport, afterAn)),
-    headers: afterAn.headers,
+    headers: afterAn?.headers || beforeAn?.headers || {
+      pos: 'Posição',
+      colL: 'Coluna L',
+      colM: 'Coluna M',
+      colN: 'Diferença',
+    },
     totals: {
-      beforeL: beforeAn.totals.totalL,
-      beforeM: beforeAn.totals.totalM,
-      beforeDiff: beforeAn.totals.diff,
-      afterL: afterAn.totals.totalL,
-      afterM: afterAn.totals.totalM,
-      afterDiff: afterAn.totals.diff,
-      deltaL: afterAn.totals.totalL - beforeAn.totals.totalL,
-      deltaM: afterAn.totals.totalM - beforeAn.totals.totalM,
-      deltaDiff: afterAn.totals.diff - beforeAn.totals.diff,
+      beforeL: beforeTotalL,
+      beforeM: beforeTotalM,
+      beforeDiff,
+      afterL: afterTotalL,
+      afterM: afterTotalM,
+      afterDiff,
+      deltaL: afterTotalL - beforeTotalL,
+      deltaM: afterTotalM - beforeTotalM,
+      deltaDiff: afterDiff - beforeDiff,
     },
     categories,
   };
 }
 
 export function buildGeneralStockCloudPayloadData(
-  report: GeneralStockFileRecord,
-  mapping: GeneralStockMappingConfig | null
+  report?: GeneralStockFileRecord | null,
+  mapping?: GeneralStockMappingConfig | null
 ): {
   headers: { pos: string; colL: string; colM: string; colN: string };
   buckets: GeneralStockCloudBucket[];
   sampleRows: GeneralStockCloudSampleRow[];
 } {
+  if (!report) {
+    return {
+      headers: { pos: 'Posição', colL: 'Coluna L', colM: 'Coluna M', colN: 'Diferença' },
+      buckets: [],
+      sampleRows: [],
+    };
+  }
   if (report.isCloudCompact && report.cloudBuckets) {
     return {
       headers: report.cloudHeaders || {
@@ -1885,9 +2278,9 @@ export function buildGeneralStockCloudPayloadData(
         colM: 'Coluna M',
         colN: 'Diferença',
       },
-      buckets: report.cloudBuckets.filter((b) => b.ql >= 0 && b.qm >= 0 && b.ql - b.qm >= 0),
+      buckets: (report.cloudBuckets || []).filter((b) => b && b.ql >= 0 && b.qm >= 0 && b.ql - b.qm >= 0),
       sampleRows: (report.cloudSampleRows || []).filter(
-        (sr) => sr.ql >= 0 && sr.qm >= 0 && sr.ql - sr.qm >= 0
+        (sr) => sr && sr.ql >= 0 && sr.qm >= 0 && sr.ql - sr.qm >= 0
       ),
     };
   }
@@ -1924,8 +2317,8 @@ export function buildGeneralStockCloudPayloadData(
     }
   };
 
-  for (const cat of analytics.categories) {
-    for (const row of cat.rows) {
+  for (const cat of (analytics?.categories || [])) {
+    for (const row of (cat?.rows || [])) {
       addRowToBucket(row, cat.category);
     }
   }
@@ -1935,12 +2328,12 @@ export function buildGeneralStockCloudPayloadData(
     for (const row of unmappedRawRows) {
       addRowToBucket(row, '');
     }
-  } else if (analytics.unmapped.length > 0) {
+  } else if ((analytics?.unmapped || []).length > 0) {
     const fallbackIso = getReportDefaultIsoDate(report);
     const fallbackLabel = formatIsoDatePtBr(fallbackIso);
     const sortVal = Number(fallbackIso.replace(/-/g, '')) || 0;
     const isCal = /^\d{4}-\d{2}-\d{2}$/.test(fallbackIso);
-    for (const u of analytics.unmapped) {
+    for (const u of (analytics?.unmapped || [])) {
       const key = `${fallbackIso}____${u.rawPosition}`;
       bucketMap.set(key, {
         d: fallbackIso.slice(0, 32),
@@ -1949,9 +2342,9 @@ export function buildGeneralStockCloudPayloadData(
         cd: isCal,
         p: u.rawPosition.slice(0, 80),
         c: '',
-        ql: u.totalL,
-        qm: u.totalM,
-        n: u.rowCount,
+        ql: u?.totalL ?? 0,
+        qm: u?.totalM ?? 0,
+        n: u?.rowCount ?? 1,
       });
     }
   }

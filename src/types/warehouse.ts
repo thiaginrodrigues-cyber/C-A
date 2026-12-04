@@ -389,5 +389,40 @@ export interface GeneralStockReportAnalytics {
   hasInSheetDates: boolean;
   deadlineTiers?: GeneralStockDeadlineTiers;
 }
+export interface HistoricoTotaisPrazo {
+  ate48h: number;
+  ate1semana: number;
+  acima1semana: number;
+  semData?: number;
+}
 
+export interface HistoricoTotaisFaseSetorItem {
+  nome: string;
+  onHand: number;
+  allocated: number;
+  qtyAlocavel: number;
+  total: number;
+  ate48h?: number;
+  ate1semana?: number;
+  acima1semana?: number;
+}
 
+export interface HistoricoTotaisDoc {
+  id: string;
+  data: string; // YYYY-MM-DD
+  nomeAba: string; // 'ESTOQUE GERAL' | 'PICKING' | 'SORTER' | 'RECEBIMENTO' | 'EXPEDIÇÃO'
+  abaId: 'estoque_geral' | 'inventario' | 'sorter' | 'recebimento' | 'expedicao';
+  panelId: string;
+  ownerUid: string;
+  isPublished: boolean;
+  uploadedAtIso: string;
+  fileName: string;
+  fileSize?: number;
+  onHand: number;
+  allocated: number;
+  qtyAlocavel: number;
+  totaisPorPrazo: HistoricoTotaisPrazo;
+  porFaseSetor: Record<string, HistoricoTotaisFaseSetorItem>;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
