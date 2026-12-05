@@ -493,30 +493,44 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
             </select>
           )}
 
-          <button
-            type="button"
-            onClick={() => setMappingModalOpen(true)}
-            className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 font-mono text-[10.5px] backdrop-blur-md transition-colors whitespace-nowrap shrink-0 ${
-              mapping
-                ? 'bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
-                : 'bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
-            }`}
-          >
-            <ArrowRightLeft className="h-3 w-3" />
-            <span>{mapping ? `De/Para (${mapping?.rules?.length || 0})` : 'Anexar De/Para'}</span>
-          </button>
+          {(() => {
+            const mappingRuleCount = mapping?.rules?.length ?? 0;
+            const hasActiveMapping = mappingRuleCount > 0;
+            return (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    hasActiveMapping ? setMappingModalOpen(true) : onRequestUploadMapping()
+                  }
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 font-mono text-[10.5px] backdrop-blur-md transition-colors whitespace-nowrap shrink-0 ${
+                    hasActiveMapping
+                      ? 'bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
+                      : 'bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
+                  }`}
+                >
+                  <ArrowRightLeft className="h-3 w-3" />
+                  <span>
+                    {hasActiveMapping
+                      ? `De/Para (${formatPtBrNumber(mappingRuleCount)})`
+                      : 'Anexar De/Para'}
+                  </span>
+                </button>
 
-          {mapping && (
-            <button
-              type="button"
-              onClick={() => exportGeneralStockMappingToExcel(mapping)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-3.5 font-mono text-[10.5px] text-emerald-200 backdrop-blur-md transition-colors hover:bg-emerald-500/20 hover:text-white whitespace-nowrap shrink-0"
-              title="Exportar tabela De/Para completa para Excel (.xlsx)"
-            >
-              <Download className="h-3 w-3" />
-              Exportar De/Para
-            </button>
-          )}
+                {hasActiveMapping && mapping && (
+                  <button
+                    type="button"
+                    onClick={() => exportGeneralStockMappingToExcel(mapping)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-3.5 font-mono text-[10.5px] text-emerald-200 backdrop-blur-md transition-colors hover:bg-emerald-500/20 hover:text-white whitespace-nowrap shrink-0"
+                    title="Exportar tabela De/Para completa para Excel (.xlsx)"
+                  >
+                    <Download className="h-3 w-3" />
+                    Exportar De/Para
+                  </button>
+                )}
+              </>
+            );
+          })()}
 
           <button
             type="button"
@@ -529,8 +543,32 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
         </div>
       </div>
 
-      {/* Warning if De/Para not uploaded yet */}
-      {!mapping && (
+      {/* Discreet active status indicator when De/Para is loaded (> 0 positions), or warning banner if missing */}
+      {(mapping?.rules?.length ?? 0) > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-400">
+          <button
+            type="button"
+            onClick={() => setMappingModalOpen(true)}
+            className="inline-flex items-center gap-2 rounded-full border border-emerald-500/20 bg-emerald-500/[0.07] px-3 py-1 font-mono text-[10.5px] text-emerald-300/90 transition-colors hover:border-emerald-400/35 hover:bg-emerald-500/15 hover:text-emerald-200"
+            title="Clique para visualizar ou atualizar o mapeamento De/Para"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            <span>
+              De/Para ativo: {formatPtBrNumber(mapping?.rules?.length ?? 0)} posições
+            </span>
+          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={onRequestUploadMapping}
+              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[10px] text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-slate-200"
+            >
+              <Upload className="h-2.5 w-2.5" />
+              Atualizar De/Para
+            </button>
+          )}
+        </div>
+      ) : (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-amber-500/10 px-4 py-3 text-xs text-amber-100 backdrop-blur-md">
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />

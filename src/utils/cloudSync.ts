@@ -61,9 +61,12 @@ import { buildSorterCloudPayloadData, extractSorterAnalytics } from './sorterEng
 import { extractTransientDataForSnapshot } from './inventoryComparison';
 import { classifyCalendarDateTier } from './timeAlertTiers';
 import {
-  deduplicateSnapshotsByFinalDate,
+  deduplicateSnapshotsByReportDate,
+  detectIsoDateFromFilename,
   formatIsoDatePtBr,
-  getSnapshotFinalDateKey,
+  getSnapshotCutoffDateKey,
+  getSnapshotReportDateKey,
+  getSorterReportDateKey,
   getTodayIsoDate,
   isBaseline1311Snapshot,
   sortGeneralStockFilesChronologically,
@@ -205,7 +208,7 @@ export function compactSnapshotForCloud(
       };
 
   const canonicalDateKey = nonEmptyTrimmed(
-    getSnapshotFinalDateKey(snapshot) || snapshot.extractedDate,
+    getSnapshotReportDateKey(snapshot) || snapshot.extractedDate,
     getTodayIsoDate(),
     20
   );
@@ -362,6 +365,20 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     rows.push(row);
   }
 
+  let trueMaxCalendarDate: string | null = null;
+  for (const rec of data.records || []) {
+    if (rec.c && /^\d{4}-\d{2}-\d{2}$/.test(rec.d)) {
+      if (trueMaxCalendarDate === null || rec.d > trueMaxCalendarDate) {
+        trueMaxCalendarDate = rec.d;
+      }
+    }
+  }
+  const resolvedReportDate =
+    detectIsoDateFromFilename(data.fileName) ||
+    trueMaxCalendarDate ||
+    data.extractedDate ||
+    getTodayIsoDate();
+
   const sheet: ParsedSheetData = {
     name: data.sheetName || 'Planilha1',
     rowCount: rows.length,
@@ -369,7 +386,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     rows,
     hasDetectedHeader: true,
     isCloudCompact: true,
-    detectedMaxCalendarDate: data.extractedDate || null,
+    detectedMaxCalendarDate: trueMaxCalendarDate || data.extractedDate || null,
   };
 
   const criteria: CriteriaConfig = {
@@ -401,7 +418,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   return {
     id: data.id,
     label: data.label,
-    extractedDate: data.extractedDate,
+    extractedDate: resolvedReportDate,
     extractedAtIso: data.extractedAtIso,
     workbook: {
       fileName: data.fileName,
@@ -618,7 +635,7 @@ export function subscribeCloudPanelSnapshots(
         ownerUid: latestPanelData.ownerUid || null,
         baselineSnapshotId: latestPanelData.baselineSnapshotId || '',
         latestSnapshotId: latestPanelData.latestSnapshotId || '',
-        snapshots: deduplicateSnapshotsByFinalDate(latestSnapshots),
+        snapshots: deduplicateSnapshotsByReportDate(latestSnapshots),
       });
     }, 120);
   };
@@ -698,7 +715,7 @@ export async function publishSnapshotsToCloud(
     );
   }
 
-  const orderedSnapshots = deduplicateSnapshotsByFinalDate(snapshots);
+  const orderedSnapshots = deduplicateSnapshotsByReportDate(snapshots);
 
   const panelSnap = await readDocSmart(panelRef, panelPath, false);
 
@@ -762,26 +779,44 @@ export async function publishSnapshotsToCloud(
     const snapId = sanitizeFirestoreId(snap.id);
     const snapHash = computePickingSnapshotHash(snap);
     const extractedDate = nonEmptyTrimmed(
-      getSnapshotFinalDateKey(snap) || snap.extractedDate,
+      getSnapshotReportDateKey(snap) || snap.extractedDate,
       getTodayIsoDate(),
       20
     );
+    const cutoffDate = getSnapshotCutoffDateKey(snap);
     targetIds.add(snapId);
     publishedDatesMap.set(snapId, extractedDate);
     publishedHashesMap.set(snapId, snapHash);
-    orderedDateLabels.push(formatIsoDatePtBr(extractedDate).slice(0, 5) || snap.label);
+    orderedDateLabels.push(formatIsoDatePtBr(cutoffDate).slice(0, 5) || snap.label);
 
     if (existingIds.has(snapId) && previousHashes?.get(snapId) === snapHash) {
       continue;
     }
 
-    const isSector = safePanelId.endsWith('_recebimento') || safePanelId.endsWith('_expedicao');
-    const sectorName = safePanelId.endsWith('_recebimento') ? 'recebimento' : 'expedicao';
-    const summaryDoc = isSector
-      ? buildHistoricoTotaisForSector(sectorName, snap, safePanelId, safeOwnerUid)
-      : buildHistoricoTotaisForPicking(snap, safePanelId, safeOwnerUid);
+    const snapRef = doc(db, 'panels', safePanelId, 'snapshots', snapId);
+    const snapPath = `panels/${safePanelId}/snapshots/${snapId}`;
+    const payload = compactSnapshotForCloud(snap, safePanelId, safeOwnerUid);
 
-    await saveHistoricoTotaisToCloud(summaryDoc);
+    if (existingIds.has(snapId)) {
+      try {
+        await updateDoc(snapRef, {
+          ...payload,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, snapPath);
+      }
+    } else {
+      try {
+        await setDoc(snapRef, {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, snapPath);
+      }
+    }
   }
 
   // Delete cloud snapshots removed or superseded locally (e.g. stale dates)
@@ -797,6 +832,38 @@ export async function publishSnapshotsToCloud(
   }
 
   return { publishedDatesMap, publishedHashesMap, orderedDateLabels };
+}
+
+export async function saveCompactSnapshotToCloud(
+  snapshot: SavedSnapshot,
+  panelId: string = DEFAULT_PANEL_ID,
+  ownerUid: string = ''
+): Promise<boolean> {
+  if (isFirestoreQuotaExceeded()) return false;
+  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
+  const snapId = sanitizeFirestoreId(snapshot.id);
+  const snapPath = `panels/${safePanelId}/snapshots/${snapId}`;
+  try {
+    const payload = compactSnapshotForCloud(snapshot, safePanelId, ownerUid);
+    const snapRef = doc(db, 'panels', safePanelId, 'snapshots', snapId);
+    await setDoc(
+      snapRef,
+      {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return true;
+  } catch (error) {
+    if (isQuotaExceededError(error)) {
+      markFirestoreQuotaExceeded();
+      return false;
+    }
+    handleFirestoreError(error, OperationType.WRITE, snapPath);
+    return false;
+  }
 }
 
 export async function clearCloudPanelSnapshots(panelId: string): Promise<void> {
@@ -895,7 +962,7 @@ export function computePickingSnapshotHash(s: SavedSnapshot): string {
     '';
   return [
     sanitizeFirestoreId(s.id),
-    getSnapshotFinalDateKey(s),
+    getSnapshotReportDateKey(s),
     sheetName,
     s.isBaseline ? '1' : '0',
     s.workbook.fileName,
@@ -962,7 +1029,7 @@ export function compactSorterSnapshotForCloud(
     extension: nonEmptyTrimmed(snapshot.workbook.extension, 'xlsx', 20),
     sheetName: nonEmptyTrimmed(sheet?.name, 'Planilha1', 120),
     hasDetectedHeader: Boolean(snapshot.criteria.hasHeaderRow),
-    extractedDate: nonEmptyTrimmed(snapshot.extractedDate, getTodayIsoDate(), 20),
+    extractedDate: nonEmptyTrimmed(getSorterReportDateKey(snapshot), getTodayIsoDate(), 20),
     extractedAtIso: nonEmptyTrimmed(snapshot.extractedAtIso, new Date().toISOString(), 50),
     colFLetter: nonEmptyTrimmed(snapshot.criteria.colFLetter, 'F', 10),
     colGLetter: nonEmptyTrimmed(snapshot.criteria.colGLetter, 'G', 10),
@@ -1026,7 +1093,7 @@ export function rehydrateCloudSorterSnapshot(
   return {
     id: data.id,
     label: data.label,
-    extractedDate: data.extractedDate,
+    extractedDate: detectIsoDateFromFilename(data.fileName) || data.extractedDate,
     extractedAtIso: data.extractedAtIso,
     workbook: {
       fileName: data.fileName,
@@ -1393,7 +1460,10 @@ export interface CloudGeneralStockMappingDoc {
   sheetName: string;
   uploadedAtIso: string;
   ignoredRowsCount: number;
-  rules: CloudGeneralStockMappingRule[];
+  rules?: CloudGeneralStockMappingRule[];
+  packedRules?: string[];
+  chunkIndex?: number;
+  totalChunks?: number;
 }
 
 export interface CloudGeneralStockLoadResult {
@@ -1436,68 +1506,144 @@ export function computeGeneralStockReportHash(
   ].join(':');
 }
 
+const MAX_MAPPING_CHUNK_BYTES = 720_000;
+
+export function compactGeneralStockMappingChunksForCloud(
+  mapping: GeneralStockMappingConfig,
+  panelId: string,
+  ownerUid: string
+): Omit<CloudGeneralStockMappingDoc, 'createdAt' | 'updatedAt'>[] {
+  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
+  const safeOwnerUid = sanitizeFirestoreId(ownerUid);
+  const fileName = nonEmptyTrimmed(mapping.fileName, 'de_para.xlsx', 200);
+  const sheetName = nonEmptyTrimmed(mapping.sheetName, 'ENDEREÇOS', 120);
+  const uploadedAtIso = nonEmptyTrimmed(mapping.uploadedAtIso, new Date().toISOString(), 50);
+  const ignoredRowsCount =
+    Number.isFinite(mapping.ignoredRowsCount) && mapping.ignoredRowsCount >= 0
+      ? mapping.ignoredRowsCount
+      : 0;
+
+  const packedChunks: string[][] = [];
+  let currentChunk: string[] = [];
+  let currentBytes = 0;
+
+  for (const r of mapping.rules) {
+    const variation = nonEmptyTrimmed(r.variation, r.normalizedKey || 'POS', 100).replace(
+      /\t/g,
+      ' '
+    );
+    const category = nonEmptyTrimmed(r.category, 'Posição de estoque', 40).replace(/\t/g, ' ');
+    const entry = `${variation}\t${category}`;
+    const entryBytes = entry.length + 4;
+    if (currentChunk.length > 0 && currentBytes + entryBytes > MAX_MAPPING_CHUNK_BYTES) {
+      packedChunks.push(currentChunk);
+      currentChunk = [];
+      currentBytes = 0;
+    }
+    currentChunk.push(entry);
+    currentBytes += entryBytes;
+  }
+  if (currentChunk.length > 0 || packedChunks.length === 0) {
+    packedChunks.push(currentChunk);
+  }
+
+  const totalChunks = packedChunks.length;
+  return packedChunks.map((packedRules, idx) => ({
+    id: idx === 0 ? 'current' : `current_p${idx}`,
+    panelId: safePanelId,
+    ownerUid: safeOwnerUid,
+    isPublished: true,
+    fileName,
+    sheetName,
+    uploadedAtIso,
+    ignoredRowsCount,
+    rules: [],
+    packedRules,
+    chunkIndex: idx,
+    totalChunks,
+  }));
+}
+
 export function compactGeneralStockMappingForCloud(
   mapping: GeneralStockMappingConfig,
   panelId: string,
   ownerUid: string
 ): Omit<CloudGeneralStockMappingDoc, 'createdAt' | 'updatedAt'> {
-  const rules: CloudGeneralStockMappingRule[] = mapping.rules
-    .slice(0, 5000)
-    .map((r) => ({
-      v: nonEmptyTrimmed(r.variation, r.normalizedKey || 'POS', 100),
-      k: nonEmptyTrimmed(r.normalizedKey, normalizePlainText(r.variation), 100),
-      ck: nonEmptyTrimmed(r.compactKey, normalizeCompactKey(r.variation), 100),
-      c: nonEmptyTrimmed(r.category, 'Posição de estoque', 40),
-      rc: nonEmptyTrimmed(r.rawCategory, r.category, 60),
-    }));
-
-  const payload: Omit<CloudGeneralStockMappingDoc, 'createdAt' | 'updatedAt'> = {
-    id: 'current',
-    panelId: sanitizeFirestoreId(panelId).slice(0, 64),
-    ownerUid: sanitizeFirestoreId(ownerUid),
-    isPublished: true,
-    fileName: nonEmptyTrimmed(mapping.fileName, 'de_para.xlsx', 200),
-    sheetName: nonEmptyTrimmed(mapping.sheetName, 'ENDEREÇOS', 120),
-    uploadedAtIso: nonEmptyTrimmed(mapping.uploadedAtIso, new Date().toISOString(), 50),
-    ignoredRowsCount: Number.isFinite(mapping.ignoredRowsCount) && mapping.ignoredRowsCount >= 0
-      ? mapping.ignoredRowsCount
-      : 0,
-    rules,
-  };
-
-  try {
-    while (JSON.stringify(payload).length > 880_000 && payload.rules.length > 100) {
-      payload.rules = payload.rules.slice(0, Math.floor(payload.rules.length * 0.8));
-    }
-  } catch {
-    payload.rules = payload.rules.slice(0, 100);
-  }
-
-  return payload;
+  return compactGeneralStockMappingChunksForCloud(mapping, panelId, ownerUid)[0]!;
 }
 
 export function rehydrateCloudGeneralStockMapping(
   data: CloudGeneralStockMappingDoc
 ): GeneralStockMappingConfig {
+  return rehydrateCloudGeneralStockMappings([data])!;
+}
+
+export function rehydrateCloudGeneralStockMappings(
+  docs: CloudGeneralStockMappingDoc[]
+): GeneralStockMappingConfig | null {
+  if (!docs || docs.length === 0) return null;
+
+  const sortedDocs = [...docs].sort((a, b) => {
+    const ai =
+      typeof a.chunkIndex === 'number'
+        ? a.chunkIndex
+        : a.id === 'current'
+          ? 0
+          : Number(a.id.replace(/^current_p/, '')) || 0;
+    const bi =
+      typeof b.chunkIndex === 'number'
+        ? b.chunkIndex
+        : b.id === 'current'
+          ? 0
+          : Number(b.id.replace(/^current_p/, '')) || 0;
+    return ai - bi;
+  });
+
+  const primary = sortedDocs[0]!;
   const rules: GeneralStockMappingRule[] = [];
-  for (const r of data.rules || []) {
-    const cat = normalizeCategoryName(r.c);
-    if (!cat) continue;
-    rules.push({
-      variation: r.v,
-      normalizedKey: r.k,
-      compactKey: r.ck,
-      category: cat,
-      rawCategory: r.rc || cat,
-    });
+
+  for (const data of sortedDocs) {
+    if (Array.isArray(data.packedRules) && data.packedRules.length > 0) {
+      for (const packed of data.packedRules) {
+        if (typeof packed !== 'string') continue;
+        const tabIdx = packed.indexOf('\t');
+        if (tabIdx <= 0) continue;
+        const variation = packed.slice(0, tabIdx);
+        const rawCat = packed.slice(tabIdx + 1);
+        const cat = normalizeCategoryName(rawCat);
+        if (!cat) continue;
+        rules.push({
+          variation,
+          normalizedKey: normalizePlainText(variation),
+          compactKey: normalizeCompactKey(variation),
+          category: cat,
+          rawCategory: rawCat || cat,
+        });
+      }
+    } else if (Array.isArray(data.rules) && data.rules.length > 0) {
+      for (const r of data.rules) {
+        const cat = normalizeCategoryName(r.c);
+        if (!cat) continue;
+        rules.push({
+          variation: r.v,
+          normalizedKey: r.k || normalizePlainText(r.v),
+          compactKey: r.ck || normalizeCompactKey(r.v),
+          category: cat,
+          rawCategory: r.rc || cat,
+        });
+      }
+    }
   }
+
+  if (rules.length === 0) return null;
+
   return {
-    id: data.id || 'current',
-    fileName: data.fileName || 'Gestão - Posições Transitórias',
-    sheetName: data.sheetName || 'ENDEREÇOS',
-    uploadedAtIso: data.uploadedAtIso || new Date().toISOString(),
+    id: primary.id || 'current',
+    fileName: primary.fileName || 'Gestão - Posições Transitórias',
+    sheetName: primary.sheetName || 'ENDEREÇOS',
+    uploadedAtIso: primary.uploadedAtIso || new Date().toISOString(),
     rules,
-    ignoredRowsCount: data.ignoredRowsCount || 0,
+    ignoredRowsCount: primary.ignoredRowsCount || 0,
   };
 }
 
@@ -1579,7 +1725,7 @@ export function rehydrateCloudGeneralStockReport(
     id: data.id,
     label: data.label,
     uploadedAtIso: data.uploadedAtIso,
-    detectedDate: data.detectedDate,
+    detectedDate: detectIsoDateFromFilename(data.fileName) || data.detectedDate,
     workbook: {
       fileName: data.fileName,
       fileSize: data.fileSize,
@@ -1628,8 +1774,16 @@ export async function loadCloudGeneralStock(
     collection(db, 'panels', safePanelId, 'generalStockReports'),
     where('isPublished', '==', true)
   );
+  const mappingsPath = `panels/${safePanelId}/generalStockMappings`;
+  const mappingsQuery = query(
+    collection(db, 'panels', safePanelId, 'generalStockMappings'),
+    where('isPublished', '==', true)
+  );
 
-  const reportDocs = await readDocsSmart(reportsQuery, reportsPath, forceServer);
+  const [reportDocs, mappingDocs] = await Promise.all([
+    readDocsSmart(reportsQuery, reportsPath, forceServer),
+    readDocsSmart(mappingsQuery, mappingsPath, forceServer).catch(() => null),
+  ]);
 
   const reports: GeneralStockFileRecord[] = [];
   reportDocs.forEach((docSnap) => {
@@ -1642,12 +1796,23 @@ export async function loadCloudGeneralStock(
   });
   const sortedReports = sortGeneralStockFilesChronologically(reports);
 
+  const rawMappings: CloudGeneralStockMappingDoc[] = [];
+  if (mappingDocs) {
+    mappingDocs.forEach((docSnap) => {
+      rawMappings.push({
+        ...(docSnap.data() as CloudGeneralStockMappingDoc),
+        id: docSnap.id,
+      });
+    });
+  }
+  const loadedMapping = rehydrateCloudGeneralStockMappings(rawMappings);
+
   return {
     exists: true,
     isPublished: Boolean(panelData.isPublished),
     ownerUid: panelData.ownerUid || null,
     reports: sortedReports,
-    mapping: null,
+    mapping: loadedMapping,
   };
 }
 
@@ -1659,21 +1824,28 @@ export function subscribeCloudGeneralStock(
   const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
   const panelPath = `panels/${safePanelId}`;
   const reportsPath = `panels/${safePanelId}/generalStockReports`;
+  const mappingsPath = `panels/${safePanelId}/generalStockMappings`;
   const panelRef = doc(db, 'panels', safePanelId);
   const reportsQuery = query(
     collection(db, 'panels', safePanelId, 'generalStockReports'),
+    where('isPublished', '==', true)
+  );
+  const mappingsQuery = query(
+    collection(db, 'panels', safePanelId, 'generalStockMappings'),
     where('isPublished', '==', true)
   );
 
   let latestPanelExists = false;
   let latestPanelData: { isPublished?: boolean; ownerUid?: string } = {};
   let latestReports: GeneralStockFileRecord[] = [];
+  let latestMapping: GeneralStockMappingConfig | null = null;
   let panelReady = false;
   let reportsReady = false;
+  let mappingsReady = false;
   let emitTimer: ReturnType<typeof setTimeout> | null = null;
 
   const scheduleEmit = () => {
-    if (!panelReady || !reportsReady) return;
+    if (!panelReady || !reportsReady || !mappingsReady) return;
     if (emitTimer) clearTimeout(emitTimer);
     emitTimer = setTimeout(() => {
       emitTimer = null;
@@ -1692,7 +1864,7 @@ export function subscribeCloudGeneralStock(
         isPublished: Boolean(latestPanelData.isPublished),
         ownerUid: latestPanelData.ownerUid || null,
         reports: latestReports,
-        mapping: null,
+        mapping: latestMapping,
       });
     }, 120);
   };
@@ -1736,10 +1908,36 @@ export function subscribeCloudGeneralStock(
     }
   );
 
+  const unsubMappings = onSnapshot(
+    mappingsQuery,
+    (snapList) => {
+      mappingsReady = true;
+      const rawMappings: CloudGeneralStockMappingDoc[] = [];
+      snapList.forEach((docSnap) => {
+        rawMappings.push({
+          ...(docSnap.data() as CloudGeneralStockMappingDoc),
+          id: docSnap.id,
+        });
+      });
+      latestMapping = rehydrateCloudGeneralStockMappings(rawMappings);
+      scheduleEmit();
+    },
+    (err) => {
+      mappingsReady = true;
+      scheduleEmit();
+      try {
+        handleFirestoreError(err, OperationType.LIST, mappingsPath);
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : new Error(String(err)));
+      }
+    }
+  );
+
   return () => {
     if (emitTimer) clearTimeout(emitTimer);
     unsubPanel();
     unsubReports();
+    unsubMappings();
   };
 }
 
@@ -1817,35 +2015,24 @@ export async function publishGeneralStockToCloud(
   existingMappingDocs.forEach((d) => existingMappingIds.add(d.id));
   const nextMappingHash = computeGeneralStockMappingHash(mapping);
 
-  if (mapping) {
-    const mapPayload = compactGeneralStockMappingForCloud(
+  if (mapping && mapping.rules.length > 0) {
+    const mapChunks = compactGeneralStockMappingChunksForCloud(
       mapping,
       safePanelId,
       safeOwnerUid
     );
-    const mapRef = doc(db, 'panels', safePanelId, 'generalStockMappings', mapPayload.id);
-    const mapPath = `${mappingsPath}/${mapPayload.id}`;
+    const keepIds = new Set(mapChunks.map((c) => c.id));
+    const allChunksExist = mapChunks.every((c) => existingMappingIds.has(c.id));
     const mappingUnchanged =
-      existingMappingIds.has(mapPayload.id) &&
+      allChunksExist &&
+      existingMappingIds.size === keepIds.size &&
       Boolean(previousMappingHash) &&
       previousMappingHash === nextMappingHash;
 
     if (!mappingUnchanged) {
-      if (existingMappingIds.has(mapPayload.id)) {
-        try {
-          await updateDoc(mapRef, {
-            fileName: mapPayload.fileName,
-            sheetName: mapPayload.sheetName,
-            uploadedAtIso: mapPayload.uploadedAtIso,
-            ignoredRowsCount: mapPayload.ignoredRowsCount,
-            isPublished: true,
-            rules: mapPayload.rules,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (error) {
-          handleFirestoreError(error, OperationType.UPDATE, mapPath);
-        }
-      } else {
+      for (const mapPayload of mapChunks) {
+        const mapRef = doc(db, 'panels', safePanelId, 'generalStockMappings', mapPayload.id);
+        const mapPath = `${mappingsPath}/${mapPayload.id}`;
         try {
           await setDoc(mapRef, {
             ...mapPayload,
@@ -1853,12 +2040,12 @@ export async function publishGeneralStockToCloud(
             updatedAt: serverTimestamp(),
           });
         } catch (error) {
-          handleFirestoreError(error, OperationType.CREATE, mapPath);
+          handleFirestoreError(error, OperationType.WRITE, mapPath);
         }
       }
     }
     for (const oldId of existingMappingIds) {
-      if (oldId !== mapPayload.id) {
+      if (!keepIds.has(oldId)) {
         try {
           await deleteDoc(doc(db, 'panels', safePanelId, 'generalStockMappings', oldId));
         } catch (error) {
@@ -2043,7 +2230,7 @@ export function buildHistoricoTotaisForSorter(
   ownerUid: string = ''
 ): HistoricoTotaisDoc {
   const analytics = extractSorterAnalytics(snapshot, { selectedSorter: 'ALL', selectedDateKeys: [] });
-  const data = snapshot.extractedDate || getTodayIsoDate();
+  const data = getSorterReportDateKey(snapshot) || getTodayIsoDate();
   const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
   const safeId = sanitizeFirestoreId(`sorter_${data}_${snapshot.id}`).slice(0, 128);
 
@@ -2105,9 +2292,10 @@ export function buildHistoricoTotaisForPicking(
   ownerUid: string = ''
 ): HistoricoTotaisDoc {
   const ext = extractTransientDataForSnapshot(snapshot);
-  const data = getSnapshotFinalDateKey(snapshot) || snapshot.extractedDate || getTodayIsoDate();
+  const reportDate = getSnapshotReportDateKey(snapshot) || snapshot.extractedDate || getTodayIsoDate();
+  const data = getSnapshotCutoffDateKey(snapshot) || reportDate;
   const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const safeId = sanitizeFirestoreId(`inventario_${data}_${snapshot.id}`).slice(0, 128);
+  const safeId = sanitizeFirestoreId(`inventario_${reportDate}_${snapshot.id}`).slice(0, 128);
 
   const records = ext?.records || [];
   let onHand = 0;
@@ -2180,9 +2368,10 @@ export function buildHistoricoTotaisForSector(
   ownerUid: string = ''
 ): HistoricoTotaisDoc {
   const ext = extractTransientDataForSnapshot(snapshot);
-  const data = getSnapshotFinalDateKey(snapshot) || snapshot.extractedDate || getTodayIsoDate();
+  const reportDate = getSnapshotReportDateKey(snapshot) || snapshot.extractedDate || getTodayIsoDate();
+  const data = getSnapshotCutoffDateKey(snapshot) || reportDate;
   const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const safeId = sanitizeFirestoreId(`${sector}_${data}_${snapshot.id}`).slice(0, 128);
+  const safeId = sanitizeFirestoreId(`${sector}_${reportDate}_${snapshot.id}`).slice(0, 128);
 
   const records = ext?.records || [];
   let onHand = 0;
@@ -2317,7 +2506,11 @@ export async function loadCloudHistoricoTotais(
       markFirestoreQuotaExceeded();
       return [];
     }
-    handleFirestoreError(error, OperationType.LIST, 'historico_totais');
+    try {
+      handleFirestoreError(error, OperationType.LIST, 'historico_totais');
+    } catch {
+      // Avoid propagating uncaught error from historico_totais read
+    }
     return [];
   }
 }
@@ -2327,6 +2520,10 @@ export function subscribeCloudHistoricoTotais(
   onUpdate: (docs: HistoricoTotaisDoc[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
+  if (isFirestoreQuotaExceeded()) {
+    onUpdate([]);
+    return () => {};
+  }
   const colRef = collection(db, 'historico_totais');
   return onSnapshot(
     colRef,
@@ -2349,8 +2546,11 @@ export function subscribeCloudHistoricoTotais(
       if (isQuotaExceededError(error)) {
         markFirestoreQuotaExceeded();
       }
-      onError?.(error);
-      handleFirestoreError(error, OperationType.GET, 'historico_totais');
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'historico_totais');
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : new Error(String(error)));
+      }
     }
   );
 }

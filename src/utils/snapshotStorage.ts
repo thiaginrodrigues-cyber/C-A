@@ -209,42 +209,64 @@ export function getCaptureLocalDateIso(isoTimestamp?: string | null): string {
   return getTodayIsoDate();
 }
 
+export function subtractDaysIso(isoDate: string, days = 1): string {
+  const match = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return isoDate;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day - days));
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function isValidCalendarParts(year: number, month: number, day: number): boolean {
+  if (year < 2015 || year > 2099 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
 /**
- * Returns the exclusive upper bound ISO date (YYYY-MM-DD) for the ongoing day of a file.
- * Always uses the latest calendar date present inside the file (`maxFileIso`) as the
- * exclusive cutoff, so only dates strictly BEFORE the file's last date are counted
- * (e.g. file ending on 01/12 counts up to 30/11; file ending on 02/12 counts up to 01/12).
+ * Returns the exclusive upper bound ISO date (YYYY-MM-DD) for the D-1 cutoff of a file.
+ * When `reportDateIso` is provided (Data do Relatório), the cutoff is ALWAYS strictly before
+ * `reportDateIso` (i.e. inclusive up to `reportDateIso - 1 dia`).
+ * Example: report 01/12/2026 -> keeps records <= 30/11/2026 (< 2026-12-01);
+ *          report 02/12/2026 -> keeps records <= 01/12/2026 (< 2026-12-02);
+ *          report 05/12/2026 -> keeps records <= 04/12/2026 (< 2026-12-05).
  */
 export function getOngoingDayCutoffIso(
   _capturedAtIso: string | null | undefined,
   calendarDateKeys: Iterable<string>,
-  options?: { isBaseline?: boolean }
+  options?: { isBaseline?: boolean; reportDateIso?: string | null }
 ): string {
   const todayIso = getTodayIsoDate();
   if (options?.isBaseline) {
     return todayIso;
   }
 
+  if (options?.reportDateIso && /^\d{4}-\d{2}-\d{2}$/.test(options.reportDateIso)) {
+    return options.reportDateIso;
+  }
+
   let maxFileIso: string | null = null;
-  let minFileIso: string | null = null;
   for (const raw of calendarDateKeys) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) continue;
     if (maxFileIso === null || raw > maxFileIso) maxFileIso = raw;
-    if (minFileIso === null || raw < minFileIso) minFileIso = raw;
   }
 
   if (!maxFileIso) {
     return todayIso;
   }
 
-  // Whenever the file has at least two distinct calendar dates, ALWAYS exclude the file's
-  // latest date so only completed days up to the day before the file's last date are counted.
-  if (minFileIso !== null && minFileIso < maxFileIso) {
-    return maxFileIso;
-  }
-
-  // Single-date file fallback: exclude if >= today, otherwise keep single historical day.
-  return maxFileIso >= todayIso ? maxFileIso : todayIso;
+  return maxFileIso;
 }
 
 export function formatIsoDatePtBr(isoDate: string): string {
@@ -262,17 +284,43 @@ export function isNovember13Text(text: string): boolean {
 export function detectIsoDateFromFilename(fileName: string): string | null {
   if (!fileName) return null;
   const base = fileName.replace(/\.[^.]+$/, '');
-  const matches = Array.from(
-    base.matchAll(/(?:^|[^\d])(\d{2})[.\-_/\s](\d{2})(?:[.\-_/\s](\d{2,4}))?(?=$|[^\d])/g)
+
+  // 1. ISO date format: YYYY-MM-DD / YYYY.MM.DD / YYYY_MM_DD
+  const isoMatches = Array.from(
+    base.matchAll(/(?:^|[^\d])(\d{4})[.\-_/\s](\d{1,2})[.\-_/\s](\d{1,2})(?=$|[^\d])/g)
   );
-  const match = matches[matches.length - 1];
-  if (!match) return null;
-  const day = Number(match[1]);
-  const month = Number(match[2]);
-  if (day < 1 || day > 31 || month < 1 || month > 12) return null;
-  let year = match[3] ? Number(match[3]) : new Date().getFullYear();
-  if (year < 100) year += 2000;
-  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  for (let i = isoMatches.length - 1; i >= 0; i--) {
+    const m = isoMatches[i];
+    if (!m) continue;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    if (isValidCalendarParts(year, month, day)) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  // 2. Brazilian date format: DD.MM, DD-MM, DD_MM, DD/MM (optional YY or YYYY), or DD MM
+  const defaultYear = new Date().getFullYear();
+  const brMatches = Array.from(
+    base.matchAll(
+      /(?:^|[^\d])(?:(\d{1,2})[.\-_/](\d{1,2})(?:[.\-_/](\d{2,4}))?|(\d{2})\s(\d{2})(?:\s(\d{2,4}))?)(?=$|[^\d])/g
+    )
+  );
+  for (let i = brMatches.length - 1; i >= 0; i--) {
+    const m = brMatches[i];
+    if (!m) continue;
+    const day = Number(m[1] ?? m[4]);
+    const month = Number(m[2] ?? m[5]);
+    const rawYear = m[3] ?? m[6];
+    let year = rawYear ? Number(rawYear) : defaultYear;
+    if (year < 100) year += 2000;
+    if (isValidCalendarParts(year, month, day)) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  return null;
 }
 
 export function isBaseline1311Snapshot(snap: SavedSnapshot): boolean {
@@ -287,14 +335,18 @@ export function isBaseline1311Snapshot(snap: SavedSnapshot): boolean {
   );
 }
 
+export function isPicking1311Baseline(snap: SavedSnapshot): boolean {
+  return snap.criteria?.positionMatchMode !== 'all_positions' && isBaseline1311Snapshot(snap);
+}
+
 export function sortSnapshotsChronologically(list: SavedSnapshot[]): SavedSnapshot[] {
   const dateCache = new Map<string, string>();
   for (const s of list) {
-    dateCache.set(s.id, getSnapshotFinalDateKey(s));
+    dateCache.set(s.id, getSnapshotReportDateKey(s));
   }
   return [...list].sort((a, b) => {
-    const aBase = isBaseline1311Snapshot(a);
-    const bBase = isBaseline1311Snapshot(b);
+    const aBase = isPicking1311Baseline(a);
+    const bBase = isPicking1311Baseline(b);
     if (aBase !== bBase) return aBase ? -1 : 1;
     const aDate = dateCache.get(a.id) || a.extractedDate;
     const bDate = dateCache.get(b.id) || b.extractedDate;
@@ -334,21 +386,7 @@ export function getBaselineCutoffDateKey(baselineSnap: SavedSnapshot | null): st
     baselineSnap.workbook.sheets[0];
 
   if (baselineSnap.criteria?.positionMatchMode === 'all_positions') {
-    if (sheet) {
-      const rawExt = extractTransientData(sheet, baselineSnap.criteria);
-      const calendarDays = rawExt.days.filter((d) => d.isCalendarDate);
-      const cutoffIso = getOngoingDayCutoffIso(
-        baselineSnap.extractedAtIso,
-        calendarDays.map((d) => d.key)
-      );
-      const completedDays = calendarDays.filter((d) => d.key < cutoffIso);
-      const targetDays = completedDays.length > 0 ? completedDays : calendarDays;
-      const lastCalendarDay = targetDays[targetDays.length - 1];
-      if (lastCalendarDay) {
-        return lastCalendarDay.key;
-      }
-    }
-    return baselineSnap.extractedDate || todayIso;
+    return subtractDaysIso(getSnapshotReportDateKey(baselineSnap), 1);
   }
 
   if (sheet) {
@@ -357,7 +395,7 @@ export function getBaselineCutoffDateKey(baselineSnap: SavedSnapshot | null): st
     if (nov13Day) return nov13Day.key;
     const calendarDays = rawExt.days.filter((d) => d.isCalendarDate);
     const lastCalendarDay = calendarDays[calendarDays.length - 1];
-    if (lastCalendarDay) {
+    if (lastCalendarDay && isBaseline1311Snapshot(baselineSnap)) {
       return `${lastCalendarDay.key.slice(0, 4)}-11-13`;
     }
   }
@@ -380,6 +418,7 @@ export function detectMaxCalendarDateFromSheet(
 ): string | null {
   if (!sheet) return null;
   if (
+    !sheet.isCloudCompact &&
     sheet.detectedMaxCalendarDate !== undefined &&
     (!excludeFromIso ||
       !sheet.detectedMaxCalendarDate ||
@@ -387,7 +426,15 @@ export function detectMaxCalendarDateFromSheet(
   ) {
     return sheet.detectedMaxCalendarDate;
   }
-  if (sheet.rows.length === 0) return null;
+  if (sheet.rows.length === 0) {
+    if (
+      sheet.detectedMaxCalendarDate &&
+      (!excludeFromIso || sheet.detectedMaxCalendarDate < excludeFromIso)
+    ) {
+      return sheet.detectedMaxCalendarDate;
+    }
+    return null;
+  }
 
   const dateIdx = colLetterToIndex(criteria.dateColLetter);
   const startRow = criteria.hasHeaderRow ? 1 : 0;
@@ -413,52 +460,87 @@ export function detectMaxCalendarDateFromSheet(
   return maxKey;
 }
 
+/**
+ * Extracts the canonical Data do Relatório (YYYY-MM-DD) for a snapshot:
+ * 1. Date detected from the file name (e.g. 01.12 -> 2026-12-01, 02.12 -> 2026-12-02, 05.12 -> 2026-12-05).
+ * 2. If the file name has no date, uses the maximum calendar date in Column S.
+ * 3. Fallback to `snap.extractedDate` or today.
+ */
+export function getSnapshotReportDateKey(
+  snap: SavedSnapshot,
+  rawMaxCalendarDate?: string | null
+): string {
+  const fromName = detectIsoDateFromFilename(snap.workbook.fileName);
+  if (fromName) return fromName;
+
+  // Keep demo/pinned 13/11 baseline anchored on 13/11 when filename has no date
+  if (
+    isPicking1311Baseline(snap) &&
+    snap.extractedDate &&
+    snap.extractedDate.endsWith('-11-13')
+  ) {
+    return snap.extractedDate;
+  }
+
+  const sheet = snap.workbook.sheets[snap.selectedSheetIndex] || snap.workbook.sheets[0];
+  const maxDateInSheet =
+    rawMaxCalendarDate ?? detectMaxCalendarDateFromSheet(sheet, snap.criteria);
+  if (maxDateInSheet) return maxDateInSheet;
+
+  if (snap.extractedDate && /^\d{4}-\d{2}-\d{2}$/.test(snap.extractedDate)) {
+    return snap.extractedDate;
+  }
+  return getTodayIsoDate();
+}
+
+/**
+ * Returns the inclusive D-1 cutoff date (Data do Relatório - 1 dia) for filtering and
+ * daily history display.
+ * - For PICKING's 13/11 baseline, returns 13/11 (anchors <= 13/11).
+ * - For all other reports, returns exactly `subtractDaysIso(reportDate, 1)`
+ *   (e.g. 01.12 -> 30/11/2026, 02.12 -> 01/12/2026, 05.12 -> 04/12/2026).
+ */
+export function getSnapshotCutoffDateKey(
+  snap: SavedSnapshot,
+  rawMaxCalendarDate?: string | null
+): string {
+  if (isPicking1311Baseline(snap)) {
+    return getBaselineCutoffDateKey(snap);
+  }
+  const reportDate = getSnapshotReportDateKey(snap, rawMaxCalendarDate);
+  return subtractDaysIso(reportDate, 1);
+}
+
+/**
+ * Alias kept for daily history & reference date pickers: returns the D-1 cutoff date
+ * displayed on each Histórico Diário row (e.g. 04/12/2026 for report 05.12.xlsx).
+ */
 export function getSnapshotFinalDateKey(
   snap: SavedSnapshot,
   rawMaxCalendarDate?: string | null
 ): string {
-  if (isBaseline1311Snapshot(snap)) {
-    return getBaselineCutoffDateKey(snap);
-  }
-  const sheet = snap.workbook.sheets[snap.selectedSheetIndex] || snap.workbook.sheets[0];
-  const fromName = detectIsoDateFromFilename(snap.workbook.fileName);
-  const todayIso = getTodayIsoDate();
-
-  // Always find the latest calendar date strictly BEFORE the file's own maximum date
-  // (e.g., file ending on 01/12 -> 30/11; file ending on 02/12 -> 01/12).
-  const maxDateInSheet =
-    rawMaxCalendarDate ?? detectMaxCalendarDateFromSheet(sheet, snap.criteria);
-  if (maxDateInSheet) {
-    const prevDateInSheet = detectMaxCalendarDateFromSheet(
-      sheet,
-      snap.criteria,
-      maxDateInSheet
-    );
-    if (prevDateInSheet) {
-      return prevDateInSheet;
-    }
-  }
-
-  return fromName || snap.extractedDate || maxDateInSheet || todayIso;
+  return getSnapshotCutoffDateKey(snap, rawMaxCalendarDate);
 }
 
-export function deduplicateSnapshotsByFinalDate(list: SavedSnapshot[]): SavedSnapshot[] {
-  if (list.length <= 1) return list;
+/**
+ * Deduplicates snapshots using the unique Data do Relatório (NOT the D-1 date) so
+ * distinct daily reports (e.g. 01.12.xlsx and 02.12.xlsx) never overwrite each other.
+ */
+export function deduplicateSnapshotsByReportDate(list: SavedSnapshot[]): SavedSnapshot[] {
+  if (list.length <= 1) return sortSnapshotsChronologically(list);
 
-  // Pick the newest snapshot (by extractedAtIso) for each unique final date key,
-  // preserving the 13/11 baseline as a single pinned origin.
   const baselineCandidates: SavedSnapshot[] = [];
-  const byDateKey = new Map<string, SavedSnapshot>();
+  const byReportDateKey = new Map<string, SavedSnapshot>();
 
   for (const snap of list) {
-    if (isBaseline1311Snapshot(snap)) {
+    if (isPicking1311Baseline(snap)) {
       baselineCandidates.push(snap);
       continue;
     }
-    const finalKey = getSnapshotFinalDateKey(snap);
-    const existing = byDateKey.get(finalKey);
+    const reportKey = getSnapshotReportDateKey(snap);
+    const existing = byReportDateKey.get(reportKey);
     if (!existing || snap.extractedAtIso.localeCompare(existing.extractedAtIso) >= 0) {
-      byDateKey.set(finalKey, snap);
+      byReportDateKey.set(reportKey, snap);
     }
   }
 
@@ -467,9 +549,71 @@ export function deduplicateSnapshotsByFinalDate(list: SavedSnapshot[]): SavedSna
     baselineCandidates.sort((a, b) => b.extractedAtIso.localeCompare(a.extractedAtIso))[0] ||
     null;
 
-  const uniquePost = Array.from(byDateKey.values());
+  const uniquePost = Array.from(byReportDateKey.values());
   const combined = chosenBaseline ? [chosenBaseline, ...uniquePost] : uniquePost;
   return sortSnapshotsChronologically(combined);
+}
+
+export function deduplicateSnapshotsByFinalDate(list: SavedSnapshot[]): SavedSnapshot[] {
+  return deduplicateSnapshotsByReportDate(list);
+}
+
+export function getSorterReportDateKey(snap: SorterSavedSnapshot): string {
+  const fromName = detectIsoDateFromFilename(snap.workbook?.fileName || '');
+  if (fromName) return fromName;
+  if (snap.maxFileTimestampMs && Number.isFinite(snap.maxFileTimestampMs)) {
+    return formatLocalDateIso(snap.maxFileTimestampMs);
+  }
+  if (snap.extractedDate && /^\d{4}-\d{2}-\d{2}$/.test(snap.extractedDate)) {
+    return snap.extractedDate;
+  }
+  return getTodayIsoDate();
+}
+
+export function deduplicateSorterSnapshotsByReportDate(
+  list: SorterSavedSnapshot[]
+): SorterSavedSnapshot[] {
+  const byReportDate = new Map<string, SorterSavedSnapshot>();
+  for (const snap of list) {
+    const key = getSorterReportDateKey(snap);
+    const existing = byReportDate.get(key);
+    if (!existing || snap.extractedAtIso.localeCompare(existing.extractedAtIso) >= 0) {
+      byReportDate.set(key, snap);
+    }
+  }
+  return Array.from(byReportDate.values()).sort((a, b) => {
+    const ka = getSorterReportDateKey(a);
+    const kb = getSorterReportDateKey(b);
+    const d = ka.localeCompare(kb);
+    if (d !== 0) return d;
+    return a.extractedAtIso.localeCompare(b.extractedAtIso);
+  });
+}
+
+export function getGeneralStockReportDateKey(record: GeneralStockFileRecord): string {
+  const fromName = detectIsoDateFromFilename(record.workbook?.fileName || '');
+  if (fromName) return fromName;
+  if (record.detectedDate && /^\d{4}-\d{2}-\d{2}$/.test(record.detectedDate)) {
+    return record.detectedDate;
+  }
+  if (record.uploadedAtIso && /^\d{4}-\d{2}-\d{2}/.test(record.uploadedAtIso)) {
+    return record.uploadedAtIso.slice(0, 10);
+  }
+  return getTodayIsoDate();
+}
+
+export function deduplicateGeneralStockFilesByReportDate(
+  list: GeneralStockFileRecord[]
+): GeneralStockFileRecord[] {
+  const byReportDate = new Map<string, GeneralStockFileRecord>();
+  for (const rec of list) {
+    const key = getGeneralStockReportDateKey(rec);
+    const existing = byReportDate.get(key);
+    if (!existing || (rec.uploadedAtIso || '').localeCompare(existing.uploadedAtIso || '') >= 0) {
+      byReportDate.set(key, rec);
+    }
+  }
+  return sortGeneralStockFilesChronologically(Array.from(byReportDate.values()));
 }
 
 const SORTER_FGH_DB_NAME = 'transitolog_sorter_fgh_snapshots_db';
@@ -603,14 +747,8 @@ export function sortGeneralStockFilesChronologically(
   return [...list].sort((a, b) => {
     const aIso = a.uploadedAtIso || '';
     const bIso = b.uploadedAtIso || '';
-    const aDate =
-      a.detectedDate ||
-      detectIsoDateFromFilename(a.workbook?.fileName || '') ||
-      aIso.slice(0, 10);
-    const bDate =
-      b.detectedDate ||
-      detectIsoDateFromFilename(b.workbook?.fileName || '') ||
-      bIso.slice(0, 10);
+    const aDate = getGeneralStockReportDateKey(a);
+    const bDate = getGeneralStockReportDateKey(b);
     const dateCmp = aDate.localeCompare(bDate);
     if (dateCmp !== 0) return dateCmp;
     return aIso.localeCompare(bIso);

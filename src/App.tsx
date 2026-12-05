@@ -4,7 +4,6 @@ import {
   Boxes,
   Check,
   ChevronDown,
-  CloudUpload,
   Download,
   FileSpreadsheet,
   Filter,
@@ -16,6 +15,7 @@ import {
   Link2,
   Loader2,
   Lock,
+  LogOut,
   MapPin,
   Menu,
   PackageCheck,
@@ -30,7 +30,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
-import { onAuthStateChanged, signInWithPopup, type User } from 'firebase/auth';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   auth,
   FIRESTORE_QUOTA_UPGRADE_URL,
@@ -85,6 +85,7 @@ import {
   clearCloudGeneralStockReports,
   clearCloudPanelSnapshots,
   clearCloudSorterSnapshots,
+  compactSnapshotForCloud,
   computeGeneralStockMappingHash,
   computeGeneralStockReportHash,
   computePickingSnapshotHash,
@@ -103,7 +104,9 @@ import {
   publishGeneralStockToCloud,
   publishSnapshotsToCloud,
   publishSorterSnapshotsToCloud,
+  rehydrateCloudSnapshot,
   sanitizeFirestoreId,
+  saveCompactSnapshotToCloud,
   saveHistoricoTotaisToCloud,
   subscribeCloudGeneralStock,
   subscribeCloudHistoricoTotais,
@@ -122,6 +125,7 @@ import {
   extractGeneralStockReportAnalytics,
   extractMappingFromWorkbook,
   findBestGeneralStockReportSheetIndex,
+  reprocessGeneralStockReportWithMapping,
 } from './utils/generalStockEngine';
 import {
   exportGeneralStockMappingToExcel,
@@ -133,7 +137,10 @@ import {
   clearAllGeneralStockFiles,
   clearAllSnapshots,
   clearAllSorterSnapshots,
+  deduplicateGeneralStockFilesByReportDate,
   deduplicateSnapshotsByFinalDate,
+  deduplicateSnapshotsByReportDate,
+  deduplicateSorterSnapshotsByReportDate,
   deleteGeneralStockFileById,
   deleteSnapshotById,
   deleteSorterSnapshotById,
@@ -142,10 +149,14 @@ import {
   findBaselineSnapshot,
   formatIsoDatePtBr,
   formatLocalDateIso,
-  getSnapshotFinalDateKey,
+  getGeneralStockReportDateKey,
+  getSnapshotCutoffDateKey,
+  getSnapshotReportDateKey,
+  getSorterReportDateKey,
   getTodayIsoDate,
   isBaseline1311Snapshot,
   isNovember13Text,
+  isPicking1311Baseline,
   loadAllGeneralStockFiles,
   loadAllSnapshots,
   loadAllSorterSnapshots,
@@ -156,6 +167,7 @@ import {
   saveSorterSnapshot,
   sortGeneralStockFilesChronologically,
   sortSnapshotsChronologically,
+  subtractDaysIso,
 } from './utils/snapshotStorage';
 
 type ModuleTab = 'estoque_geral' | 'inventario' | 'sorter' | 'recebimento' | 'expedicao';
@@ -665,6 +677,8 @@ function AppContent() {
   const [generalStockFiles, setGeneralStockFiles] = useState<GeneralStockFileRecord[]>([]);
   const [generalStockMapping, setGeneralStockMapping] =
     useState<GeneralStockMappingConfig | null>(null);
+  const generalStockMappingRef = useRef<GeneralStockMappingConfig | null>(null);
+  generalStockMappingRef.current = generalStockMapping;
   const [generalCloudHashes, setGeneralCloudHashes] = useState<Map<string, string>>(
     () => new Map()
   );
@@ -793,12 +807,44 @@ function AppContent() {
     }
   };
 
+  const resolvePreferredGeneralMapping = (
+    localMap: GeneralStockMappingConfig | null,
+    cloudMap: GeneralStockMappingConfig | null,
+    preferCloud = false
+  ): GeneralStockMappingConfig | null => {
+    const validLocal = localMap && localMap.rules.length > 0 ? localMap : null;
+    const validCloud = cloudMap && cloudMap.rules.length > 0 ? cloudMap : null;
+    if (preferCloud) {
+      return validCloud || validLocal;
+    }
+    if (validCloud && !validLocal) return validCloud;
+    if (validLocal && !validCloud) return validLocal;
+    if (validCloud && validLocal) {
+      const localTs = validLocal.uploadedAtIso || '';
+      const cloudTs = validCloud.uploadedAtIso || '';
+      if (cloudTs > localTs) return validCloud;
+      if (cloudTs === localTs && validCloud.rules.length > validLocal.rules.length) {
+        return validCloud;
+      }
+      return validLocal;
+    }
+    return null;
+  };
+
   const applyCloudGeneralResult = (
     generalCloudResult: Awaited<ReturnType<typeof loadCloudGeneralStock>> | null
   ) => {
     const syncedHashes = new Map<string, string>();
     const list = generalCloudResult?.reports || [];
-    const cloudMapping = generalCloudResult?.mapping || null;
+    const cloudMapping =
+      generalCloudResult?.mapping && generalCloudResult.mapping.rules.length > 0
+        ? generalCloudResult.mapping
+        : null;
+    const effectiveMapping = resolvePreferredGeneralMapping(
+      generalStockMappingRef.current,
+      cloudMapping,
+      isSharedLinkMode
+    );
     for (const r of list) {
       syncedHashes.set(
         sanitizeFirestoreId(r.id),
@@ -815,12 +861,20 @@ function AppContent() {
     if (generalCloudResult?.ownerUid) {
       setGeneralCloudOwnerUid(generalCloudResult.ownerUid);
     }
-    setGeneralStockMapping(cloudMapping);
-    setGeneralStockFiles(list);
-    const latest = list[list.length - 1];
+    generalStockMappingRef.current = effectiveMapping;
+    setGeneralStockMapping(effectiveMapping);
+    if (!isSharedLinkMode && effectiveMapping && effectiveMapping === cloudMapping) {
+      void saveGeneralStockMapping(effectiveMapping);
+    }
+    const resolvedList =
+      effectiveMapping && effectiveMapping.rules.length > 0
+        ? list.map((r) => reprocessGeneralStockReportWithMapping(r, effectiveMapping))
+        : list;
+    setGeneralStockFiles(resolvedList);
+    const latest = resolvedList[resolvedList.length - 1];
     if (latest) {
       setActiveGeneralStockId((prev) =>
-        list.some((f) => f.id === prev) ? prev : latest.id
+        resolvedList.some((f) => f.id === prev) ? prev : latest.id
       );
     } else {
       setActiveGeneralStockId('');
@@ -1066,11 +1120,9 @@ function AppContent() {
         }
       }
 
-      const mergedSorter = Array.from(mergedSorterMap.values()).sort((a, b) => {
-        const d = a.extractedDate.localeCompare(b.extractedDate);
-        if (d !== 0) return d;
-        return a.extractedAtIso.localeCompare(b.extractedAtIso);
-      });
+      const mergedSorter = deduplicateSorterSnapshotsByReportDate(
+        Array.from(mergedSorterMap.values())
+      );
 
       setSorterCloudHashes(syncedSorterHashes);
       setHasSorterCloudPanel(
@@ -1085,13 +1137,30 @@ function AppContent() {
       }
 
       // ESTOQUE GERAL merge
-      const effectiveGeneralMapping = isSharedLinkMode
-        ? generalCloudResult?.mapping || null
-        : localGeneralMapping || generalCloudResult?.mapping || null;
+      const cloudGeneralMapping =
+        generalCloudResult?.mapping && generalCloudResult.mapping.rules.length > 0
+          ? generalCloudResult.mapping
+          : null;
+      const validLocalGeneralMapping =
+        localGeneralMapping && localGeneralMapping.rules.length > 0
+          ? localGeneralMapping
+          : null;
+      const effectiveGeneralMapping = resolvePreferredGeneralMapping(
+        validLocalGeneralMapping,
+        cloudGeneralMapping,
+        isSharedLinkMode
+      );
+
+      if (
+        !isSharedLinkMode &&
+        effectiveGeneralMapping &&
+        effectiveGeneralMapping === cloudGeneralMapping
+      ) {
+        void saveGeneralStockMapping(effectiveGeneralMapping);
+      }
 
       const mergedGeneralMap = new Map<string, GeneralStockFileRecord>();
       const syncedGeneralHashes = new Map<string, string>();
-      const cloudGeneralMapping = generalCloudResult?.mapping || null;
 
       if (generalCloudResult?.reports) {
         for (const cr of generalCloudResult.reports) {
@@ -1110,9 +1179,15 @@ function AppContent() {
         }
       }
 
-      const mergedGeneral = sortGeneralStockFilesChronologically(
+      const dedupedGeneral = deduplicateGeneralStockFilesByReportDate(
         Array.from(mergedGeneralMap.values())
       );
+      const mergedGeneral =
+        effectiveGeneralMapping && effectiveGeneralMapping.rules.length > 0
+          ? dedupedGeneral.map((r) =>
+              reprocessGeneralStockReportWithMapping(r, effectiveGeneralMapping)
+            )
+          : dedupedGeneral;
 
       setGeneralCloudHashes(syncedGeneralHashes);
       setGeneralCloudMappingHash(
@@ -1125,6 +1200,7 @@ function AppContent() {
         )
       );
       setGeneralCloudOwnerUid(generalCloudResult?.ownerUid || null);
+      generalStockMappingRef.current = effectiveGeneralMapping;
       setGeneralStockMapping(effectiveGeneralMapping);
       setGeneralStockFiles(mergedGeneral);
       const latestGeneral = mergedGeneral[mergedGeneral.length - 1];
@@ -1325,10 +1401,13 @@ function AppContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isSharedLinkMode, panelId, cloudQuotaExceeded]);
 
+  const isDemoId = (id: string) => id.includes('-demo-');
+
   const needsCloudPublish = useMemo(() => {
-    if (snapshots.length === 0) return false;
-    if (snapshots.length !== cloudSnapshotHashes.size) return true;
-    return snapshots.some((s) => {
+    const realSnapshots = snapshots.filter((s) => !isDemoId(s.id));
+    if (realSnapshots.length === 0) return false;
+    if (realSnapshots.length !== cloudSnapshotHashes.size) return true;
+    return realSnapshots.some((s) => {
       const sid = sanitizeFirestoreId(s.id);
       const cloudHash = cloudSnapshotHashes.get(sid);
       if (!cloudHash) return true;
@@ -1337,9 +1416,10 @@ function AppContent() {
   }, [snapshots, cloudSnapshotHashes]);
 
   const needsSorterCloudPublish = useMemo(() => {
-    if (sorterSnapshots.length === 0) return false;
-    if (sorterSnapshots.length !== sorterCloudHashes.size) return true;
-    return sorterSnapshots.some((s) => {
+    const realSorter = sorterSnapshots.filter((s) => !isDemoId(s.id));
+    if (realSorter.length === 0) return false;
+    if (realSorter.length !== sorterCloudHashes.size) return true;
+    return realSorter.some((s) => {
       const sid = sanitizeFirestoreId(s.id);
       const cloudHash = sorterCloudHashes.get(sid);
       if (!cloudHash) return true;
@@ -1348,13 +1428,14 @@ function AppContent() {
   }, [sorterSnapshots, sorterCloudHashes]);
 
   const needsGeneralCloudPublish = useMemo(() => {
-    if (generalStockFiles.length === 0 && !generalStockMapping) return false;
+    const realGeneral = generalStockFiles.filter((r) => !isDemoId(r.id));
+    if (realGeneral.length === 0 && !generalStockMapping) return false;
     const localMapHash = generalStockMapping
       ? computeGeneralStockMappingHash(generalStockMapping)
       : '';
     if (localMapHash !== generalCloudMappingHash) return true;
-    if (generalStockFiles.length !== generalCloudHashes.size) return true;
-    return generalStockFiles.some((r) => {
+    if (realGeneral.length !== generalCloudHashes.size) return true;
+    return realGeneral.some((r) => {
       const rid = sanitizeFirestoreId(r.id);
       const cloudHash = generalCloudHashes.get(rid);
       if (!cloudHash) return true;
@@ -1368,9 +1449,10 @@ function AppContent() {
   ]);
 
   const needsRecCloudPublish = useMemo(() => {
-    if (recSnapshots.length === 0) return false;
-    if (recSnapshots.length !== recCloudHashes.size) return true;
-    return recSnapshots.some((s) => {
+    const realRec = recSnapshots.filter((s) => !isDemoId(s.id));
+    if (realRec.length === 0) return false;
+    if (realRec.length !== recCloudHashes.size) return true;
+    return realRec.some((s) => {
       const sid = sanitizeFirestoreId(s.id);
       const cloudHash = recCloudHashes.get(sid);
       if (!cloudHash) return true;
@@ -1379,9 +1461,10 @@ function AppContent() {
   }, [recSnapshots, recCloudHashes]);
 
   const needsExpCloudPublish = useMemo(() => {
-    if (expSnapshots.length === 0) return false;
-    if (expSnapshots.length !== expCloudHashes.size) return true;
-    return expSnapshots.some((s) => {
+    const realExp = expSnapshots.filter((s) => !isDemoId(s.id));
+    if (realExp.length === 0) return false;
+    if (realExp.length !== expCloudHashes.size) return true;
+    return realExp.some((s) => {
       const sid = sanitizeFirestoreId(s.id);
       const cloudHash = expCloudHashes.get(sid);
       if (!cloudHash) return true;
@@ -1389,11 +1472,11 @@ function AppContent() {
     });
   }, [expSnapshots, expCloudHashes]);
 
-  // Real-time live updates for shared link viewers (only for the currently active tab to preserve Firestore quota)
+  // Real-time live updates (only for the currently active tab to preserve Firestore quota)
   useEffect(() => {
     if (!storageReady || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
     if (activeModuleTab !== 'inventario') return;
-    if (!isSharedLinkMode && (currentUser?.emailVerified || needsCloudPublish)) return;
+    if (!isSharedLinkMode && (needsCloudPublish || isSyncingCloud)) return;
 
     const unsub = subscribeCloudPanelSnapshots(
       panelId,
@@ -1416,15 +1499,15 @@ function AppContent() {
     storageReady,
     activeModuleTab,
     cloudQuotaExceeded,
-    currentUser?.emailVerified,
     needsCloudPublish,
+    isSyncingCloud,
   ]);
 
-  // Real-time live updates for shared link viewers (SORTER)
+  // Real-time live updates (SORTER)
   useEffect(() => {
     if (!storageReady || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
     if (activeModuleTab !== 'sorter') return;
-    if (!isSharedLinkMode && (currentUser?.emailVerified || needsSorterCloudPublish)) return;
+    if (!isSharedLinkMode && (needsSorterCloudPublish || isSyncingSorterCloud)) return;
 
     const unsub = subscribeCloudSorterSnapshots(
       panelId,
@@ -1447,15 +1530,15 @@ function AppContent() {
     storageReady,
     activeModuleTab,
     cloudQuotaExceeded,
-    currentUser?.emailVerified,
     needsSorterCloudPublish,
+    isSyncingSorterCloud,
   ]);
 
-  // Real-time live updates for shared link viewers (ESTOQUE GERAL)
+  // Real-time live updates (ESTOQUE GERAL)
   useEffect(() => {
     if (!storageReady || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
     if (activeModuleTab !== 'estoque_geral') return;
-    if (!isSharedLinkMode && (currentUser?.emailVerified || needsGeneralCloudPublish)) return;
+    if (!isSharedLinkMode && (needsGeneralCloudPublish || isSyncingGeneralCloud)) return;
 
     const unsub = subscribeCloudGeneralStock(
       panelId,
@@ -1478,15 +1561,15 @@ function AppContent() {
     storageReady,
     activeModuleTab,
     cloudQuotaExceeded,
-    currentUser?.emailVerified,
     needsGeneralCloudPublish,
+    isSyncingGeneralCloud,
   ]);
 
-  // Real-time live updates for shared link viewers (RECEBIMENTO)
+  // Real-time live updates (RECEBIMENTO)
   useEffect(() => {
     if (!storageReady || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
     if (activeModuleTab !== 'recebimento') return;
-    if (!isSharedLinkMode && (currentUser?.emailVerified || needsRecCloudPublish)) return;
+    if (!isSharedLinkMode && (needsRecCloudPublish || isSyncingRecCloud)) return;
 
     const unsub = subscribeCloudPanelSnapshots(
       getSectorCloudPanelId(panelId, 'recebimento'),
@@ -1509,15 +1592,15 @@ function AppContent() {
     storageReady,
     activeModuleTab,
     cloudQuotaExceeded,
-    currentUser?.emailVerified,
     needsRecCloudPublish,
+    isSyncingRecCloud,
   ]);
 
-  // Real-time live updates for shared link viewers (EXPEDIÇÃO)
+  // Real-time live updates (EXPEDIÇÃO)
   useEffect(() => {
     if (!storageReady || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
     if (activeModuleTab !== 'expedicao') return;
-    if (!isSharedLinkMode && (currentUser?.emailVerified || needsExpCloudPublish)) return;
+    if (!isSharedLinkMode && (needsExpCloudPublish || isSyncingExpCloud)) return;
 
     const unsub = subscribeCloudPanelSnapshots(
       getSectorCloudPanelId(panelId, 'expedicao'),
@@ -1540,8 +1623,8 @@ function AppContent() {
     storageReady,
     activeModuleTab,
     cloudQuotaExceeded,
-    currentUser?.emailVerified,
     needsExpCloudPublish,
+    isSyncingExpCloud,
   ]);
 
   // Real-time live updates for historico_totais collection across all 5 tabs
@@ -1591,51 +1674,24 @@ function AppContent() {
     [expSnapshots]
   );
 
-  const isOwnerOrAdmin = useMemo(() => {
-    if (!currentUser) return false;
-    return true;
-  }, [currentUser]);
+  const getEffectiveOwnerUid = (preferredOwnerUid?: string | null): string =>
+    auth.currentUser?.uid ||
+    preferredOwnerUid ||
+    cloudPanelOwnerUid ||
+    sorterCloudOwnerUid ||
+    generalCloudOwnerUid ||
+    recCloudOwnerUid ||
+    expCloudOwnerUid ||
+    'panel_admin';
 
-  const canManageFiles = useMemo(() => {
-    if (isSharedLinkMode) return false;
-    if (isOwnerOrAdmin) return true;
-    if (
-      !hasCloudPanel &&
-      !hasSorterCloudPanel &&
-      !hasGeneralCloudPanel &&
-      !hasRecCloudPanel &&
-      !hasExpCloudPanel
-    )
-      return true;
-    if (
-      needsCloudPublish ||
-      needsSorterCloudPublish ||
-      needsGeneralCloudPublish ||
-      needsRecCloudPublish ||
-      needsExpCloudPublish
-    )
-      return true;
-    return false;
-  }, [
-    isSharedLinkMode,
-    isOwnerOrAdmin,
-    hasCloudPanel,
-    hasSorterCloudPanel,
-    hasGeneralCloudPanel,
-    hasRecCloudPanel,
-    hasExpCloudPanel,
-    needsCloudPublish,
-    needsSorterCloudPublish,
-    needsGeneralCloudPublish,
-    needsRecCloudPublish,
-    needsExpCloudPublish,
-  ]);
+  const canManageFiles = !isSharedLinkMode;
 
   const syncSnapshotsToCloud = async (
     listToPublish: SavedSnapshot[],
-    user: User
+    ownerUid: string = getEffectiveOwnerUid(cloudPanelOwnerUid)
   ): Promise<boolean> => {
-    if (listToPublish.length === 0) return true;
+    const realList = listToPublish.filter((s) => !isDemoId(s.id));
+    if (realList.length === 0) return true;
     if (isFirestoreQuotaExceeded()) {
       markQuotaStateIfNeeded(new Error('Quota limit exceeded'));
       return false;
@@ -1644,7 +1700,7 @@ function AppContent() {
     setCloudError(null);
     try {
       const sorted = sortSnapshotsChronologically(
-        deduplicateSnapshotsByFinalDate(listToPublish)
+        deduplicateSnapshotsByFinalDate(realList)
       );
       const baseline = findBaselineSnapshot(sorted) || sorted[0];
       const latest = sorted[sorted.length - 1];
@@ -1652,7 +1708,7 @@ function AppContent() {
       const { publishedHashesMap, orderedDateLabels } = await publishSnapshotsToCloud(
         panelId,
         sorted,
-        user.uid,
+        ownerUid,
         baseline.id,
         latest.id,
         cloudSnapshotHashes
@@ -1661,17 +1717,11 @@ function AppContent() {
       cloudBootstrapOkRef.current.picking = true;
       setCloudSnapshotHashes(publishedHashesMap);
       setHasCloudPanel(true);
-      setCloudPanelOwnerUid((prev) => prev || user.uid);
+      setCloudPanelOwnerUid((prev) => prev || ownerUid);
       return true;
     } catch (err) {
       if (markQuotaStateIfNeeded(err)) return false;
-      const msg =
-        err instanceof Error ? err.message : 'Falha ao publicar painel na nuvem.';
-      setCloudError(
-        msg.includes('permission') || msg.includes('PERMISSION_DENIED')
-          ? 'Sem permissão para publicar neste painel. Entre com a conta Google proprietária.'
-          : 'Não foi possível sincronizar o painel na nuvem agora.'
-      );
+      setCloudError('Não foi possível sincronizar o painel na nuvem agora.');
       return false;
     } finally {
       setIsSyncingCloud(false);
@@ -1680,9 +1730,10 @@ function AppContent() {
 
   const syncSorterSnapshotsToCloud = async (
     listToPublish: SorterSavedSnapshot[],
-    user: User
+    ownerUid: string = getEffectiveOwnerUid(sorterCloudOwnerUid)
   ): Promise<boolean> => {
-    if (listToPublish.length === 0) return true;
+    const realList = listToPublish.filter((s) => !isDemoId(s.id));
+    if (realList.length === 0) return true;
     if (isFirestoreQuotaExceeded()) {
       markQuotaStateIfNeeded(new Error('Quota limit exceeded'));
       return false;
@@ -1692,24 +1743,18 @@ function AppContent() {
     try {
       const publishedHashesMap = await publishSorterSnapshotsToCloud(
         panelId,
-        listToPublish,
-        user.uid,
+        realList,
+        ownerUid,
         sorterCloudHashes
       );
       cloudBootstrapOkRef.current.sorter = true;
       setSorterCloudHashes(publishedHashesMap);
       setHasSorterCloudPanel(true);
-      setSorterCloudOwnerUid((prev) => prev || user.uid);
+      setSorterCloudOwnerUid((prev) => prev || ownerUid);
       return true;
     } catch (err) {
       if (markQuotaStateIfNeeded(err)) return false;
-      const msg =
-        err instanceof Error ? err.message : 'Falha ao publicar painel Sorter na nuvem.';
-      setCloudError(
-        msg.includes('permission') || msg.includes('PERMISSION_DENIED')
-          ? 'Sem permissão para publicar neste painel. Entre com a conta Google proprietária.'
-          : 'Não foi possível sincronizar o painel Sorter na nuvem agora.'
-      );
+      setCloudError('Não foi possível sincronizar o painel Sorter na nuvem agora.');
       return false;
     } finally {
       setIsSyncingSorterCloud(false);
@@ -1719,9 +1764,10 @@ function AppContent() {
   const syncGeneralStockToCloud = async (
     listToPublish: GeneralStockFileRecord[],
     mappingToPublish: GeneralStockMappingConfig | null,
-    user: User
+    ownerUid: string = getEffectiveOwnerUid(generalCloudOwnerUid)
   ): Promise<boolean> => {
-    if (listToPublish.length === 0 && !mappingToPublish) return true;
+    const realList = listToPublish.filter((r) => !isDemoId(r.id));
+    if (realList.length === 0 && !mappingToPublish) return true;
     if (isFirestoreQuotaExceeded()) {
       markQuotaStateIfNeeded(new Error('Quota limit exceeded'));
       return false;
@@ -1731,9 +1777,9 @@ function AppContent() {
     try {
       const { reportHashes, mappingHash } = await publishGeneralStockToCloud(
         panelId,
-        listToPublish,
+        realList,
         mappingToPublish,
-        user.uid,
+        ownerUid,
         generalCloudHashes,
         generalCloudMappingHash
       );
@@ -1741,33 +1787,27 @@ function AppContent() {
       setGeneralCloudHashes(reportHashes);
       setGeneralCloudMappingHash(mappingToPublish ? mappingHash : '');
       setHasGeneralCloudPanel(true);
-      setGeneralCloudOwnerUid((prev) => prev || user.uid);
+      setGeneralCloudOwnerUid((prev) => prev || ownerUid);
       return true;
     } catch (err) {
       if (markQuotaStateIfNeeded(err)) return false;
-      const msg =
-        err instanceof Error ? err.message : 'Falha ao publicar Estoque Geral na nuvem.';
-      setCloudError(
-        msg.includes('permission') || msg.includes('PERMISSION_DENIED')
-          ? 'Sem permissão para publicar neste painel. Entre com a conta Google proprietária.'
-          : 'Não foi possível sincronizar o Estoque Geral na nuvem agora.'
-      );
+      setCloudError('Não foi possível sincronizar o Estoque Geral na nuvem agora.');
       return false;
     } finally {
       setIsSyncingGeneralCloud(false);
     }
   };
 
-  // Auto-sync any locally stored or newly uploaded PICKING snapshots whenever the owner is signed in
+  // Auto-sync any locally stored or newly uploaded PICKING snapshots directly
   useEffect(() => {
     if (isSharedLinkMode || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
     if (!storageReady || !cloudBootstrapOkRef.current.picking) return;
-    if (!currentUser) return;
     if (!needsCloudPublish || isSyncingCloud) return;
-    const attemptKey = `${currentUser.uid}::${snapshotSyncSignature}`;
+    const ownerUid = getEffectiveOwnerUid(cloudPanelOwnerUid);
+    const attemptKey = `${ownerUid}::${snapshotSyncSignature}`;
     if (lastAutoSyncKeyRef.current === attemptKey) return;
     lastAutoSyncKeyRef.current = attemptKey;
-    void syncSnapshotsToCloud(snapshots, currentUser);
+    void syncSnapshotsToCloud(snapshots, ownerUid);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isSharedLinkMode,
@@ -1778,16 +1818,16 @@ function AppContent() {
     snapshotSyncSignature,
   ]);
 
-  // Auto-sync any locally stored or newly uploaded SORTER snapshots whenever the owner is signed in
+  // Auto-sync any locally stored or newly uploaded SORTER snapshots directly
   useEffect(() => {
     if (isSharedLinkMode || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
     if (!storageReady || !cloudBootstrapOkRef.current.sorter) return;
-    if (!currentUser) return;
     if (!needsSorterCloudPublish || isSyncingSorterCloud) return;
-    const attemptKey = `${currentUser.uid}::${sorterSyncSignature}`;
+    const ownerUid = getEffectiveOwnerUid(sorterCloudOwnerUid);
+    const attemptKey = `${ownerUid}::${sorterSyncSignature}`;
     if (lastAutoSorterSyncKeyRef.current === attemptKey) return;
     lastAutoSorterSyncKeyRef.current = attemptKey;
-    void syncSorterSnapshotsToCloud(sorterSnapshots, currentUser);
+    void syncSorterSnapshotsToCloud(sorterSnapshots, ownerUid);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isSharedLinkMode,
@@ -1798,16 +1838,16 @@ function AppContent() {
     sorterSyncSignature,
   ]);
 
-  // Auto-sync any locally stored or newly uploaded ESTOQUE GERAL files/mapping whenever the owner is signed in
+  // Auto-sync any locally stored or newly uploaded ESTOQUE GERAL files/mapping directly
   useEffect(() => {
     if (isSharedLinkMode || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
     if (!storageReady || !cloudBootstrapOkRef.current.general) return;
-    if (!currentUser) return;
     if (!needsGeneralCloudPublish || isSyncingGeneralCloud) return;
-    const attemptKey = `${currentUser.uid}::${generalSyncSignature}`;
+    const ownerUid = getEffectiveOwnerUid(generalCloudOwnerUid);
+    const attemptKey = `${ownerUid}::${generalSyncSignature}`;
     if (lastAutoGeneralSyncKeyRef.current === attemptKey) return;
     lastAutoGeneralSyncKeyRef.current = attemptKey;
-    void syncGeneralStockToCloud(generalStockFiles, generalStockMapping, currentUser);
+    void syncGeneralStockToCloud(generalStockFiles, generalStockMapping, ownerUid);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isSharedLinkMode,
@@ -1821,9 +1861,12 @@ function AppContent() {
   const syncSectorSnapshotsToCloud = async (
     sector: 'recebimento' | 'expedicao',
     listToPublish: SavedSnapshot[],
-    user: User
+    ownerUid: string = getEffectiveOwnerUid(
+      sector === 'recebimento' ? recCloudOwnerUid : expCloudOwnerUid
+    )
   ): Promise<boolean> => {
-    if (listToPublish.length === 0) return true;
+    const realList = listToPublish.filter((s) => !isDemoId(s.id));
+    if (realList.length === 0) return true;
     if (isFirestoreQuotaExceeded()) {
       markQuotaStateIfNeeded(new Error('Quota limit exceeded'));
       return false;
@@ -1834,7 +1877,7 @@ function AppContent() {
     setCloudError(null);
     try {
       const sorted = sortSnapshotsChronologically(
-        deduplicateSnapshotsByFinalDate(listToPublish)
+        deduplicateSnapshotsByFinalDate(realList)
       );
       const baseline = findBaselineSnapshot(sorted) || sorted[0];
       const latest = sorted[sorted.length - 1];
@@ -1842,7 +1885,7 @@ function AppContent() {
       const { publishedHashesMap } = await publishSnapshotsToCloud(
         getSectorCloudPanelId(panelId, sector),
         sorted,
-        user.uid,
+        ownerUid,
         baseline.id,
         latest.id,
         prevHashes
@@ -1851,39 +1894,33 @@ function AppContent() {
         cloudBootstrapOkRef.current.rec = true;
         setRecCloudHashes(publishedHashesMap);
         setHasRecCloudPanel(true);
-        setRecCloudOwnerUid((prev) => prev || user.uid);
+        setRecCloudOwnerUid((prev) => prev || ownerUid);
       } else {
         cloudBootstrapOkRef.current.exp = true;
         setExpCloudHashes(publishedHashesMap);
         setHasExpCloudPanel(true);
-        setExpCloudOwnerUid((prev) => prev || user.uid);
+        setExpCloudOwnerUid((prev) => prev || ownerUid);
       }
       return true;
     } catch (err) {
       if (markQuotaStateIfNeeded(err)) return false;
-      const msg =
-        err instanceof Error ? err.message : 'Falha ao publicar setor na nuvem.';
-      setCloudError(
-        msg.includes('permission') || msg.includes('PERMISSION_DENIED')
-          ? 'Sem permissão para publicar neste painel. Entre com a conta Google proprietária.'
-          : 'Não foi possível sincronizar este setor na nuvem agora.'
-      );
+      setCloudError('Não foi possível sincronizar este setor na nuvem agora.');
       return false;
     } finally {
       setSyncing(false);
     }
   };
 
-  // Auto-sync RECEBIMENTO whenever the owner is signed in
+  // Auto-sync RECEBIMENTO directly
   useEffect(() => {
     if (isSharedLinkMode || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
     if (!storageReady || !cloudBootstrapOkRef.current.rec) return;
-    if (!currentUser) return;
     if (!needsRecCloudPublish || isSyncingRecCloud) return;
-    const attemptKey = `${currentUser.uid}::${recSyncSignature}`;
+    const ownerUid = getEffectiveOwnerUid(recCloudOwnerUid);
+    const attemptKey = `${ownerUid}::${recSyncSignature}`;
     if (lastAutoRecSyncKeyRef.current === attemptKey) return;
     lastAutoRecSyncKeyRef.current = attemptKey;
-    void syncSectorSnapshotsToCloud('recebimento', recSnapshots, currentUser);
+    void syncSectorSnapshotsToCloud('recebimento', recSnapshots, ownerUid);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isSharedLinkMode,
@@ -1894,16 +1931,16 @@ function AppContent() {
     recSyncSignature,
   ]);
 
-  // Auto-sync EXPEDIÇÃO whenever the owner is signed in
+  // Auto-sync EXPEDIÇÃO directly
   useEffect(() => {
     if (isSharedLinkMode || cloudQuotaExceeded || isFirestoreQuotaExceeded()) return;
     if (!storageReady || !cloudBootstrapOkRef.current.exp) return;
-    if (!currentUser) return;
     if (!needsExpCloudPublish || isSyncingExpCloud) return;
-    const attemptKey = `${currentUser.uid}::${expSyncSignature}`;
+    const ownerUid = getEffectiveOwnerUid(expCloudOwnerUid);
+    const attemptKey = `${ownerUid}::${expSyncSignature}`;
     if (lastAutoExpSyncKeyRef.current === attemptKey) return;
     lastAutoExpSyncKeyRef.current = attemptKey;
-    void syncSectorSnapshotsToCloud('expedicao', expSnapshots, currentUser);
+    void syncSectorSnapshotsToCloud('expedicao', expSnapshots, ownerUid);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isSharedLinkMode,
@@ -2102,36 +2139,39 @@ function AppContent() {
   }, [historicoTotaisList]);
 
   const pickingHistorySnapshots = useMemo(() => {
+    if (snapshots.length > 0) return snapshots;
     const docs = historicoTotaisList.filter((d) => d.nomeAba === 'PICKING');
-    if (docs.length === 0) return snapshots;
+    if (docs.length === 0) return [];
     const list = deduplicateSnapshotsByFinalDate(
       sortSnapshotsChronologically(
         docs.map((d) => historicoTotaisToSavedSnapshot(d, 'picking'))
       )
     );
-    return list.length > 0 ? list : snapshots;
+    return list;
   }, [historicoTotaisList, snapshots]);
 
   const recHistorySnapshots = useMemo(() => {
+    if (recSnapshots.length > 0) return recSnapshots;
     const docs = historicoTotaisList.filter((d) => d.nomeAba === 'RECEBIMENTO');
-    if (docs.length === 0) return recSnapshots;
+    if (docs.length === 0) return [];
     const list = deduplicateSnapshotsByFinalDate(
       sortSnapshotsChronologically(
         docs.map((d) => historicoTotaisToSavedSnapshot(d, 'recebimento'))
       )
     );
-    return list.length > 0 ? list : recSnapshots;
+    return list;
   }, [historicoTotaisList, recSnapshots]);
 
   const expHistorySnapshots = useMemo(() => {
+    if (expSnapshots.length > 0) return expSnapshots;
     const docs = historicoTotaisList.filter((d) => d.nomeAba === 'EXPEDIÇÃO');
-    if (docs.length === 0) return expSnapshots;
+    if (docs.length === 0) return [];
     const list = deduplicateSnapshotsByFinalDate(
       sortSnapshotsChronologically(
         docs.map((d) => historicoTotaisToSavedSnapshot(d, 'expedicao'))
       )
     );
-    return list.length > 0 ? list : expSnapshots;
+    return list;
   }, [historicoTotaisList, expSnapshots]);
 
   const addAndPersistSnapshotsBatch = async (
@@ -2160,8 +2200,8 @@ function AppContent() {
       };
       const detectedDate =
         customDate ||
-        detectMaxCalendarDateFromSheet(sheet, snapCriteria) ||
         detectIsoDateFromFilename(wb.fileName) ||
+        detectMaxCalendarDateFromSheet(sheet, snapCriteria) ||
         getTodayIsoDate();
       const id = `snap-${baseTimestamp + i}-${Math.random().toString(36).slice(2, 7)}`;
       const baseName = wb.fileName.replace(/\.[^.]+$/, '');
@@ -2173,7 +2213,8 @@ function AppContent() {
           detectedDate.endsWith('-11-13'));
       if (is1311) hasExistingBaseline = true;
 
-      const newSnap: SavedSnapshot = {
+      // Agrupa saldos e chaves mínimas em memória no navegador por data da Coluna S
+      const rawSnap: SavedSnapshot = {
         id,
         label,
         extractedDate: detectedDate,
@@ -2184,26 +2225,34 @@ function AppContent() {
         isBaseline: is1311 ? true : undefined,
       };
 
+      const ownerUid = getEffectiveOwnerUid(cloudPanelOwnerUid);
+      const compactPayload = compactSnapshotForCloud(
+        rawSnap,
+        panelId,
+        ownerUid
+      );
+      // Reconstitui em memória sem linhas brutas de Excel para IndexedDB e navegação leve
+      const newSnap: SavedSnapshot = {
+        ...rehydrateCloudSnapshot(compactPayload),
+        extractedDate: detectedDate,
+        isBaseline: is1311 ? true : undefined,
+      };
+
       await saveSnapshot(newSnap, 'picking');
       createdSnapshots.push(newSnap);
 
+      // Salva apenas 1 único documento JSON compactado por upload no Firestore (1 gravação por arquivo)
       try {
-        const summaryDoc = buildHistoricoTotaisForPicking(
-          newSnap,
-          panelId,
-          auth.currentUser?.uid || 'anonymous'
-        );
-        await saveHistoricoTotaisToCloud(summaryDoc);
-        setHistoricoTotaisList((prev) => [
-          ...prev.filter((d) => d.id !== summaryDoc.id),
-          summaryDoc,
-        ]);
+        await saveCompactSnapshotToCloud(newSnap, panelId, ownerUid);
       } catch (err) {
-        console.warn('Falha ao gravar resumo consolidado em historico_totais para Picking:', err);
+        console.warn('Falha ao gravar snapshot compactado no Firestore:', err);
       }
     }
 
-    const nextList = deduplicateSnapshotsByFinalDate([...snapshots, ...createdSnapshots]);
+    const nextList = deduplicateSnapshotsByReportDate([
+      ...snapshots.filter((s) => !isDemoId(s.id)),
+      ...createdSnapshots,
+    ]);
     const keptIds = new Set(nextList.map((s) => s.id));
     for (const oldSnap of snapshots) {
       if (!keptIds.has(oldSnap.id)) {
@@ -2219,11 +2268,9 @@ function AppContent() {
     const totalSaved = nextList.length;
     const baseline = findBaselineSnapshot(nextList) || nextList[0];
     const latest = nextList[nextList.length - 1];
-    const activeUser = auth.currentUser;
-    if (activeUser?.emailVerified) {
-      const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
-      lastAutoSyncKeyRef.current = `${activeUser.uid}::${sig}`;
-    }
+    const ownerUid = getEffectiveOwnerUid(cloudPanelOwnerUid);
+    const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+    lastAutoSyncKeyRef.current = `${ownerUid}::${sig}`;
 
     setSnapshots(nextList);
     if (baseline && latest) {
@@ -2237,38 +2284,30 @@ function AppContent() {
     }
 
     const uniqueDates = Array.from(
-      new Set(createdSnapshots.map((s) => formatIsoDatePtBr(s.extractedDate)))
+      new Set(createdSnapshots.map((s) => formatIsoDatePtBr(getSnapshotReportDateKey(s))))
     ).join(', ');
 
     const firstCreated = createdSnapshots[0];
     const summaryPrefix =
       createdSnapshots.length === 1 && firstCreated
-        ? `Arquivo "${firstCreated.workbook.fileName}" lido em PICKING (Data limite ${formatIsoDatePtBr(
-            firstCreated.extractedDate
-          )})`
-        : `${createdSnapshots.length} arquivos lidos em PICKING (Datas limite: ${uniqueDates})`;
+        ? `Arquivo "${firstCreated.workbook.fileName}" lido em PICKING (Relatório ${formatIsoDatePtBr(
+            getSnapshotReportDateKey(firstCreated)
+          )} · Corte D-1: até ${formatIsoDatePtBr(getSnapshotCutoffDateKey(firstCreated))})`
+        : `${createdSnapshots.length} arquivos lidos em PICKING (Datas do Relatório: ${uniqueDates})`;
 
-    if (activeUser?.emailVerified) {
-      const ok = await syncSnapshotsToCloud(nextList, activeUser);
-      if (!ok) {
-        lastAutoSyncKeyRef.current = '';
-      }
-      setUploadNotice(
-        ok
-          ? `${summaryPrefix} e sincronizados ao vivo (${totalSaved} ${
-              totalSaved === 1 ? 'extração ativa' : 'extrações ativas'
-            }). O link compartilhado já foi atualizado automaticamente.`
-          : `${summaryPrefix} e gravados localmente (${totalSaved} ${
-              totalSaved === 1 ? 'extração salva' : 'extrações salvas'
-            }).`
-      );
-    } else {
-      setUploadNotice(
-        `${summaryPrefix} e gravados localmente (${totalSaved} ${
-          totalSaved === 1 ? 'extração salva' : 'extrações salvas'
-        }).`
-      );
+    const ok = await syncSnapshotsToCloud(nextList, ownerUid);
+    if (!ok) {
+      lastAutoSyncKeyRef.current = '';
     }
+    setUploadNotice(
+      ok
+        ? `${summaryPrefix} e sincronizados ao vivo (${totalSaved} ${
+            totalSaved === 1 ? 'extração ativa' : 'extrações ativas'
+          }). O link compartilhado já foi atualizado automaticamente.`
+        : `${summaryPrefix} e gravados localmente (${totalSaved} ${
+            totalSaved === 1 ? 'extração salva' : 'extrações salvas'
+          }).`
+    );
   };
 
   const addAndPersistSorterSnapshotsBatch = async (
@@ -2289,8 +2328,8 @@ function AppContent() {
       if (!item) continue;
       const { wb, sheetIdx, criteria: detectedCriteria, maxFileTimestampMs } = item;
       const detectedDate =
-        (maxFileTimestampMs ? formatLocalDateIso(maxFileTimestampMs) : null) ||
         detectIsoDateFromFilename(wb.fileName) ||
+        (maxFileTimestampMs ? formatLocalDateIso(maxFileTimestampMs) : null) ||
         getTodayIsoDate();
       const id = `sorter-${baseTimestamp + i}-${Math.random().toString(36).slice(2, 7)}`;
       const baseName = wb.fileName.replace(/\.[^.]+$/, '');
@@ -2314,7 +2353,7 @@ function AppContent() {
         const summaryDoc = buildHistoricoTotaisForSorter(
           newSnap,
           panelId,
-          auth.currentUser?.uid || 'anonymous'
+          getEffectiveOwnerUid(sorterCloudOwnerUid)
         );
         await saveHistoricoTotaisToCloud(summaryDoc);
         setHistoricoTotaisList((prev) => [
@@ -2326,31 +2365,27 @@ function AppContent() {
       }
     }
 
-    // Replace existing entry with same fileName + extractedDate so re-uploads don't duplicate
-    const replacedKeys = new Set(
-      createdSnapshots.map((c) => `${c.workbook.fileName}__${c.extractedDate}`)
-    );
-    const keptExisting = sorterSnapshots.filter((old) => {
-      const key = `${old.workbook.fileName}__${old.extractedDate}`;
-      if (replacedKeys.has(key)) {
+    // Indexa de forma única pela Data do Relatório (não pelo corte D-1)
+    const nextList = deduplicateSorterSnapshotsByReportDate([
+      ...sorterSnapshots.filter((s) => !isDemoId(s.id)),
+      ...createdSnapshots,
+    ]);
+    const keptIds = new Set(nextList.map((s) => s.id));
+    for (const old of sorterSnapshots) {
+      if (!keptIds.has(old.id)) {
         void deleteSorterSnapshotById(old.id);
-        return false;
       }
-      return true;
-    });
-
-    const nextList = [...keptExisting, ...createdSnapshots].sort((a, b) => {
-      const d = a.extractedDate.localeCompare(b.extractedDate);
-      if (d !== 0) return d;
-      return a.extractedAtIso.localeCompare(b.extractedAtIso);
-    });
+    }
+    for (const created of createdSnapshots) {
+      if (!keptIds.has(created.id)) {
+        void deleteSorterSnapshotById(created.id);
+      }
+    }
 
     const latest = createdSnapshots[createdSnapshots.length - 1] || nextList[nextList.length - 1];
-    const activeUser = auth.currentUser;
-    if (activeUser?.emailVerified) {
-      const sig = nextList.map((s) => computeSorterSnapshotHash(s)).join('|');
-      lastAutoSorterSyncKeyRef.current = `${activeUser.uid}::${sig}`;
-    }
+    const ownerUid = getEffectiveOwnerUid(sorterCloudOwnerUid);
+    const sig = nextList.map((s) => computeSorterSnapshotHash(s)).join('|');
+    lastAutoSorterSyncKeyRef.current = `${ownerUid}::${sig}`;
 
     setSorterSnapshots(nextList);
     if (latest) {
@@ -2366,19 +2401,15 @@ function AppContent() {
         ? `Arquivo "${firstCreated.workbook.fileName}" lido em SORTER (Colunas F, G e H)`
         : `${createdSnapshots.length} arquivos lidos em SORTER (Colunas F, G e H)`;
 
-    if (activeUser?.emailVerified) {
-      const ok = await syncSorterSnapshotsToCloud(nextList, activeUser);
-      if (!ok) {
-        lastAutoSorterSyncKeyRef.current = '';
-      }
-      setUploadNotice(
-        ok
-          ? `${summaryPrefix} e sincronizado ao vivo! O mesmo link compartilhado já foi atualizado.`
-          : `${summaryPrefix} e gravado localmente.`
-      );
-    } else {
-      setUploadNotice(`${summaryPrefix} e gravado localmente.`);
+    const ok = await syncSorterSnapshotsToCloud(nextList, ownerUid);
+    if (!ok) {
+      lastAutoSorterSyncKeyRef.current = '';
     }
+    setUploadNotice(
+      ok
+        ? `${summaryPrefix} e sincronizado ao vivo! O mesmo link compartilhado já foi atualizado.`
+        : `${summaryPrefix} e gravado localmente.`
+    );
   };
 
   const addAndPersistGeneralStockFilesBatch = async (
@@ -2388,6 +2419,9 @@ function AppContent() {
   ) => {
     if (items.length === 0) return;
 
+    const effectiveMapping =
+      mappingOverride ?? generalStockMappingRef.current ?? generalStockMapping;
+    const ownerUid = getEffectiveOwnerUid(generalCloudOwnerUid);
     const createdRecords: GeneralStockFileRecord[] = [];
     const baseTimestamp = Date.now();
 
@@ -2397,7 +2431,14 @@ function AppContent() {
       const { wb, sheetIdx } = item;
       const id = `geral-${baseTimestamp + i}-${Math.random().toString(36).slice(2, 7)}`;
       const baseName = wb.fileName.replace(/\.[^.]+$/, '');
-      const detectedDate = detectIsoDateFromFilename(wb.fileName) || getTodayIsoDate();
+      const targetSheet = wb.sheets[sheetIdx] || wb.sheets[0];
+      const detectedDate =
+        detectIsoDateFromFilename(wb.fileName) ||
+        detectMaxCalendarDateFromSheet(targetSheet, {
+          ...DEFAULT_CRITERIA,
+          hasHeaderRow: targetSheet ? targetSheet.hasDetectedHeader : true,
+        }) ||
+        getTodayIsoDate();
       const record: GeneralStockFileRecord = {
         id,
         label: baseName,
@@ -2410,12 +2451,11 @@ function AppContent() {
       createdRecords.push(record);
 
       try {
-        const effectiveMap = mappingOverride ?? generalStockMapping;
         const summaryDoc = buildHistoricoTotaisForGeneralStock(
           record,
-          effectiveMap,
+          effectiveMapping,
           panelId,
-          auth.currentUser?.uid || 'anonymous'
+          ownerUid
         );
         await saveHistoricoTotaisToCloud(summaryDoc);
         setHistoricoTotaisList((prev) => [
@@ -2427,34 +2467,58 @@ function AppContent() {
       }
     }
 
-    const replacedNames = new Set(createdRecords.map((r) => r.workbook.fileName));
-    const replacedDates = new Set(
-      createdRecords.map((r) => r.detectedDate).filter((d): d is string => Boolean(d))
-    );
-    const keptExisting = generalStockFiles.filter((old) => {
-      if (
-        replacedNames.has(old.workbook.fileName) ||
-        (old.detectedDate && replacedDates.has(old.detectedDate))
-      ) {
-        void deleteGeneralStockFileById(old.id);
-        return false;
-      }
-      return true;
-    });
+    const existingNonDemo = generalStockFiles.filter((r) => !isDemoId(r.id));
+    const preparedExisting =
+      mappingOverride && mappingOverride.rules.length > 0
+        ? existingNonDemo.map((r) =>
+            reprocessGeneralStockReportWithMapping(r, mappingOverride)
+          )
+        : existingNonDemo;
 
-    const nextList = sortGeneralStockFilesChronologically([
-      ...keptExisting,
+    const nextList = deduplicateGeneralStockFilesByReportDate([
+      ...preparedExisting,
       ...createdRecords,
     ]);
-    const latest = nextList[nextList.length - 1];
-    const effectiveMapping = mappingOverride ?? generalStockMapping;
-    const activeUser = auth.currentUser;
-    if (activeUser?.emailVerified) {
-      const sig = `${computeGeneralStockMappingHash(effectiveMapping)}::${nextList
-        .map((r) => computeGeneralStockReportHash(r, effectiveMapping))
-        .join('|')}`;
-      lastAutoGeneralSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+    const keptIds = new Set(nextList.map((r) => r.id));
+    const createdIds = new Set(createdRecords.map((r) => r.id));
+
+    if (mappingOverride && mappingOverride.rules.length > 0) {
+      for (const existingRec of nextList) {
+        if (createdIds.has(existingRec.id)) continue;
+        await saveGeneralStockFile(existingRec);
+        try {
+          const summaryDoc = buildHistoricoTotaisForGeneralStock(
+            existingRec,
+            mappingOverride,
+            panelId,
+            ownerUid
+          );
+          await saveHistoricoTotaisToCloud(summaryDoc);
+          setHistoricoTotaisList((prev) => [
+            ...prev.filter((d) => d.id !== summaryDoc.id),
+            summaryDoc,
+          ]);
+        } catch (err) {
+          console.warn('Falha ao atualizar historico_totais ao reprocessar Estoque Geral:', err);
+        }
+      }
     }
+
+    for (const old of generalStockFiles) {
+      if (!keptIds.has(old.id)) {
+        void deleteGeneralStockFileById(old.id);
+      }
+    }
+    for (const created of createdRecords) {
+      if (!keptIds.has(created.id)) {
+        void deleteGeneralStockFileById(created.id);
+      }
+    }
+    const latest = nextList[nextList.length - 1];
+    const sig = `${computeGeneralStockMappingHash(effectiveMapping)}::${nextList
+      .map((r) => computeGeneralStockReportHash(r, effectiveMapping))
+      .join('|')}`;
+    lastAutoGeneralSyncKeyRef.current = `${ownerUid}::${sig}`;
 
     setGeneralStockFiles(nextList);
     if (latest) {
@@ -2467,19 +2531,15 @@ function AppContent() {
         : `${createdRecords.length} relatórios processados em ESTOQUE GERAL.`;
     const baseNotice = mappingNoticePrefix ? `${mappingNoticePrefix} · ${reportMsg}` : reportMsg;
 
-    if (activeUser?.emailVerified) {
-      const ok = await syncGeneralStockToCloud(nextList, effectiveMapping, activeUser);
-      if (!ok) {
-        lastAutoGeneralSyncKeyRef.current = '';
-      }
-      setUploadNotice(
-        ok
-          ? `${baseNotice} Sincronizado ao vivo! O link compartilhado já foi atualizado.`
-          : baseNotice
-      );
-    } else {
-      setUploadNotice(baseNotice);
+    const ok = await syncGeneralStockToCloud(nextList, effectiveMapping, ownerUid);
+    if (!ok) {
+      lastAutoGeneralSyncKeyRef.current = '';
     }
+    setUploadNotice(
+      ok
+        ? `${baseNotice} Sincronizado ao vivo! O link compartilhado já foi atualizado.`
+        : baseNotice
+    );
   };
 
   const addAndPersistSectorSnapshotsBatch = async (
@@ -2497,8 +2557,8 @@ function AppContent() {
     const prepared = items.map((item, i) => {
       const sheet = item.wb.sheets[item.sheetIdx];
       const detectedDate =
-        detectMaxCalendarDateFromSheet(sheet, item.criteria) ||
         detectIsoDateFromFilename(item.wb.fileName) ||
+        detectMaxCalendarDateFromSheet(sheet, item.criteria) ||
         getTodayIsoDate();
       return { ...item, detectedDate, idx: i };
     });
@@ -2525,7 +2585,8 @@ function AppContent() {
         .slice(2, 7)}`;
       const baseName = wb.fileName.replace(/\.[^.]+$/, '');
       const label = `${baseName} (${formatIsoDatePtBr(detectedDate)})`;
-      const newSnap: SavedSnapshot = {
+      const isBaseSector = !hasExistingBaseline && i === earliestIdx;
+      const rawSnap: SavedSnapshot = {
         id,
         label,
         extractedDate: detectedDate,
@@ -2533,30 +2594,34 @@ function AppContent() {
         workbook: wb,
         selectedSheetIndex: sheetIdx,
         criteria: snapCriteria,
-        isBaseline: !hasExistingBaseline && i === earliestIdx ? true : undefined,
+        isBaseline: isBaseSector ? true : undefined,
+      };
+      const sectorPanelId = getSectorCloudPanelId(panelId, sector);
+      const ownerUid = getEffectiveOwnerUid(
+        sector === 'recebimento' ? recCloudOwnerUid : expCloudOwnerUid
+      );
+      const compactPayload = compactSnapshotForCloud(
+        rawSnap,
+        sectorPanelId,
+        ownerUid
+      );
+      const newSnap: SavedSnapshot = {
+        ...rehydrateCloudSnapshot(compactPayload),
+        extractedDate: detectedDate,
+        isBaseline: isBaseSector ? true : undefined,
       };
       await saveSnapshot(newSnap, sector);
       createdSnapshots.push(newSnap);
 
       try {
-        const summaryDoc = buildHistoricoTotaisForSector(
-          sector,
-          newSnap,
-          panelId,
-          auth.currentUser?.uid || 'anonymous'
-        );
-        await saveHistoricoTotaisToCloud(summaryDoc);
-        setHistoricoTotaisList((prev) => [
-          ...prev.filter((d) => d.id !== summaryDoc.id),
-          summaryDoc,
-        ]);
+        await saveCompactSnapshotToCloud(newSnap, sectorPanelId, ownerUid);
       } catch (err) {
-        console.warn(`Falha ao gravar resumo consolidado em historico_totais para ${sectorLabel}:`, err);
+        console.warn(`Falha ao gravar snapshot compactado no Firestore para ${sectorLabel}:`, err);
       }
     }
 
-    const nextList = deduplicateSnapshotsByFinalDate([
-      ...existingList,
+    const nextList = deduplicateSnapshotsByReportDate([
+      ...existingList.filter((s) => !isDemoId(s.id)),
       ...createdSnapshots,
     ]);
     const keptIds = new Set(nextList.map((s) => s.id));
@@ -2573,12 +2638,12 @@ function AppContent() {
 
     const baseline = findBaselineSnapshot(nextList) || nextList[0];
     const latest = nextList[nextList.length - 1];
-    const activeUser = auth.currentUser;
+    const ownerUid = getEffectiveOwnerUid(
+      sector === 'recebimento' ? recCloudOwnerUid : expCloudOwnerUid
+    );
     const syncRef = sector === 'recebimento' ? lastAutoRecSyncKeyRef : lastAutoExpSyncKeyRef;
-    if (activeUser?.emailVerified) {
-      const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
-      syncRef.current = `${activeUser.uid}::${sig}`;
-    }
+    const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+    syncRef.current = `${ownerUid}::${sig}`;
 
     if (sector === 'recebimento') {
       setRecSnapshots(nextList);
@@ -2599,29 +2664,25 @@ function AppContent() {
     }
 
     const uniqueDates = Array.from(
-      new Set(createdSnapshots.map((s) => formatIsoDatePtBr(s.extractedDate)))
+      new Set(createdSnapshots.map((s) => formatIsoDatePtBr(getSnapshotReportDateKey(s))))
     ).join(', ');
     const firstCreated = createdSnapshots[0];
     const summaryPrefix =
       createdSnapshots.length === 1 && firstCreated
-        ? `Arquivo "${firstCreated.workbook.fileName}" lido em ${sectorLabel} (Data ${formatIsoDatePtBr(
-            firstCreated.extractedDate
-          )})`
-        : `${createdSnapshots.length} arquivos lidos em ${sectorLabel} (Datas: ${uniqueDates})`;
+        ? `Arquivo "${firstCreated.workbook.fileName}" lido em ${sectorLabel} (Relatório ${formatIsoDatePtBr(
+            getSnapshotReportDateKey(firstCreated)
+          )} · Corte D-1: até ${formatIsoDatePtBr(getSnapshotCutoffDateKey(firstCreated))})`
+        : `${createdSnapshots.length} arquivos lidos em ${sectorLabel} (Datas do Relatório: ${uniqueDates})`;
 
-    if (activeUser?.emailVerified) {
-      const ok = await syncSectorSnapshotsToCloud(sector, nextList, activeUser);
-      if (!ok) syncRef.current = '';
-      setUploadNotice(
-        ok
-          ? `${summaryPrefix} e sincronizados ao vivo (${nextList.length} ${
-              nextList.length === 1 ? 'extração' : 'extrações'
-            }). O link compartilhado já foi atualizado.`
-          : `${summaryPrefix} e gravados localmente.`
-      );
-    } else {
-      setUploadNotice(`${summaryPrefix} e gravados localmente.`);
-    }
+    const ok = await syncSectorSnapshotsToCloud(sector, nextList, ownerUid);
+    if (!ok) syncRef.current = '';
+    setUploadNotice(
+      ok
+        ? `${summaryPrefix} e sincronizados ao vivo (${nextList.length} ${
+            nextList.length === 1 ? 'extração' : 'extrações'
+          }). O link compartilhado já foi atualizado.`
+        : `${summaryPrefix} e gravados localmente.`
+    );
   };
 
   // Stage selected files in confirmation lock modal before parsing into any tab
@@ -2696,6 +2757,7 @@ function AppContent() {
               );
             }
             await saveGeneralStockMapping(mappingCfg);
+            generalStockMappingRef.current = mappingCfg;
             setGeneralStockMapping(mappingCfg);
             lastMappingCfg = mappingCfg;
           } else {
@@ -2708,7 +2770,7 @@ function AppContent() {
         }
 
         const mappingNotice = lastMappingCfg
-          ? `De/Para "${lastMappingCfg.fileName}" (aba "${lastMappingCfg.sheetName}") atualizado (${lastMappingCfg.rules.length} posições)`
+          ? `De/Para "${lastMappingCfg.fileName}" (aba "${lastMappingCfg.sheetName}") atualizado (${lastMappingCfg.rules.length.toLocaleString('pt-BR')} posições)`
           : undefined;
 
         if (parsedReportItems.length > 0) {
@@ -2716,26 +2778,67 @@ function AppContent() {
           await addAndPersistGeneralStockFilesBatch(
             parsedReportItems,
             mappingNotice,
-            lastMappingCfg ?? generalStockMapping
+            lastMappingCfg ?? generalStockMappingRef.current ?? generalStockMapping
           );
         } else if (mappingNotice) {
-          const activeUser = auth.currentUser;
-          const nextMap = lastMappingCfg ?? generalStockMapping;
-          if (activeUser?.emailVerified && nextMap) {
-            const sig = `${computeGeneralStockMappingHash(nextMap)}::${generalStockFiles
+          const ownerUid = getEffectiveOwnerUid(generalCloudOwnerUid);
+          const nextMap = lastMappingCfg ?? generalStockMappingRef.current ?? generalStockMapping;
+          if (nextMap) {
+            const reprocessedFiles = generalStockFiles.map((r) =>
+              reprocessGeneralStockReportWithMapping(r, nextMap)
+            );
+            if (reprocessedFiles.length > 0) {
+              setLoadingStatus(
+                `Reprocessando ${reprocessedFiles.length} ${
+                  reprocessedFiles.length === 1 ? 'relatório' : 'relatórios'
+                } de estoque com o novo De/Para...`
+              );
+              setGeneralStockFiles(reprocessedFiles);
+              for (const rec of reprocessedFiles) {
+                if (isDemoId(rec.id)) continue;
+                await saveGeneralStockFile(rec);
+                try {
+                  const summaryDoc = buildHistoricoTotaisForGeneralStock(
+                    rec,
+                    nextMap,
+                    panelId,
+                    ownerUid
+                  );
+                  await saveHistoricoTotaisToCloud(summaryDoc);
+                  setHistoricoTotaisList((prev) => [
+                    ...prev.filter((d) => d.id !== summaryDoc.id),
+                    summaryDoc,
+                  ]);
+                } catch (err) {
+                  console.warn(
+                    'Falha ao atualizar historico_totais após reprocessar De/Para:',
+                    err
+                  );
+                }
+              }
+            }
+            const sig = `${computeGeneralStockMappingHash(nextMap)}::${reprocessedFiles
               .map((r) => computeGeneralStockReportHash(r, nextMap))
               .join('|')}`;
-            lastAutoGeneralSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+            lastAutoGeneralSyncKeyRef.current = `${ownerUid}::${sig}`;
             const ok = await syncGeneralStockToCloud(
-              generalStockFiles,
+              reprocessedFiles,
               nextMap,
-              activeUser
+              ownerUid
             );
             if (!ok) lastAutoGeneralSyncKeyRef.current = '';
+            const reprocessSuffix =
+              reprocessedFiles.length > 0
+                ? ` · ${reprocessedFiles.length} ${
+                    reprocessedFiles.length === 1
+                      ? 'relatório de estoque reprocessado'
+                      : 'relatórios de estoque reprocessados'
+                  } na hora`
+                : '';
             setUploadNotice(
               ok
-                ? `${mappingNotice}. Sincronizado ao vivo no link compartilhado.`
-                : `${mappingNotice}.`
+                ? `${mappingNotice}${reprocessSuffix}. Sincronizado ao vivo no link compartilhado.`
+                : `${mappingNotice}${reprocessSuffix}.`
             );
           } else {
             setUploadNotice(`${mappingNotice}.`);
@@ -2955,17 +3058,13 @@ function AppContent() {
     if (!activeSnapshot) return;
     const updated = updater(activeSnapshot);
     const nextList = snapshots.map((s) => (s.id === updated.id ? updated : s));
-    const activeUser = auth.currentUser;
-    if (activeUser?.emailVerified) {
-      const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
-      lastAutoSyncKeyRef.current = `${activeUser.uid}::${sig}`;
-    }
+    const ownerUid = getEffectiveOwnerUid(cloudPanelOwnerUid);
+    const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+    lastAutoSyncKeyRef.current = `${ownerUid}::${sig}`;
     setSnapshots(nextList);
     await saveSnapshot(updated, 'picking');
-    if (activeUser?.emailVerified) {
-      const ok = await syncSnapshotsToCloud(nextList, activeUser);
-      if (!ok) lastAutoSyncKeyRef.current = '';
-    }
+    const ok = await syncSnapshotsToCloud(nextList, ownerUid);
+    if (!ok) lastAutoSyncKeyRef.current = '';
   };
 
   const updateActiveSorterSnapshot = async (
@@ -2974,17 +3073,13 @@ function AppContent() {
     if (!activeSorterSnapshot) return;
     const updated = updater(activeSorterSnapshot);
     const nextList = sorterSnapshots.map((s) => (s.id === updated.id ? updated : s));
-    const activeUser = auth.currentUser;
-    if (activeUser?.emailVerified) {
-      const sig = nextList.map((s) => computeSorterSnapshotHash(s)).join('|');
-      lastAutoSorterSyncKeyRef.current = `${activeUser.uid}::${sig}`;
-    }
+    const ownerUid = getEffectiveOwnerUid(sorterCloudOwnerUid);
+    const sig = nextList.map((s) => computeSorterSnapshotHash(s)).join('|');
+    lastAutoSorterSyncKeyRef.current = `${ownerUid}::${sig}`;
     setSorterSnapshots(nextList);
     await saveSorterSnapshot(updated);
-    if (activeUser?.emailVerified) {
-      const ok = await syncSorterSnapshotsToCloud(nextList, activeUser);
-      if (!ok) lastAutoSorterSyncKeyRef.current = '';
-    }
+    const ok = await syncSorterSnapshotsToCloud(nextList, ownerUid);
+    if (!ok) lastAutoSorterSyncKeyRef.current = '';
   };
 
   const handleDeleteSnapshot = async (snapshotId: string) => {
@@ -2994,21 +3089,19 @@ function AppContent() {
     const nextList = deduplicateSnapshotsByFinalDate(
       snapshots.filter((s) => s.id !== snapshotId)
     );
-    const activeUser = auth.currentUser;
-    if (activeUser?.emailVerified) {
-      if (nextList.length === 0) {
-        try {
-          await clearCloudPanelSnapshots(panelId);
-          setHasCloudPanel(false);
-        } catch (err) {
-          console.warn('Erro ao limpar painel na nuvem:', err);
-        }
-        lastAutoSyncKeyRef.current = '';
-        setCloudSnapshotHashes(new Map());
-      } else {
-        const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
-        lastAutoSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+    const ownerUid = getEffectiveOwnerUid(cloudPanelOwnerUid);
+    if (nextList.length === 0) {
+      try {
+        await clearCloudPanelSnapshots(panelId);
+        setHasCloudPanel(false);
+      } catch (err) {
+        console.warn('Erro ao limpar painel na nuvem:', err);
       }
+      lastAutoSyncKeyRef.current = '';
+      setCloudSnapshotHashes(new Map());
+    } else {
+      const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+      lastAutoSyncKeyRef.current = `${ownerUid}::${sig}`;
     }
 
     setSnapshots(nextList);
@@ -3030,10 +3123,8 @@ function AppContent() {
       );
     }
 
-    if (activeUser?.emailVerified) {
-      const ok = await syncSnapshotsToCloud(nextList, activeUser);
-      if (!ok) lastAutoSyncKeyRef.current = '';
-    }
+    const ok = await syncSnapshotsToCloud(nextList, ownerUid);
+    if (!ok) lastAutoSyncKeyRef.current = '';
   };
 
   const handleDeleteSorterSnapshot = async (snapshotId: string) => {
@@ -3041,21 +3132,19 @@ function AppContent() {
     void deleteHistoricoTotaisFromCloud(snapshotId);
     setHistoricoTotaisList((prev) => prev.filter((d) => d.id !== snapshotId));
     const nextList = sorterSnapshots.filter((s) => s.id !== snapshotId);
-    const activeUser = auth.currentUser;
-    if (activeUser?.emailVerified) {
-      if (nextList.length === 0) {
-        try {
-          await clearCloudSorterSnapshots(panelId);
-          setHasSorterCloudPanel(false);
-        } catch (err) {
-          console.warn('Erro ao limpar painel Sorter na nuvem:', err);
-        }
-        lastAutoSorterSyncKeyRef.current = '';
-        setSorterCloudHashes(new Map());
-      } else {
-        const sig = nextList.map((s) => computeSorterSnapshotHash(s)).join('|');
-        lastAutoSorterSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+    const ownerUid = getEffectiveOwnerUid(sorterCloudOwnerUid);
+    if (nextList.length === 0) {
+      try {
+        await clearCloudSorterSnapshots(panelId);
+        setHasSorterCloudPanel(false);
+      } catch (err) {
+        console.warn('Erro ao limpar painel Sorter na nuvem:', err);
       }
+      lastAutoSorterSyncKeyRef.current = '';
+      setSorterCloudHashes(new Map());
+    } else {
+      const sig = nextList.map((s) => computeSorterSnapshotHash(s)).join('|');
+      lastAutoSorterSyncKeyRef.current = `${ownerUid}::${sig}`;
     }
 
     setSorterSnapshots(nextList);
@@ -3072,10 +3161,8 @@ function AppContent() {
       );
     }
 
-    if (activeUser?.emailVerified) {
-      const ok = await syncSorterSnapshotsToCloud(nextList, activeUser);
-      if (!ok) lastAutoSorterSyncKeyRef.current = '';
-    }
+    const ok = await syncSorterSnapshotsToCloud(nextList, ownerUid);
+    if (!ok) lastAutoSorterSyncKeyRef.current = '';
   };
 
   const handleClearAll = async () => {
@@ -3085,13 +3172,11 @@ function AppContent() {
       return;
     }
     await clearAllSnapshots('picking');
-    if (auth.currentUser?.emailVerified) {
-      try {
-        await clearCloudPanelSnapshots(panelId);
-        setHasCloudPanel(false);
-      } catch (err) {
-        console.warn('Erro ao limpar histórico na nuvem:', err);
-      }
+    try {
+      await clearCloudPanelSnapshots(panelId);
+      setHasCloudPanel(false);
+    } catch (err) {
+      console.warn('Erro ao limpar histórico na nuvem:', err);
     }
     lastAutoSyncKeyRef.current = '';
     lastPublishedDatesRef.current = [];
@@ -3114,13 +3199,11 @@ function AppContent() {
       return;
     }
     await clearAllSorterSnapshots();
-    if (auth.currentUser?.emailVerified) {
-      try {
-        await clearCloudSorterSnapshots(panelId);
-        setHasSorterCloudPanel(false);
-      } catch (err) {
-        console.warn('Erro ao limpar histórico Sorter na nuvem:', err);
-      }
+    try {
+      await clearCloudSorterSnapshots(panelId);
+      setHasSorterCloudPanel(false);
+    } catch (err) {
+      console.warn('Erro ao limpar histórico Sorter na nuvem:', err);
     }
     lastAutoSorterSyncKeyRef.current = '';
     setSorterCloudHashes(new Map());
@@ -3137,23 +3220,21 @@ function AppContent() {
     void deleteHistoricoTotaisFromCloud(recordId);
     setHistoricoTotaisList((prev) => prev.filter((d) => d.id !== recordId));
     const nextList = generalStockFiles.filter((f) => f.id !== recordId);
-    const activeUser = auth.currentUser;
-    if (activeUser?.emailVerified) {
-      if (nextList.length === 0) {
-        try {
-          await clearCloudGeneralStockReports(panelId);
-          if (!generalStockMapping) setHasGeneralCloudPanel(false);
-        } catch (err) {
-          console.warn('Erro ao limpar Estoque Geral na nuvem:', err);
-        }
-        lastAutoGeneralSyncKeyRef.current = '';
-        setGeneralCloudHashes(new Map());
-      } else {
-        const sig = `${computeGeneralStockMappingHash(generalStockMapping)}::${nextList
-          .map((r) => computeGeneralStockReportHash(r, generalStockMapping))
-          .join('|')}`;
-        lastAutoGeneralSyncKeyRef.current = `${activeUser.uid}::${sig}`;
+    const ownerUid = getEffectiveOwnerUid(generalCloudOwnerUid);
+    if (nextList.length === 0) {
+      try {
+        await clearCloudGeneralStockReports(panelId);
+        if (!generalStockMapping) setHasGeneralCloudPanel(false);
+      } catch (err) {
+        console.warn('Erro ao limpar Estoque Geral na nuvem:', err);
       }
+      lastAutoGeneralSyncKeyRef.current = '';
+      setGeneralCloudHashes(new Map());
+    } else {
+      const sig = `${computeGeneralStockMappingHash(generalStockMapping)}::${nextList
+        .map((r) => computeGeneralStockReportHash(r, generalStockMapping))
+        .join('|')}`;
+      lastAutoGeneralSyncKeyRef.current = `${ownerUid}::${sig}`;
     }
 
     setGeneralStockFiles(nextList);
@@ -3169,14 +3250,12 @@ function AppContent() {
       );
     }
 
-    if (activeUser?.emailVerified) {
-      const ok = await syncGeneralStockToCloud(
-        nextList,
-        generalStockMapping,
-        activeUser
-      );
-      if (!ok) lastAutoGeneralSyncKeyRef.current = '';
-    }
+    const ok = await syncGeneralStockToCloud(
+      nextList,
+      generalStockMapping,
+      ownerUid
+    );
+    if (!ok) lastAutoGeneralSyncKeyRef.current = '';
   };
 
   const handleClearAllGeneralStock = async () => {
@@ -3186,13 +3265,11 @@ function AppContent() {
       return;
     }
     await clearAllGeneralStockFiles();
-    if (auth.currentUser?.emailVerified) {
-      try {
-        await clearCloudGeneralStockReports(panelId);
-        if (!generalStockMapping) setHasGeneralCloudPanel(false);
-      } catch (err) {
-        console.warn('Erro ao limpar histórico Estoque Geral na nuvem:', err);
-      }
+    try {
+      await clearCloudGeneralStockReports(panelId);
+      if (!generalStockMapping) setHasGeneralCloudPanel(false);
+    } catch (err) {
+      console.warn('Erro ao limpar histórico Estoque Geral na nuvem:', err);
     }
     lastAutoGeneralSyncKeyRef.current = '';
     setGeneralCloudHashes(new Map());
@@ -3215,18 +3292,16 @@ function AppContent() {
     const updated = updater(activeSnap);
     const nextList = list.map((s) => (s.id === updated.id ? updated : s));
     const syncRef = sector === 'recebimento' ? lastAutoRecSyncKeyRef : lastAutoExpSyncKeyRef;
-    const activeUser = auth.currentUser;
-    if (activeUser?.emailVerified) {
-      const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
-      syncRef.current = `${activeUser.uid}::${sig}`;
-    }
+    const ownerUid = getEffectiveOwnerUid(
+      sector === 'recebimento' ? recCloudOwnerUid : expCloudOwnerUid
+    );
+    const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+    syncRef.current = `${ownerUid}::${sig}`;
     if (sector === 'recebimento') setRecSnapshots(nextList);
     else setExpSnapshots(nextList);
     await saveSnapshot(updated, sector);
-    if (activeUser?.emailVerified) {
-      const ok = await syncSectorSnapshotsToCloud(sector, nextList, activeUser);
-      if (!ok) syncRef.current = '';
-    }
+    const ok = await syncSectorSnapshotsToCloud(sector, nextList, ownerUid);
+    if (!ok) syncRef.current = '';
   };
 
   const handleDeleteSectorSnapshot = async (
@@ -3241,23 +3316,23 @@ function AppContent() {
       list.filter((s) => s.id !== snapshotId)
     );
     const syncRef = sector === 'recebimento' ? lastAutoRecSyncKeyRef : lastAutoExpSyncKeyRef;
-    const activeUser = auth.currentUser;
-    if (activeUser?.emailVerified) {
-      if (nextList.length === 0) {
-        try {
-          await clearCloudPanelSnapshots(getSectorCloudPanelId(panelId, sector));
-          if (sector === 'recebimento') setHasRecCloudPanel(false);
-          else setHasExpCloudPanel(false);
-        } catch (err) {
-          console.warn(`Erro ao limpar ${sector} na nuvem:`, err);
-        }
-        syncRef.current = '';
-        if (sector === 'recebimento') setRecCloudHashes(new Map());
-        else setExpCloudHashes(new Map());
-      } else {
-        const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
-        syncRef.current = `${activeUser.uid}::${sig}`;
+    const ownerUid = getEffectiveOwnerUid(
+      sector === 'recebimento' ? recCloudOwnerUid : expCloudOwnerUid
+    );
+    if (nextList.length === 0) {
+      try {
+        await clearCloudPanelSnapshots(getSectorCloudPanelId(panelId, sector));
+        if (sector === 'recebimento') setHasRecCloudPanel(false);
+        else setHasExpCloudPanel(false);
+      } catch (err) {
+        console.warn(`Erro ao limpar ${sector} na nuvem:`, err);
       }
+      syncRef.current = '';
+      if (sector === 'recebimento') setRecCloudHashes(new Map());
+      else setExpCloudHashes(new Map());
+    } else {
+      const sig = nextList.map((s) => computePickingSnapshotHash(s)).join('|');
+      syncRef.current = `${ownerUid}::${sig}`;
     }
 
     if (sector === 'recebimento') setRecSnapshots(nextList);
@@ -3295,10 +3370,8 @@ function AppContent() {
       }
     }
 
-    if (activeUser?.emailVerified) {
-      const ok = await syncSectorSnapshotsToCloud(sector, nextList, activeUser);
-      if (!ok) syncRef.current = '';
-    }
+    const ok = await syncSectorSnapshotsToCloud(sector, nextList, ownerUid);
+    if (!ok) syncRef.current = '';
   };
 
   const handleClearAllSector = async (sector: 'recebimento' | 'expedicao') => {
@@ -3311,14 +3384,12 @@ function AppContent() {
       return;
     }
     await clearAllSnapshots(sector);
-    if (auth.currentUser?.emailVerified) {
-      try {
-        await clearCloudPanelSnapshots(getSectorCloudPanelId(panelId, sector));
-        if (sector === 'recebimento') setHasRecCloudPanel(false);
-        else setHasExpCloudPanel(false);
-      } catch (err) {
-        console.warn(`Erro ao limpar histórico ${sector} na nuvem:`, err);
-      }
+    try {
+      await clearCloudPanelSnapshots(getSectorCloudPanelId(panelId, sector));
+      if (sector === 'recebimento') setHasRecCloudPanel(false);
+      else setHasExpCloudPanel(false);
+    } catch (err) {
+      console.warn(`Erro ao limpar histórico ${sector} na nuvem:`, err);
     }
     if (sector === 'recebimento') {
       lastAutoRecSyncKeyRef.current = '';
@@ -3348,21 +3419,17 @@ function AppContent() {
   const handleAdminSignIn = async () => {
     setCloudError(null);
     try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      const u = cred.user;
-      const allowed =
-        u.emailVerified &&
-        (u.email === 'thiagin.rodrigues@gmail.com' ||
-          (cloudPanelOwnerUid !== null && u.uid === cloudPanelOwnerUid) ||
-          (sorterCloudOwnerUid !== null && u.uid === sorterCloudOwnerUid) ||
-          (generalCloudOwnerUid !== null && u.uid === generalCloudOwnerUid) ||
-          (recCloudOwnerUid !== null && u.uid === recCloudOwnerUid) ||
-          (expCloudOwnerUid !== null && u.uid === expCloudOwnerUid));
-      if (!allowed) {
-        setCloudError('Apenas o administrador do painel pode anexar ou alterar arquivos.');
-      }
+      await signInWithPopup(auth, googleProvider);
     } catch {
       setCloudError('Não foi possível entrar com a conta Google.');
+    }
+  };
+
+  const handleAdminSignOut = async () => {
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore sign-out errors
     }
   };
 
@@ -3376,18 +3443,14 @@ function AppContent() {
       const nextList = generalStockFiles.map((f) =>
         f.id === updated.id ? updated : f
       );
-      const activeUser = auth.currentUser;
-      if (activeUser?.emailVerified) {
-        const sig = `${computeGeneralStockMappingHash(generalStockMapping)}::${nextList
-          .map((r) => computeGeneralStockReportHash(r, generalStockMapping))
-          .join('|')}`;
-        lastAutoGeneralSyncKeyRef.current = `${activeUser.uid}::${sig}`;
-      }
+      const ownerUid = getEffectiveOwnerUid(generalCloudOwnerUid);
+      const sig = `${computeGeneralStockMappingHash(generalStockMapping)}::${nextList
+        .map((r) => computeGeneralStockReportHash(r, generalStockMapping))
+        .join('|')}`;
+      lastAutoGeneralSyncKeyRef.current = `${ownerUid}::${sig}`;
       setGeneralStockFiles(nextList);
       void saveGeneralStockFile(updated);
-      if (activeUser?.emailVerified) {
-        void syncGeneralStockToCloud(nextList, generalStockMapping, activeUser);
-      }
+      void syncGeneralStockToCloud(nextList, generalStockMapping, ownerUid);
       return;
     }
 
@@ -3546,63 +3609,65 @@ function AppContent() {
     lastAutoExpSyncKeyRef.current = '';
 
     let publishedNow = false;
-    let user = auth.currentUser;
     const generalNeedsSync =
       needsGeneralCloudPublish ||
-      ((generalStockFiles.length > 0 || Boolean(generalStockMapping)) &&
+      ((generalStockFiles.some((f) => !isDemoId(f.id)) || Boolean(generalStockMapping)) &&
         generalCloudHashes.size === 0 &&
         !generalCloudMappingHash);
     const pickingNeedsSync =
-      needsCloudPublish || (snapshots.length > 0 && cloudSnapshotHashes.size === 0);
+      needsCloudPublish ||
+      (snapshots.some((s) => !isDemoId(s.id)) && cloudSnapshotHashes.size === 0);
     const sorterNeedsSync =
-      needsSorterCloudPublish || (sorterSnapshots.length > 0 && sorterCloudHashes.size === 0);
+      needsSorterCloudPublish ||
+      (sorterSnapshots.some((s) => !isDemoId(s.id)) && sorterCloudHashes.size === 0);
     const recNeedsSync =
-      needsRecCloudPublish || (recSnapshots.length > 0 && recCloudHashes.size === 0);
+      needsRecCloudPublish ||
+      (recSnapshots.some((s) => !isDemoId(s.id)) && recCloudHashes.size === 0);
     const expNeedsSync =
-      needsExpCloudPublish || (expSnapshots.length > 0 && expCloudHashes.size === 0);
+      needsExpCloudPublish ||
+      (expSnapshots.some((s) => !isDemoId(s.id)) && expCloudHashes.size === 0);
 
-    const hasLocalChanges =
-      generalNeedsSync || pickingNeedsSync || sorterNeedsSync || recNeedsSync || expNeedsSync;
-
-    if (!user && hasLocalChanges && !isFirestoreQuotaExceeded()) {
-      try {
-        const cred = await signInWithPopup(auth, googleProvider);
-        user = cred.user;
-      } catch {
-        setCloudError(
-          'Entre com sua conta Google para publicar os dados na nuvem e liberar o link para outras pessoas.'
-        );
-        return;
-      }
-    }
-
-    if (user?.emailVerified && !isFirestoreQuotaExceeded()) {
-      if (generalNeedsSync && (generalStockFiles.length > 0 || generalStockMapping)) {
+    if (!isFirestoreQuotaExceeded()) {
+      if (generalNeedsSync && (generalStockFiles.some((f) => !isDemoId(f.id)) || generalStockMapping)) {
         const okGeneral = await syncGeneralStockToCloud(
           generalStockFiles,
           generalStockMapping,
-          user
+          getEffectiveOwnerUid(generalCloudOwnerUid)
         );
         if (!okGeneral) return;
         publishedNow = true;
       }
-      if (pickingNeedsSync && snapshots.length > 0) {
-        const okPicking = await syncSnapshotsToCloud(snapshots, user);
+      if (pickingNeedsSync && snapshots.some((s) => !isDemoId(s.id))) {
+        const okPicking = await syncSnapshotsToCloud(
+          snapshots,
+          getEffectiveOwnerUid(cloudPanelOwnerUid)
+        );
         if (!okPicking) return;
         publishedNow = true;
       }
-      if (sorterNeedsSync && sorterSnapshots.length > 0) {
-        const okSorter = await syncSorterSnapshotsToCloud(sorterSnapshots, user);
+      if (sorterNeedsSync && sorterSnapshots.some((s) => !isDemoId(s.id))) {
+        const okSorter = await syncSorterSnapshotsToCloud(
+          sorterSnapshots,
+          getEffectiveOwnerUid(sorterCloudOwnerUid)
+        );
         if (!okSorter) return;
         publishedNow = true;
       }
-      if (recNeedsSync && recSnapshots.length > 0) {
-        const okRec = await syncSectorSnapshotsToCloud('recebimento', recSnapshots, user);
+      if (recNeedsSync && recSnapshots.some((s) => !isDemoId(s.id))) {
+        const okRec = await syncSectorSnapshotsToCloud(
+          'recebimento',
+          recSnapshots,
+          getEffectiveOwnerUid(recCloudOwnerUid)
+        );
         if (!okRec) return;
         publishedNow = true;
       }
-      if (expNeedsSync && expSnapshots.length > 0) {
-        const okExp = await syncSectorSnapshotsToCloud('expedicao', expSnapshots, user);
+      if (expNeedsSync && expSnapshots.some((s) => !isDemoId(s.id))) {
+        const okExp = await syncSectorSnapshotsToCloud(
+          'expedicao',
+          expSnapshots,
+          getEffectiveOwnerUid(expCloudOwnerUid)
+        );
         if (!okExp) return;
         publishedNow = true;
       }
@@ -4148,124 +4213,141 @@ function AppContent() {
           </div>
         </nav>
 
-        {/* Minimal Clean Footer — Management controls hidden in shared/read-only mode */}
-        {(canManageFiles || !isSharedLinkMode) && (
-          <div className="px-4 py-4 border-t border-[#EAE6DF]">
-            {canManageFiles ? (
-              activeModuleTab === 'estoque_geral' ? (
-                generalStockFiles.length > 0 ? (
-                  <button
-                    type="button"
-                    onClick={handleClearAllGeneralStock}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    {confirmClearGeneralStock ? 'Confirmar limpeza?' : 'Limpar relatórios CDA'}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      generalUploadIntentRef.current = 'auto';
-                      fileInputRef.current?.click();
-                    }}
-                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
-                  >
-                    <Paperclip className="h-3.5 w-3.5" />
-                    Anexar Planilha Geral
-                  </button>
-                )
-              ) : activeModuleTab === 'sorter' ? (
-                sorterSnapshots.length > 0 ? (
-                  <button
-                    type="button"
-                    onClick={handleClearAllSorter}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    {confirmClearSorter ? 'Confirmar limpeza Sorter?' : 'Limpar histórico Sorter'}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
-                  >
-                    <Paperclip className="h-3.5 w-3.5" />
-                    Anexar Planilha Sorter
-                  </button>
-                )
-              ) : activeModuleTab === 'recebimento' ? (
-                recSnapshots.length > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleClearAllSector('recebimento')}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    {confirmClearRec ? 'Confirmar limpeza?' : 'Limpar Recebimento'}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
-                  >
-                    <Paperclip className="h-3.5 w-3.5" />
-                    Anexar Planilha Recebimento
-                  </button>
-                )
-              ) : activeModuleTab === 'expedicao' ? (
-                expSnapshots.length > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleClearAllSector('expedicao')}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    {confirmClearExp ? 'Confirmar limpeza?' : 'Limpar Expedição'}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
-                  >
-                    <Paperclip className="h-3.5 w-3.5" />
-                    Anexar Planilha Expedição
-                  </button>
-                )
-              ) : snapshots.length > 0 ? (
+        {/* Minimal Clean Footer — Management controls + discreet optional Google admin sign-in */}
+        <div className="space-y-2 border-t border-[#EAE6DF] px-4 py-3.5">
+          {canManageFiles &&
+            (activeModuleTab === 'estoque_geral' ? (
+              generalStockFiles.length > 0 ? (
                 <button
                   type="button"
-                  onClick={handleClearAll}
+                  onClick={handleClearAllGeneralStock}
                   className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
-                  {confirmClear ? 'Confirmar limpeza?' : 'Limpar histórico'}
+                  {confirmClearGeneralStock ? 'Confirmar limpeza?' : 'Limpar relatórios CDA'}
                 </button>
               ) : (
                 <button
                   type="button"
-                  onClick={downloadTemplateXlsx}
+                  onClick={() => {
+                    generalUploadIntentRef.current = 'auto';
+                    fileInputRef.current?.click();
+                  }}
                   className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
                 >
-                  <Download className="h-3.5 w-3.5" />
-                  Baixar Modelo (.xlsx)
+                  <Paperclip className="h-3.5 w-3.5" />
+                  Anexar Planilha Geral
                 </button>
               )
+            ) : activeModuleTab === 'sorter' ? (
+              sorterSnapshots.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={handleClearAllSorter}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {confirmClearSorter ? 'Confirmar limpeza Sorter?' : 'Limpar histórico Sorter'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                >
+                  <Paperclip className="h-3.5 w-3.5" />
+                  Anexar Planilha Sorter
+                </button>
+              )
+            ) : activeModuleTab === 'recebimento' ? (
+              recSnapshots.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => void handleClearAllSector('recebimento')}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {confirmClearRec ? 'Confirmar limpeza?' : 'Limpar Recebimento'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                >
+                  <Paperclip className="h-3.5 w-3.5" />
+                  Anexar Planilha Recebimento
+                </button>
+              )
+            ) : activeModuleTab === 'expedicao' ? (
+              expSnapshots.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => void handleClearAllSector('expedicao')}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {confirmClearExp ? 'Confirmar limpeza?' : 'Limpar Expedição'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                >
+                  <Paperclip className="h-3.5 w-3.5" />
+                  Anexar Planilha Expedição
+                </button>
+              )
+            ) : snapshots.length > 0 ? (
+              <button
+                type="button"
+                onClick={handleClearAll}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {confirmClear ? 'Confirmar limpeza?' : 'Limpar histórico'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={downloadTemplateXlsx}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Baixar Modelo (.xlsx)
+              </button>
+            ))}
+
+          {/* Discreet optional Google sign-in control for admin */}
+          <div className="pt-1">
+            {currentUser ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[10px] text-zinc-400">
+                <span className="truncate" title={currentUser.email || 'Administrador'}>
+                  {currentUser.email || 'Google conectado'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleAdminSignOut}
+                  title="Sair da conta Google"
+                  className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
+                >
+                  <LogOut className="h-2.5 w-2.5" />
+                  Sair
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
                 onClick={handleAdminSignIn}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-[11px] font-medium text-zinc-400 transition-colors hover:bg-zinc-200/50 hover:text-zinc-700"
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-[10px] font-medium text-zinc-400 transition-colors hover:bg-zinc-200/50 hover:text-zinc-600"
               >
-                <Lock className="h-3 w-3" />
-                Acesso administrador
+                <Lock className="h-2.5 w-2.5" />
+                Login Google (opcional)
               </button>
             )}
           </div>
-        )}
+        </div>
       </aside>
 
       {/* Main Dark Content Pane — Seasonal Monthly Theme + Shared Header + Shared Ambient Watermark */}
@@ -4637,52 +4719,6 @@ function AppContent() {
                     </div>
                   </div>
 
-                  {!isSharedLinkMode &&
-                    (needsGeneralCloudPublish ||
-                      needsCloudPublish ||
-                      needsSorterCloudPublish ||
-                      needsRecCloudPublish ||
-                      needsExpCloudPublish) &&
-                    !currentUser?.emailVerified && (
-                      <div className="glow-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100 backdrop-blur-md">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <CloudUpload className="h-4 w-4 shrink-0 text-amber-300" />
-                          <span>
-                            Conecte sua conta Google uma única vez para que qualquer alteração ou nova planilha em qualquer aba atualize o link compartilhado automaticamente.
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleShare}
-                          disabled={
-                            isSyncingCloud ||
-                            isSyncingSorterCloud ||
-                            isSyncingGeneralCloud ||
-                            isSyncingRecCloud ||
-                            isSyncingExpCloud
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-mono text-[11px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
-                          style={{ backgroundColor: monthlyTheme.accentHex }}
-                        >
-                          {isSyncingCloud ||
-                          isSyncingSorterCloud ||
-                          isSyncingGeneralCloud ||
-                          isSyncingRecCloud ||
-                          isSyncingExpCloud ? (
-                            <>
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              SINCRONIZANDO...
-                            </>
-                          ) : (
-                            <>
-                              <CloudUpload className="h-3.5 w-3.5" />
-                              ATIVAR SINCRONIZAÇÃO AO VIVO
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    )}
-
                   {!isSharedLinkMode && isSyncingGeneralCloud && (
                     <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 px-4 py-2 font-mono text-[11px] text-blue-200 backdrop-blur-md">
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
@@ -4895,52 +4931,6 @@ function AppContent() {
                       )}
                     </div>
                   </div>
-
-                  {!isSharedLinkMode &&
-                    (needsGeneralCloudPublish ||
-                      needsCloudPublish ||
-                      needsSorterCloudPublish ||
-                      needsRecCloudPublish ||
-                      needsExpCloudPublish) &&
-                    !currentUser?.emailVerified && (
-                      <div className="glow-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100 backdrop-blur-md">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <CloudUpload className="h-4 w-4 shrink-0 text-amber-300" />
-                          <span>
-                            Conecte sua conta Google uma única vez para que qualquer nova planilha ou alteração em qualquer aba atualize o link compartilhado automaticamente.
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleShare}
-                          disabled={
-                            isSyncingCloud ||
-                            isSyncingSorterCloud ||
-                            isSyncingGeneralCloud ||
-                            isSyncingRecCloud ||
-                            isSyncingExpCloud
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-mono text-[11px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
-                          style={{ backgroundColor: monthlyTheme.accentHex }}
-                        >
-                          {isSyncingCloud ||
-                          isSyncingSorterCloud ||
-                          isSyncingGeneralCloud ||
-                          isSyncingRecCloud ||
-                          isSyncingExpCloud ? (
-                            <>
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              SINCRONIZANDO...
-                            </>
-                          ) : (
-                            <>
-                              <CloudUpload className="h-3.5 w-3.5" />
-                              ATIVAR SINCRONIZAÇÃO AO VIVO
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    )}
 
                   {!isSharedLinkMode && isSyncingSorterCloud && (
                     <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 px-4 py-2 font-mono text-[11px] text-blue-200 backdrop-blur-md">
@@ -5222,52 +5212,6 @@ function AppContent() {
                       )}
                     </div>
                   </div>
-
-                  {!isSharedLinkMode &&
-                    (needsGeneralCloudPublish ||
-                      needsCloudPublish ||
-                      needsSorterCloudPublish ||
-                      needsRecCloudPublish ||
-                      needsExpCloudPublish) &&
-                    !currentUser?.emailVerified && (
-                      <div className="glow-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100 backdrop-blur-md">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <CloudUpload className="h-4 w-4 shrink-0 text-amber-300" />
-                          <span>
-                            Conecte sua conta Google uma única vez para que qualquer nova planilha ou alteração em qualquer aba atualize o link compartilhado automaticamente.
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleShare}
-                          disabled={
-                            isSyncingCloud ||
-                            isSyncingSorterCloud ||
-                            isSyncingGeneralCloud ||
-                            isSyncingRecCloud ||
-                            isSyncingExpCloud
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-mono text-[11px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
-                          style={{ backgroundColor: monthlyTheme.accentHex }}
-                        >
-                          {isSyncingCloud ||
-                          isSyncingSorterCloud ||
-                          isSyncingGeneralCloud ||
-                          isSyncingRecCloud ||
-                          isSyncingExpCloud ? (
-                            <>
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              SINCRONIZANDO...
-                            </>
-                          ) : (
-                            <>
-                              <CloudUpload className="h-3.5 w-3.5" />
-                              ATIVAR SINCRONIZAÇÃO AO VIVO
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    )}
 
                   {!isSharedLinkMode && isSyncingSector && (
                     <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 px-4 py-2 font-mono text-[11px] text-blue-200 backdrop-blur-md">
@@ -5569,52 +5513,6 @@ function AppContent() {
                     )}
                   </div>
                 </div>
-
-                {!isSharedLinkMode &&
-                  (needsGeneralCloudPublish ||
-                    needsCloudPublish ||
-                    needsSorterCloudPublish ||
-                    needsRecCloudPublish ||
-                    needsExpCloudPublish) &&
-                  !currentUser?.emailVerified && (
-                    <div className="glow-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100 backdrop-blur-md">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <CloudUpload className="h-4 w-4 shrink-0 text-amber-300" />
-                        <span>
-                          Conecte sua conta Google uma única vez para que qualquer nova planilha ou alteração em qualquer aba atualize o link compartilhado automaticamente, sem precisar publicar manualmente.
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleShare}
-                        disabled={
-                          isSyncingCloud ||
-                          isSyncingSorterCloud ||
-                          isSyncingGeneralCloud ||
-                          isSyncingRecCloud ||
-                          isSyncingExpCloud
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-mono text-[11px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
-                        style={{ backgroundColor: monthlyTheme.accentHex }}
-                      >
-                        {isSyncingCloud ||
-                        isSyncingSorterCloud ||
-                        isSyncingGeneralCloud ||
-                        isSyncingRecCloud ||
-                        isSyncingExpCloud ? (
-                          <>
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            SINCRONIZANDO...
-                          </>
-                        ) : (
-                          <>
-                            <CloudUpload className="h-3.5 w-3.5" />
-                            ATIVAR SINCRONIZAÇÃO AO VIVO
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )}
 
                 {!isSharedLinkMode && isSyncingCloud && (
                   <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 px-4 py-2 font-mono text-[11px] text-blue-200 backdrop-blur-md">
@@ -6012,12 +5910,12 @@ function AppContent() {
                 </h2>
                 <p className="mt-1 text-xs text-slate-400">
                   {activeModuleTab === 'estoque_geral'
-                    ? 'Relatórios de Estoque CDA consolidados por FASE e Histórico Diário.'
+                    ? 'Relatórios de Estoque CDA indexados pela Data do Relatório com corte D-1 aplicado sobre a data do arquivo.'
                     : activeModuleTab === 'sorter'
-                      ? 'Planilhas processadas em SORTER com apuração de Diferença, prazos e Histórico Diário.'
+                      ? 'Planilhas SORTER indexadas pela Data do Relatório com corte D-1 aplicado automaticamente.'
                       : activeModuleTab === 'recebimento' || activeModuleTab === 'expedicao'
-                        ? 'Planilhas armazenadas por data para Visão Geral e Comparativo Entre Datas.'
-                        : 'Cada data usa a última data da Coluna S do arquivo anexado. Para atualizar uma data, anexe o novo arquivo ou remova o antigo.'}
+                        ? 'Planilhas indexadas pela Data do Relatório com corte D-1 (Data do Relatório - 1 dia) e saldo acumulado.'
+                        : 'Cada planilha é indexada pela Data do Relatório (nome do arquivo ou maior data da Coluna S) com corte D-1 calculado sobre ela.'}
                 </p>
               </div>
               <button
@@ -6035,6 +5933,13 @@ function AppContent() {
                 ? generalStockFiles.map((rec) => {
                     const sh =
                       rec.workbook.sheets[rec.selectedSheetIndex] || rec.workbook.sheets[0];
+                    const reportDate = getGeneralStockReportDateKey(rec);
+                    const cutoffDate = subtractDaysIso(reportDate, 1);
+                    const analytics = extractGeneralStockReportAnalytics(
+                      rec,
+                      generalStockMapping
+                    );
+                    const totalAccumulated = analytics.totals.totalL;
                     return (
                       <div
                         key={rec.id}
@@ -6042,18 +5947,19 @@ function AppContent() {
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            {rec.detectedDate && (
-                              <span className="rounded-md bg-white/[0.08] px-2 py-0.5 font-mono text-[11px] font-bold text-white">
-                                {formatIsoDatePtBr(rec.detectedDate)}
-                              </span>
-                            )}
-                            <span className="rounded-md bg-white/[0.05] px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                            <span className="rounded-md bg-white/[0.08] px-2 py-0.5 font-mono text-[11px] font-bold text-white">
+                              {formatIsoDatePtBr(reportDate)}
+                            </span>
+                            <span className="rounded-md bg-cyan-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+                              Corte D-1: até {formatIsoDatePtBr(cutoffDate)}
+                            </span>
+                            <span className="font-mono text-[11px] font-semibold text-emerald-300 tabular-nums">
+                              {formatPtBrNumber(totalAccumulated)} peças acumuladas
+                            </span>
+                            <span className="rounded-md bg-white/[0.05] px-2 py-0.5 font-mono text-[10px] text-slate-400">
                               {sh?.name || 'Planilha'}
                             </span>
-                            <span className="font-mono text-[11px] text-cyan-300 tabular-nums">
-                              {formatPtBrNumber(sh?.rowCount || 0)} linhas
-                            </span>
-                            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                            <span className="font-mono text-[10px] text-slate-500 tabular-nums">
                               {(rec.workbook.fileSize / 1024).toFixed(1)} KB
                             </span>
                           </div>
@@ -6094,6 +6000,8 @@ function AppContent() {
                 : activeModuleTab === 'sorter'
                   ? sorterSnapshots.map((snap) => {
                     const analytics = extractSorterAnalytics(snap);
+                    const reportDate = getSorterReportDateKey(snap);
+                    const cutoffDate = subtractDaysIso(reportDate, 1);
                     return (
                       <div
                         key={snap.id}
@@ -6102,7 +6010,10 @@ function AppContent() {
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="rounded-md bg-white/[0.08] px-2 py-0.5 font-mono text-[11px] font-bold text-white">
-                              {formatIsoDatePtBr(snap.extractedDate)}
+                              {formatIsoDatePtBr(reportDate)}
+                            </span>
+                            <span className="rounded-md bg-cyan-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+                              Corte D-1: até {formatIsoDatePtBr(cutoffDate)}
                             </span>
                             <span className="font-mono text-[11px] text-cyan-300 tabular-nums">
                               Col. {snap.criteria.colFLetter}:{' '}
@@ -6112,8 +6023,8 @@ function AppContent() {
                               Col. {snap.criteria.colGLetter}:{' '}
                               {formatPtBrNumber(analytics.geral.totalG)}
                             </span>
-                            <span className="font-mono text-[11px] font-semibold text-white tabular-nums">
-                              Dif.: {formatPtBrNumber(analytics.geral.diff)}
+                            <span className="font-mono text-[11px] font-semibold text-emerald-300 tabular-nums">
+                              Saldo dif.: {formatPtBrNumber(analytics.geral.diff)}
                             </span>
                           </div>
                           <div
@@ -6142,20 +6053,20 @@ function AppContent() {
                       ? expSnapshots
                       : snapshots
                   ).map((snap) => {
-                    const finalKey = getSnapshotFinalDateKey(snap);
-                    const finalLabel = formatIsoDatePtBr(finalKey);
+                    const reportKey = getSnapshotReportDateKey(snap);
+                    const reportLabel = formatIsoDatePtBr(reportKey);
+                    const cutoffKey = getSnapshotCutoffDateKey(snap);
+                    const cutoffLabel = formatIsoDatePtBr(cutoffKey);
                     const ext = extractTransientDataForSnapshot(snap);
                     const recs = ext?.records || [];
                     const isBase = isBaseline1311Snapshot(snap);
+                    const isPickingBase = isPicking1311Baseline(snap);
                     const isSector =
                       activeModuleTab === 'recebimento' || activeModuleTab === 'expedicao';
-                    const dateTotal = isBase
-                      ? recs.reduce(
-                          (acc, r) =>
-                            acc + (r.dateKey <= finalKey || !r.isCalendarDate ? r.quantity : 0),
-                          0
-                        )
-                      : recs.reduce((acc, r) => acc + (r.dateKey === finalKey ? r.quantity : 0), 0);
+                    const accumulatedTotal = recs.reduce(
+                      (acc, r) => acc + (Number.isFinite(r.quantity) ? r.quantity : 0),
+                      0
+                    );
 
                     return (
                       <div
@@ -6165,20 +6076,25 @@ function AppContent() {
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="rounded-md bg-white/[0.08] px-2 py-0.5 font-mono text-[11px] font-bold text-white">
-                              {finalLabel}
+                              {reportLabel}
                             </span>
                             {isBase && (
                               <span className="rounded-md bg-blue-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
                                 {isSector ? 'BASE INICIAL' : 'BASE 13/11'}
                               </span>
                             )}
+                            <span className="rounded-md bg-cyan-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+                              {isPickingBase
+                                ? `Corte Base: até ${cutoffLabel}`
+                                : `Corte D-1: até ${cutoffLabel}`}
+                            </span>
                             {recs.length === 0 ? (
                               <span className="rounded-md bg-amber-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
                                 0 registros lidos · reanexar arquivo
                               </span>
                             ) : (
                               <span className="font-mono text-[11px] font-semibold text-emerald-300 tabular-nums">
-                                {formatPtBrNumber(dateTotal)} peças {isBase ? 'na base' : 'na data'}
+                                {formatPtBrNumber(accumulatedTotal)} peças acumuladas
                               </span>
                             )}
                           </div>

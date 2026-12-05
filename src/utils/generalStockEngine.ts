@@ -25,9 +25,11 @@ import {
 import {
   detectIsoDateFromFilename,
   formatIsoDatePtBr,
+  getGeneralStockReportDateKey,
   getOngoingDayCutoffIso,
   getTodayIsoDate,
   sortGeneralStockFilesChronologically,
+  subtractDaysIso,
 } from './snapshotStorage';
 import {
   classifyCalendarDateTier,
@@ -884,12 +886,7 @@ function formatMonthLabelPt(monthKey: string): string {
 
 export function getReportDefaultIsoDate(report?: GeneralStockFileRecord | null): string {
   if (!report) return getTodayIsoDate();
-  return (
-    report.detectedDate ||
-    detectIsoDateFromFilename(report.workbook?.fileName || '') ||
-    (report.uploadedAtIso ? report.uploadedAtIso.slice(0, 10) : '') ||
-    getTodayIsoDate()
-  );
+  return getGeneralStockReportDateKey(report);
 }
 
 export function findBestGeneralStockReportSheetIndex(
@@ -1336,7 +1333,9 @@ function extractGeneralStockReportCore(
   // Exclude ongoing-day rows when the spreadsheet contains an explicit date column
   const ongoingCutoffIso =
     !options?.includeOngoingDay && hasInSheetDates && inSheetCalendarDates.size > 0
-      ? getOngoingDayCutoffIso(report.uploadedAtIso, inSheetCalendarDates)
+      ? getOngoingDayCutoffIso(report.uploadedAtIso, inSheetCalendarDates, {
+          reportDateIso: getReportDefaultIsoDate(report),
+        })
       : null;
 
   const visibleRows = ongoingCutoffIso
@@ -1675,7 +1674,9 @@ function extractAnalyticsFromCloudBuckets(
   const hasInSheetDatesCloud = distinctDates.size > 1;
   const ongoingCutoffIso =
     !options?.includeOngoingDay && hasInSheetDatesCloud && calendarDates.size > 0
-      ? getOngoingDayCutoffIso(report.uploadedAtIso, calendarDates)
+      ? getOngoingDayCutoffIso(report.uploadedAtIso, calendarDates, {
+          reportDateIso: getReportDefaultIsoDate(report),
+        })
       : null;
 
   const cloudRefMs = options?.referenceMs ?? Date.now();
@@ -2057,12 +2058,11 @@ export function getEffectiveAnalyticsIsoDate(
   report?: GeneralStockFileRecord | null,
   analytics?: GeneralStockReportAnalytics | null
 ): string {
-  if (analytics?.hasInSheetDates && (analytics.availableDays || []).length > 0) {
-    const completedDays = (analytics.availableDays || []).filter((d) => d?.isCalendarDate);
-    const last = completedDays[completedDays.length - 1];
-    if (last?.key) return last.key;
+  const reportDate = getReportDefaultIsoDate(report);
+  if (analytics?.hasInSheetDates) {
+    return subtractDaysIso(reportDate, 1);
   }
-  return getReportDefaultIsoDate(report);
+  return reportDate;
 }
 
 export function computeGeneralStockHistory(
@@ -2255,6 +2255,59 @@ export function computeGeneralStockComparison(
   };
 }
 
+export function reprocessGeneralStockReportWithMapping(
+  report: GeneralStockFileRecord,
+  mapping?: GeneralStockMappingConfig | null
+): GeneralStockFileRecord {
+  if (!report.isCloudCompact || !report.cloudBuckets) {
+    // Return a fresh shallow clone so React memos re-extract every raw workbook row against the updated De/Para
+    return { ...report };
+  }
+
+  const hasRules = Boolean(mapping && Array.isArray(mapping.rules) && mapping.rules.length > 0);
+  const compiledLookup = hasRules ? compileMappingLookup(mapping) : null;
+
+  const updatedBuckets: GeneralStockCloudBucket[] = report.cloudBuckets
+    .filter((b) => b && b.ql >= 0 && b.qm >= 0 && b.ql - b.qm >= 0)
+    .map((b) => {
+      const rawForLookup = b.p === '(Coluna C vazia)' ? '' : b.p;
+      const resolvedFromMapping = compiledLookup
+        ? resolvePositionWithMapping(rawForLookup, compiledLookup, true).category
+        : null;
+      const category = resolveEffectiveGeneralStockCategory(
+        rawForLookup,
+        resolvedFromMapping || normalizeCategoryName(b.c)
+      );
+      return {
+        ...b,
+        c: (category || '').slice(0, 40),
+      };
+    });
+
+  const updatedSampleRows: GeneralStockCloudSampleRow[] = (report.cloudSampleRows || [])
+    .filter((sr) => sr && sr.ql >= 0 && sr.qm >= 0 && sr.ql - sr.qm >= 0)
+    .map((sr) => {
+      const rawForLookup = sr.p === '(Coluna C vazia)' ? '' : sr.p;
+      const resolvedFromMapping = compiledLookup
+        ? resolvePositionWithMapping(rawForLookup, compiledLookup, true).category
+        : null;
+      const category = resolveEffectiveGeneralStockCategory(
+        rawForLookup,
+        resolvedFromMapping || normalizeCategoryName(sr.c)
+      );
+      return {
+        ...sr,
+        c: (category || '').slice(0, 40),
+      };
+    });
+
+  return {
+    ...report,
+    cloudBuckets: updatedBuckets,
+    cloudSampleRows: updatedSampleRows,
+  };
+}
+
 export function buildGeneralStockCloudPayloadData(
   report?: GeneralStockFileRecord | null,
   mapping?: GeneralStockMappingConfig | null
@@ -2271,17 +2324,16 @@ export function buildGeneralStockCloudPayloadData(
     };
   }
   if (report.isCloudCompact && report.cloudBuckets) {
+    const reprocessed = reprocessGeneralStockReportWithMapping(report, mapping);
     return {
-      headers: report.cloudHeaders || {
+      headers: reprocessed.cloudHeaders || {
         pos: 'Posição',
         colL: 'Coluna L',
         colM: 'Coluna M',
         colN: 'Diferença',
       },
-      buckets: (report.cloudBuckets || []).filter((b) => b && b.ql >= 0 && b.qm >= 0 && b.ql - b.qm >= 0),
-      sampleRows: (report.cloudSampleRows || []).filter(
-        (sr) => sr && sr.ql >= 0 && sr.qm >= 0 && sr.ql - sr.qm >= 0
-      ),
+      buckets: reprocessed.cloudBuckets || [],
+      sampleRows: reprocessed.cloudSampleRows || [],
     };
   }
 

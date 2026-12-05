@@ -14,7 +14,9 @@ import {
   formatIsoDatePtBr,
   getOngoingDayCutoffIso,
   getSnapshotFinalDateKey,
+  getSnapshotReportDateKey,
   isBaseline1311Snapshot,
+  isPicking1311Baseline,
 } from './snapshotStorage';
 
 export type CompareScope = 'until_13' | 'after_13' | 'before_and_after';
@@ -135,10 +137,12 @@ export function applyOngoingDayCutoff(
   ext: TransientExtractionResult,
   snap: SavedSnapshot
 ): TransientExtractionResult {
-  const isBase = isBaseline1311Snapshot(snap);
+  const isBase = isPicking1311Baseline(snap);
   const calendarKeys = ext.days.filter((d) => d.isCalendarDate).map((d) => d.key);
+  const reportDateIso = getSnapshotReportDateKey(snap);
   const cutoffIso = getOngoingDayCutoffIso(snap.extractedAtIso, calendarKeys, {
     isBaseline: isBase,
+    reportDateIso,
   });
 
   const needsFilter = ext.days.some((d) => d.isCalendarDate && d.key >= cutoffIso);
@@ -662,6 +666,21 @@ export function computeDailyHistory(
     };
   }
 
+  const baselineSnap =
+    orderedSnapshots.find((s) => s.id === baselineSnapId) ||
+    findBaselineSnapshot(orderedSnapshots) ||
+    orderedSnapshots[0] ||
+    null;
+
+  const baselineRawExt = baselineSnap ? extractTransientDataForSnapshot(baselineSnap) : null;
+  const baselineFiltered = baselineRawExt ? filterExtractionResult(baselineRawExt, globalFilter) : null;
+  const baseRealBalance = baselineFiltered
+    ? baselineFiltered.records.reduce(
+        (sum, r) => sum + (Number.isFinite(r.quantity) ? r.quantity : 0),
+        0
+      )
+    : 0;
+
   const { baseByDateKey } = buildBaseRecordsByOriginDate(
     orderedSnapshots,
     baselineSnapId,
@@ -744,6 +763,8 @@ export function computeDailyHistory(
 
       const prevTotal = prevB?.totalQty || 0;
       const currTotal = currB?.totalQty || 0;
+      const isAfter13 = meta.isAfter13 || (meta.sortValue > 0 && dKey > cutoffDateKey);
+
       const dateRecovered = prevTotal > currTotal ? prevTotal - currTotal : 0;
       const dateAdded = currTotal > prevTotal ? currTotal - prevTotal : 0;
 
@@ -779,8 +800,8 @@ export function computeDailyHistory(
         dateLabel: meta.dateLabel,
         shortDate: meta.shortDate,
         sortValue: meta.sortValue,
-        isAfter13: meta.isAfter13,
-        baseQty: baseQtyByDateKey.get(dKey) ?? (meta.isAfter13 ? currTotal : prevTotal),
+        isAfter13,
+        baseQty: isAfter13 ? 0 : (baseQtyByDateKey.get(dKey) ?? (meta.isAfter13 ? 0 : prevTotal)),
         prevQty: prevTotal,
         currQty: currTotal,
         recoveredQty: dateRecovered,
@@ -822,17 +843,8 @@ export function computeDailyHistory(
       finalDateLabel.length >= 5 ? finalDateLabel.slice(0, 5) : snap.label;
     const isBase = snap.id === baselineSnapId || idx === 0;
 
-    // Total on this file's own final date in Column S (or full baseline / undated fallback)
-    const fileDateBucket = maps.byOriginDate.get(finalDateKey);
-    const undatedFallbackBucket =
-      !fileDateBucket && snap.criteria?.positionMatchMode === 'all_positions'
-        ? maps.byOriginDate.get('SEM_DATA')
-        : undefined;
-    const fileDateBaseQty = fileDateBucket
-      ? fileDateBucket.totalQty
-      : undatedFallbackBucket
-        ? undatedFallbackBucket.totalQty
-        : 0;
+    // Saldo real do Arquivo Base (13/11) na coluna BASE - nunca zera para 0 peças nos dias seguintes
+    const fileDateBaseQty = baseRealBalance;
 
     if (idx === 0) {
       for (const bucket of maps.byOriginDate.values()) {
@@ -842,7 +854,7 @@ export function computeDailyHistory(
           shortDate: bucket.shortDate,
           sortValue: bucket.sortValue,
           isAfter13: bucket.isAfter13,
-          initialQty: baseQtyByDateKey.get(bucket.dateKey) ?? bucket.totalQty,
+          initialQty: bucket.isAfter13 ? 0 : (baseQtyByDateKey.get(bucket.dateKey) ?? bucket.totalQty),
           totalRecovered: 0,
           totalAdded: 0,
           prevPending: bucket.totalQty,
@@ -859,15 +871,18 @@ export function computeDailyHistory(
     if (!isBase && prevMap) {
       dateBreakdowns = computeOriginBreakdowns(prevMap.byOriginDate, maps.byOriginDate);
       for (const bd of dateBreakdowns) {
-        if (bd.isAfter13) recoveredAfter13 += bd.recoveredQty;
-        else recoveredBefore13 += bd.recoveredQty;
+        if (bd.isAfter13) {
+          recoveredAfter13 += bd.recoveredQty;
+        } else {
+          recoveredBefore13 += bd.recoveredQty;
+        }
         addedStep += bd.addedQty;
 
         const prevAcc = accByOrigin.get(bd.dateKey);
         if (prevAcc) {
           prevAcc.totalRecovered += bd.recoveredQty;
           prevAcc.totalAdded += bd.addedQty;
-          if (baseQtyByDateKey.has(bd.dateKey)) {
+          if (!bd.isAfter13 && baseQtyByDateKey.has(bd.dateKey)) {
             prevAcc.initialQty = baseQtyByDateKey.get(bd.dateKey)!;
           }
         } else {
@@ -877,7 +892,7 @@ export function computeDailyHistory(
             shortDate: bd.shortDate,
             sortValue: bd.sortValue,
             isAfter13: bd.isAfter13,
-            initialQty: baseQtyByDateKey.get(bd.dateKey) ?? bd.currQty,
+            initialQty: bd.isAfter13 ? 0 : (baseQtyByDateKey.get(bd.dateKey) ?? bd.prevQty),
             totalRecovered: bd.recoveredQty,
             totalAdded: bd.addedQty,
             prevPending: bd.prevQty,
@@ -891,7 +906,11 @@ export function computeDailyHistory(
       accAddedStep += addedStep;
     }
 
-    const pendingBeforeTotal = prevMap ? prevMap.sumBefore13 + prevMap.sumAfter13 : 0;
+    // Pendente Antes: saldo final consolidado de como o dia anterior encerrou
+    const pendingBeforeTotal = prevMap
+      ? prevMap.sumBefore13 + prevMap.sumAfter13
+      : baseRealBalance;
+    // Pendentes Agora: saldo final consolidado de como o dia atual (até D-1) encerrou
     const pendingTotal = maps.sumBefore13 + maps.sumAfter13;
 
     rows.push({
@@ -938,22 +957,17 @@ export function computeDailyHistory(
       return b.dateLabel.localeCompare(a.dateLabel, 'pt-BR');
     });
 
-  let totalAccBase = 0;
-  for (const item of accumulatedList) {
-    totalAccBase += item.initialQty;
-  }
-
   const latestRow = rows[rows.length - 1];
   return {
     dailyHistoryRows: rows,
     historyTotals: {
-      totalBase: totalAccBase,
+      totalBase: baseRealBalance,
       recoveredBefore13: accRecoveredBefore13,
       recoveredAfter13: accRecoveredAfter13,
       totalRecovered: accRecoveredBefore13 + accRecoveredAfter13,
       addedStep: accAddedStep,
-      prevPending: latestRow ? latestRow.pendingBeforeTotal : 0,
-      latestPending: latestRow ? latestRow.pendingTotal : 0,
+      prevPending: latestRow ? latestRow.pendingBeforeTotal : baseRealBalance,
+      latestPending: latestRow ? latestRow.pendingTotal : baseRealBalance,
     },
     accumulatedOriginList: accumulatedList,
   };

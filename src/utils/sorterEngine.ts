@@ -14,7 +14,11 @@ import {
   parseFlexibleDate,
   parseFlexibleNumber,
 } from './excelParser';
-import { getOngoingDayCutoffIso } from './snapshotStorage';
+import {
+  getOngoingDayCutoffIso,
+  getSorterReportDateKey,
+  subtractDaysIso,
+} from './snapshotStorage';
 
 export const CANONICAL_SORTERS = ['SORTER01', 'SORTER02', 'SORTER03'] as const;
 export const HOURS_48 = 48;
@@ -966,9 +970,10 @@ export function extractSorterAvailableDays(
   const calendarKeys = Array.from(dayMap.values())
     .filter((d) => d.isCalendarDate)
     .map((d) => d.key);
+  const reportDateIso = getSorterReportDateKey(snapshot);
   const cutoffIso =
     calendarKeys.length > 0
-      ? getOngoingDayCutoffIso(snapshot.extractedAtIso, calendarKeys)
+      ? getOngoingDayCutoffIso(snapshot.extractedAtIso, calendarKeys, { reportDateIso })
       : null;
 
   return Array.from(dayMap.values())
@@ -1028,9 +1033,10 @@ export function extractSorterAnalytics(
       const info = getSorterCalendarDayInfo(b.t > 0 ? b.t : null, b.c, b.d, b.l);
       if (info.isCalendarDate) calendarKeys.add(info.key);
     }
+    const reportDateIso = getSorterReportDateKey(snapshot);
     const cutoffIso =
       calendarKeys.size > 0
-        ? getOngoingDayCutoffIso(snapshot.extractedAtIso, calendarKeys)
+        ? getOngoingDayCutoffIso(snapshot.extractedAtIso, calendarKeys, { reportDateIso })
         : null;
 
     cloudBuckets = cutoffIso
@@ -1087,9 +1093,10 @@ export function extractSorterAnalytics(
         const info = getSorterCalendarDayInfo(r.timestampMs, r.isCalendarDate, r.dateKey, r.dateLabel);
         if (info.isCalendarDate) calendarKeys.add(info.key);
       }
+      const reportDateIso = getSorterReportDateKey(snapshot);
       const cutoffIso =
         calendarKeys.size > 0
-          ? getOngoingDayCutoffIso(snapshot.extractedAtIso, calendarKeys)
+          ? getOngoingDayCutoffIso(snapshot.extractedAtIso, calendarKeys, { reportDateIso })
           : null;
       rawRows = cutoffIso
         ? ext.rows.filter((r) => {
@@ -1536,9 +1543,12 @@ function sortSorters(aName: string, bName: string): number {
 }
 
 function getEffectiveSorterDateIso(snapshot: SorterSavedSnapshot): string {
+  const reportDate = getSorterReportDateKey(snapshot);
   const avail = extractSorterAvailableDays(snapshot).filter((d) => d.isCalendarDate);
-  const last = avail[avail.length - 1];
-  return last ? last.key : snapshot.extractedDate;
+  if (avail.length > 0) {
+    return subtractDaysIso(reportDate, 1);
+  }
+  return reportDate;
 }
 
 export function computeSorterDailyHistory(
