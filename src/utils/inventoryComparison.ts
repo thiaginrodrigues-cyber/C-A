@@ -8,15 +8,17 @@ import type {
 import { extractTransientData, filterExtractionResult } from './excelParser';
 import { getLocationColor } from './locationColors';
 import {
-  deduplicateSnapshotsByFinalDate,
+  deduplicateSnapshotsByReportDate,
   detectIsoDateFromFilename,
   findBaselineSnapshot,
   formatIsoDatePtBr,
-  getOngoingDayCutoffIso,
+  getBaselineCutoffDateKey,
+  getSnapshotCutoffDateKey,
   getSnapshotFinalDateKey,
   getSnapshotReportDateKey,
   isBaseline1311Snapshot,
   isPicking1311Baseline,
+  subtractDaysIso,
 } from './snapshotStorage';
 
 export type CompareScope = 'until_13' | 'after_13' | 'before_and_after';
@@ -138,20 +140,47 @@ export function applyOngoingDayCutoff(
   snap: SavedSnapshot
 ): TransientExtractionResult {
   const isBase = isPicking1311Baseline(snap);
-  const calendarKeys = ext.days.filter((d) => d.isCalendarDate).map((d) => d.key);
-  const reportDateIso = getSnapshotReportDateKey(snap);
-  const cutoffIso = getOngoingDayCutoffIso(snap.extractedAtIso, calendarKeys, {
-    isBaseline: isBase,
-    reportDateIso,
-  });
 
-  const needsFilter = ext.days.some((d) => d.isCalendarDate && d.key >= cutoffIso);
+  if (isBase) {
+    // Baseline 13/11 keeps all records up to its 13/11 anchor date and is never zeroed out
+    const baselineInclusiveCutoff = getBaselineCutoffDateKey(snap);
+    const hasRecordsAfterBaseline = ext.days.some(
+      (d) => d.isCalendarDate && d.key > baselineInclusiveCutoff
+    );
+    if (!hasRecordsAfterBaseline) return ext;
+    const keptRecords = ext.records.filter(
+      (r) => !r.isCalendarDate || r.dateKey <= baselineInclusiveCutoff
+    );
+    if (keptRecords.length === 0) return ext;
+    return {
+      ...ext,
+      records: keptRecords,
+      days: ext.days.filter((d) => !d.isCalendarDate || d.key <= baselineInclusiveCutoff),
+    };
+  }
+
+  // Always compute D-1 inclusive cutoff as Data do Relatório - 1 dia (e.g. 05.12 -> 04/12/2026)
+  const reportDateIso = getSnapshotReportDateKey(snap);
+  const inclusiveCutoffIso =
+    getSnapshotCutoffDateKey(snap) || subtractDaysIso(reportDateIso, 1);
+
+  const needsFilter = ext.days.some(
+    (d) => d.isCalendarDate && d.key > inclusiveCutoffIso
+  );
   if (!needsFilter) return ext;
+
+  const filteredRecords = ext.records.filter(
+    (r) => !r.isCalendarDate || r.dateKey <= inclusiveCutoffIso
+  );
+  // Protect sector initial baseline if all of its rows share the exact report date
+  if (snap.isBaseline && filteredRecords.length === 0 && ext.records.length > 0) {
+    return ext;
+  }
 
   return {
     ...ext,
-    records: ext.records.filter((r) => !r.isCalendarDate || r.dateKey < cutoffIso),
-    days: ext.days.filter((d) => !d.isCalendarDate || d.key < cutoffIso),
+    records: filteredRecords,
+    days: ext.days.filter((d) => !d.isCalendarDate || d.key <= inclusiveCutoffIso),
   };
 }
 
@@ -176,7 +205,7 @@ export function resolveComparisonSnapshots(
   afterSnapshotId: string,
   customAfterId: string | null
 ) {
-  const deduped = deduplicateSnapshotsByFinalDate(snapshots);
+  const deduped = deduplicateSnapshotsByReportDate(snapshots);
   const nonEmpty = deduped.filter((s) => isBaseline1311Snapshot(s) || snapshotHasRecords(s));
   const orderedSnapshots = nonEmpty.length > 0 ? nonEmpty : deduped;
 
@@ -674,12 +703,21 @@ export function computeDailyHistory(
 
   const baselineRawExt = baselineSnap ? extractTransientDataForSnapshot(baselineSnap) : null;
   const baselineFiltered = baselineRawExt ? filterExtractionResult(baselineRawExt, globalFilter) : null;
-  const baseRealBalance = baselineFiltered
-    ? baselineFiltered.records.reduce(
-        (sum, r) => sum + (Number.isFinite(r.quantity) ? r.quantity : 0),
-        0
-      )
-    : 0;
+  const baselinePositionOnly =
+    baselineRawExt && globalFilter.selectedDateKeys.length > 0
+      ? filterExtractionResult(baselineRawExt, {
+          selectedDateKeys: [],
+          position: globalFilter.position,
+        })
+      : baselineFiltered;
+
+  const sumRecs = (recs: TransientRecord[] | undefined) =>
+    (recs || []).reduce((sum, r) => sum + (Number.isFinite(r.quantity) ? r.quantity : 0), 0);
+
+  // Saldo real consolidado da BASE (13/11): nunca zera nos dias seguintes
+  const filteredBaseSum = sumRecs(baselineFiltered?.records);
+  const baseRealBalance =
+    filteredBaseSum > 0 ? filteredBaseSum : sumRecs(baselinePositionOnly?.records);
 
   const { baseByDateKey } = buildBaseRecordsByOriginDate(
     orderedSnapshots,

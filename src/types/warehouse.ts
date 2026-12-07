@@ -45,6 +45,8 @@ export interface TransientRecord {
   dateLabel: string; // DD/MM/YYYY or raw label
   dateSortValue: number;
   isCalendarDate: boolean;
+  ilpn?: string;
+  plt?: string;
   rawRow: ParsedCell[];
 }
 
@@ -203,6 +205,7 @@ export const GENERAL_STOCK_CATEGORIES = [
   'Avaria',
   'CQ',
   'Devolução',
+  'Expedição',
   'Importado',
   'Pendencias Importado',
   'Picking',
@@ -212,6 +215,7 @@ export const GENERAL_STOCK_CATEGORIES = [
   'Reintegração',
   'Sem endereço',
   'Sem utilização',
+  'Sorter',
   'Subida',
 ] as const;
 

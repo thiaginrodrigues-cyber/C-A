@@ -247,9 +247,9 @@ export function getOngoingDayCutoffIso(
   calendarDateKeys: Iterable<string>,
   options?: { isBaseline?: boolean; reportDateIso?: string | null }
 ): string {
-  const todayIso = getTodayIsoDate();
   if (options?.isBaseline) {
-    return todayIso;
+    // Never strip baseline (e.g. 13/11) records regardless of current calendar date
+    return '9999-12-31';
   }
 
   if (options?.reportDateIso && /^\d{4}-\d{2}-\d{2}$/.test(options.reportDateIso)) {
@@ -263,7 +263,7 @@ export function getOngoingDayCutoffIso(
   }
 
   if (!maxFileIso) {
-    return todayIso;
+    return getTodayIsoDate();
   }
 
   return maxFileIso;
@@ -310,6 +310,13 @@ export function detectIsoDateFromFilename(fileName: string): string | null {
   for (let i = brMatches.length - 1; i >= 0; i--) {
     const m = brMatches[i];
     if (!m) continue;
+    // Skip version numbers like v1.2 or rev2.0
+    const matchStart = m.index ?? 0;
+    const leadingChar = m[0]?.[0] ?? '';
+    if (/[vV]/.test(leadingChar) && !m[3] && !m[6]) {
+      const prevChar = matchStart > 0 ? base[matchStart - 1] ?? '' : '';
+      if (!prevChar || /[^a-zA-Z0-9]/.test(prevChar)) continue;
+    }
     const day = Number(m[1] ?? m[4]);
     const month = Number(m[2] ?? m[5]);
     const rawYear = m[3] ?? m[6];
@@ -320,7 +327,34 @@ export function detectIsoDateFromFilename(fileName: string): string | null {
     }
   }
 
+  // 3. Compact 8-digit Brazilian date: DDMMYYYY (e.g. 05122026)
+  const compactMatches = Array.from(
+    base.matchAll(/(?:^|[^\d])(\d{2})(\d{2})(20\d{2})(?=$|[^\d])/g)
+  );
+  for (let i = compactMatches.length - 1; i >= 0; i--) {
+    const m = compactMatches[i];
+    if (!m) continue;
+    const day = Number(m[1]);
+    const month = Number(m[2]);
+    const year = Number(m[3]);
+    if (isValidCalendarParts(year, month, day)) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
   return null;
+}
+
+export function buildReportDateSnapshotId(
+  prefix: string,
+  reportDateIso: string,
+  isBaseline = false
+): string {
+  const safePrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(reportDateIso)
+    ? reportDateIso
+    : getTodayIsoDate();
+  return isBaseline ? `${safePrefix}_base_${safeDate}` : `${safePrefix}_${safeDate}`;
 }
 
 export function isBaseline1311Snapshot(snap: SavedSnapshot): boolean {
@@ -470,8 +504,11 @@ export function getSnapshotReportDateKey(
   snap: SavedSnapshot,
   rawMaxCalendarDate?: string | null
 ): string {
-  const fromName = detectIsoDateFromFilename(snap.workbook.fileName);
+  const fromName = detectIsoDateFromFilename(snap.workbook?.fileName || '');
   if (fromName) return fromName;
+
+  const fromLabel = detectIsoDateFromFilename(snap.label || '');
+  if (fromLabel) return fromLabel;
 
   // Keep demo/pinned 13/11 baseline anchored on 13/11 when filename has no date
   if (
@@ -482,14 +519,16 @@ export function getSnapshotReportDateKey(
     return snap.extractedDate;
   }
 
+  // Prefer stored Data do Relatório over compacted/D-1 sheet dates to avoid double D-1 shifting
+  if (snap.extractedDate && /^\d{4}-\d{2}-\d{2}$/.test(snap.extractedDate)) {
+    return snap.extractedDate;
+  }
+
   const sheet = snap.workbook.sheets[snap.selectedSheetIndex] || snap.workbook.sheets[0];
   const maxDateInSheet =
     rawMaxCalendarDate ?? detectMaxCalendarDateFromSheet(sheet, snap.criteria);
   if (maxDateInSheet) return maxDateInSheet;
 
-  if (snap.extractedDate && /^\d{4}-\d{2}-\d{2}$/.test(snap.extractedDate)) {
-    return snap.extractedDate;
-  }
   return getTodayIsoDate();
 }
 
@@ -561,11 +600,13 @@ export function deduplicateSnapshotsByFinalDate(list: SavedSnapshot[]): SavedSna
 export function getSorterReportDateKey(snap: SorterSavedSnapshot): string {
   const fromName = detectIsoDateFromFilename(snap.workbook?.fileName || '');
   if (fromName) return fromName;
-  if (snap.maxFileTimestampMs && Number.isFinite(snap.maxFileTimestampMs)) {
-    return formatLocalDateIso(snap.maxFileTimestampMs);
-  }
+  const fromLabel = detectIsoDateFromFilename(snap.label || '');
+  if (fromLabel) return fromLabel;
   if (snap.extractedDate && /^\d{4}-\d{2}-\d{2}$/.test(snap.extractedDate)) {
     return snap.extractedDate;
+  }
+  if (snap.maxFileTimestampMs && Number.isFinite(snap.maxFileTimestampMs)) {
+    return formatLocalDateIso(snap.maxFileTimestampMs);
   }
   return getTodayIsoDate();
 }
@@ -593,6 +634,8 @@ export function deduplicateSorterSnapshotsByReportDate(
 export function getGeneralStockReportDateKey(record: GeneralStockFileRecord): string {
   const fromName = detectIsoDateFromFilename(record.workbook?.fileName || '');
   if (fromName) return fromName;
+  const fromLabel = detectIsoDateFromFilename(record.label || '');
+  if (fromLabel) return fromLabel;
   if (record.detectedDate && /^\d{4}-\d{2}-\d{2}$/.test(record.detectedDate)) {
     return record.detectedDate;
   }

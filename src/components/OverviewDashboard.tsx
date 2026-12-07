@@ -1,8 +1,10 @@
 import React, { useEffect, useId, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, ArrowRight, Clock, Eye, Search, Settings2, ShieldAlert, Upload, X } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import type {
   CriteriaConfig,
+  GeneralStockFileRecord,
   GlobalFilterState,
   SavedSnapshot,
   SheetColumnInfo,
@@ -10,7 +12,13 @@ import type {
   TransientFamily,
   TransientRecord,
 } from '../types/warehouse';
-import { formatPtBrNumber } from '../utils/excelParser';
+import {
+  classifyTransientPosition,
+  formatPtBrNumber,
+  parseFlexibleDate,
+  parseFlexibleNumber,
+} from '../utils/excelParser';
+import { getReportDefaultIsoDate } from '../utils/generalStockEngine';
 import {
   buildBaseRecordsByOriginDate,
   computeOverviewReconciledStats,
@@ -53,6 +61,7 @@ interface OverviewDashboardProps {
   onOpenDetailedHistory?: () => void;
   accentHex?: string;
   accentSoftHex?: string;
+  generalStockFiles?: GeneralStockFileRecord[];
 }
 
 interface LocationCardItem {
@@ -169,6 +178,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   onOpenDetailedHistory,
   accentHex = '#3B82F6',
   accentSoftHex = '#60A5FA',
+  generalStockFiles = [],
 }) => {
   const uid = useId();
   const [highlightedCode, setHighlightedCode] = useState<string | null>(null);
@@ -327,14 +337,18 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       qty: number;
       rowCount: number;
     }
-    interface TierPosEntry {
+    interface TierRecordEntry {
+      rowNumber: number;
       rawPosition: string;
       normalizedCode: string;
       family: TransientFamily;
-      qty: number;
-      rowCount: number;
-      latestDateLabel: string;
-      latestSort: number;
+      ilpn?: string;
+      plt?: string;
+      dateLabel: string;
+      dateSortValue: number;
+      quantity: number;
+      color: string;
+      sharePct: number;
     }
     const buckets: Record<
       ActiveTimeAlertTier,
@@ -342,16 +356,115 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         qty: number;
         rowCount: number;
         locationMap: Map<string, TierLocEntry>;
-        positionMap: Map<string, TierPosEntry>;
+        recordsList: Omit<TierRecordEntry, 'color' | 'sharePct'>[];
       }
     > = {
-      decision_48h: { qty: 0, rowCount: 0, locationMap: new Map(), positionMap: new Map() },
-      critical_7d: { qty: 0, rowCount: 0, locationMap: new Map(), positionMap: new Map() },
-      adjustable_over_7d: { qty: 0, rowCount: 0, locationMap: new Map(), positionMap: new Map() },
+      decision_48h: { qty: 0, rowCount: 0, locationMap: new Map(), recordsList: [] },
+      critical_7d: { qty: 0, rowCount: 0, locationMap: new Map(), recordsList: [] },
+      adjustable_over_7d: { qty: 0, rowCount: 0, locationMap: new Map(), recordsList: [] },
     };
     let totalQty = 0;
 
-    for (const rec of scopedActiveRecords) {
+    let sourceRecords: Array<{
+      rowNumber: number;
+      rawPosition: string;
+      normalizedCode: string;
+      family: TransientFamily;
+      ilpn?: string;
+      plt?: string;
+      dateKey: string;
+      dateLabel: string;
+      dateSortValue: number;
+      isCalendarDate: boolean;
+      quantity: number;
+    }> = [];
+
+    if (moduleKind === 'picking' && generalStockFiles && generalStockFiles.length > 0) {
+      for (const report of generalStockFiles) {
+        const sheet = report.workbook?.sheets[report.selectedSheetIndex ?? 0] || report.workbook?.sheets[0];
+        if (!sheet || !sheet.rows) continue;
+        const startRow = sheet.hasDetectedHeader ? 1 : 0;
+        const fallbackIso = getReportDefaultIsoDate(report) || report.detectedDate || '2026-12-07';
+        const fallbackLabel = formatIsoDatePtBr(fallbackIso);
+
+        for (let r = startRow; r < sheet.rows.length; r++) {
+          const row = sheet.rows[r];
+          if (!row || row.every((c: any) => (c?.formatted ?? '').trim() === '')) continue;
+          const rawPos = (row[2]?.formatted || String(row[2]?.raw ?? '')).trim(); // Column C
+          if (!rawPos) continue;
+
+          const normUpper = rawPos.toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+          if (/^C[1-5]/.test(normUpper)) continue; // exclude C1-C5 (position of stock)
+
+          const classification = classifyTransientPosition(rawPos);
+          if (!classification || !['PICSHORT', 'SUBIDA', 'RUA'].includes(classification.family)) {
+            continue;
+          }
+
+          const qty = parseFlexibleNumber(row[11]?.raw ?? row[11]?.formatted ?? 0, true); // Column L
+          if (qty < 0) continue;
+
+          let ilpn = (row[4]?.formatted || String(row[4]?.raw ?? '')).trim(); // Column E
+          let plt = (row[15]?.formatted || String(row[15]?.raw ?? '')).trim(); // Column P
+
+          if (!ilpn || ilpn === '-' || ilpn === '') {
+            for (const cell of row) {
+              const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
+              if (/^i?LPN/i.test(val)) {
+                ilpn = val;
+                break;
+              }
+            }
+          }
+          if (!plt || plt === '-' || plt === '') {
+            for (const cell of row) {
+              const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
+              if (/^PLT/i.test(val) || /^PALLET/i.test(val)) {
+                plt = val;
+                break;
+              }
+            }
+          }
+
+          let dateKey = fallbackIso;
+          let dateLabel = fallbackLabel;
+          let isCalendarDate = /^\d{4}-\d{2}-\d{2}$/.test(fallbackIso);
+
+          for (let c = 0; c < row.length; c++) {
+            const cell = row[c];
+            const parsed = parseFlexibleDate(cell);
+            if (parsed.isCalendarDate) {
+              dateKey = parsed.key;
+              dateLabel = parsed.label;
+              isCalendarDate = true;
+              break;
+            }
+          }
+
+          const dateSortValue = Number(dateKey.replace(/-/g, '')) || 0;
+
+          sourceRecords.push({
+            rowNumber: r + 1,
+            rawPosition: rawPos,
+            normalizedCode: classification.normalizedCode,
+            family: classification.family,
+            ilpn: ilpn || '-',
+            plt: plt || '-',
+            dateKey,
+            dateLabel,
+            dateSortValue,
+            isCalendarDate,
+            quantity: qty,
+          });
+        }
+      }
+    }
+
+    if (sourceRecords.length === 0) {
+      sourceRecords = scopedActiveRecords;
+    }
+
+    for (const rec of sourceRecords) {
       if (rec.quantity < 0) continue;
       const tier = classifyCalendarDateTier(rec.dateKey, rec.isCalendarDate, refMs);
       if (tier === 'undated') continue;
@@ -371,23 +484,17 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       b.locationMap.set(rec.normalizedCode, locExisting);
 
       const cleanRaw = (rec.rawPosition || '').trim() || rec.normalizedCode;
-      const posKey = `${rec.normalizedCode}__${cleanRaw}`;
-      const posExisting = b.positionMap.get(posKey) || {
+      b.recordsList.push({
+        rowNumber: rec.rowNumber,
         rawPosition: cleanRaw,
         normalizedCode: rec.normalizedCode,
         family: rec.family,
-        qty: 0,
-        rowCount: 0,
-        latestDateLabel: rec.dateLabel,
-        latestSort: rec.dateSortValue,
-      };
-      posExisting.qty += rec.quantity;
-      posExisting.rowCount += 1;
-      if (rec.dateSortValue >= posExisting.latestSort) {
-        posExisting.latestSort = rec.dateSortValue;
-        posExisting.latestDateLabel = rec.dateLabel;
-      }
-      b.positionMap.set(posKey, posExisting);
+        ilpn: rec.ilpn || '-',
+        plt: rec.plt || '-',
+        dateLabel: rec.dateLabel,
+        dateSortValue: rec.dateSortValue,
+        quantity: rec.quantity,
+      });
     }
 
     const toStat = (tier: ActiveTimeAlertTier) => {
@@ -401,21 +508,21 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           sharePct: tierPositive > 0 && g.qty > 0 ? (g.qty / tierPositive) * 100 : 0,
         }));
       const groupColorMap = new Map(groups.map((g) => [g.code, g.color]));
-      const positions = Array.from(b.positionMap.values())
-        .sort((x, y) => Math.abs(y.qty) - Math.abs(x.qty))
-        .map((p) => ({
-          ...p,
-          color: groupColorMap.get(p.normalizedCode) || FAMILY_COLORS[p.family],
-          sharePct: tierPositive > 0 && p.qty > 0 ? (p.qty / tierPositive) * 100 : 0,
+      const recordsList = b.recordsList
+        .sort((x, y) => y.dateSortValue - x.dateSortValue || x.rowNumber - y.rowNumber)
+        .map((r) => ({
+          ...r,
+          color: groupColorMap.get(r.normalizedCode) || FAMILY_COLORS[r.family],
+          sharePct: tierPositive > 0 && r.quantity > 0 ? (r.quantity / tierPositive) * 100 : 0,
         }));
 
       return {
         qty: b.qty,
         rowCount: b.rowCount,
         locationsCount: b.locationMap.size,
-        positionsCount: b.positionMap.size,
+        recordsCount: b.recordsList.length,
         groups,
-        positions,
+        recordsList,
         sharePct: totalQty > 0 && b.qty > 0 ? (b.qty / totalQty) * 100 : 0,
       };
     };
@@ -425,7 +532,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       critical7d: toStat('critical_7d'),
       adjustableOver7d: toStat('adjustable_over_7d'),
     };
-  }, [scopedActiveRecords]);
+  }, [scopedActiveRecords, generalStockFiles, moduleKind]);
 
   const tierFilteredActiveRecords = useMemo(() => {
     if (selectedTier === 'ALL') return scopedActiveRecords;
@@ -1462,18 +1569,20 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 ? deadlineTiers.critical7d
                 : deadlineTiers.adjustableOver7d;
           const tierGroups = tierStats.groups;
-          const tierPositions = tierStats.positions;
+          const tierRecords = tierStats.recordsList;
 
           const q = tierModalSearch.trim().toLowerCase();
-          const filteredPositions = tierPositions.filter((pos) => {
-            if (tierModalLocFilter !== 'ALL' && pos.normalizedCode !== tierModalLocFilter) {
+          const filteredRecords = tierRecords.filter((rec) => {
+            if (tierModalLocFilter !== 'ALL' && rec.normalizedCode !== tierModalLocFilter) {
               return false;
             }
             if (!q) return true;
             return (
-              pos.rawPosition.toLowerCase().includes(q) ||
-              pos.normalizedCode.toLowerCase().includes(q) ||
-              pos.family.toLowerCase().includes(q)
+              rec.rawPosition.toLowerCase().includes(q) ||
+              (rec.ilpn || '').toLowerCase().includes(q) ||
+              (rec.plt || '').toLowerCase().includes(q) ||
+              rec.normalizedCode.toLowerCase().includes(q) ||
+              rec.dateLabel.toLowerCase().includes(q)
             );
           });
 
@@ -1483,7 +1592,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             <div
               role="dialog"
               aria-modal="true"
-              aria-label={`Posições em ${meta.title} — ${meta.tag}`}
+              aria-label={`Linhas em ${meta.title} — ${meta.tag}`}
               className="fixed inset-0 z-50 flex flex-col bg-[#070A11]/97 text-slate-100 backdrop-blur-2xl"
             >
               {/* Top Bar */}
@@ -1501,8 +1610,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                     <p className="text-xs text-slate-400 tabular-nums">
                       {tierGroups.length}{' '}
                       {tierGroups.length === 1 ? 'local' : 'locais'} ·{' '}
-                      {tierPositions.length}{' '}
-                      {tierPositions.length === 1 ? 'posição' : 'posições'}
+                      {tierRecords.length}{' '}
+                      {tierRecords.length === 1 ? 'linha' : 'linhas'}
                     </p>
                   </div>
                 </div>
@@ -1514,8 +1623,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                       type="text"
                       value={tierModalSearch}
                       onChange={(e) => setTierModalSearch(e.target.value)}
-                      placeholder="Buscar posição ou local..."
-                      className="h-9 w-56 rounded-lg border border-white/[0.1] bg-white/[0.04] pl-8 pr-8 text-xs text-white placeholder:text-slate-500 focus:border-white/25 focus:outline-none sm:w-64"
+                      placeholder="Buscar posição, ILPN, PLT ou local..."
+                      className="h-9 w-64 rounded-lg border border-white/[0.1] bg-white/[0.04] pl-8 pr-8 text-xs text-white placeholder:text-slate-500 focus:border-white/25 focus:outline-none sm:w-72"
                     />
                     {tierModalSearch && (
                       <button
@@ -1528,6 +1637,46 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                       </button>
                     )}
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const exportRows: any[] = [];
+                      tierGroups
+                        .filter((grp) => tierModalLocFilter === 'ALL' || tierModalLocFilter === grp.code)
+                        .forEach((grp) => {
+                          exportRows.push({
+                            'Posição / Local': grp.code,
+                            'ILPN': '—',
+                            'PLT': '—',
+                            'Local': grp.code,
+                            'Data': '—',
+                            'Quantidade': grp.qty,
+                            '% no Prazo': Number(grp.sharePct.toFixed(2)),
+                          });
+                          tierRecords
+                            .filter((r) => r.normalizedCode === grp.code)
+                            .forEach((rec) => {
+                              exportRows.push({
+                                'Posição / Local': rec.rawPosition,
+                                'ILPN': rec.ilpn?.trim() ? rec.ilpn : '-',
+                                'PLT': rec.plt?.trim() ? rec.plt : '-',
+                                'Local': rec.normalizedCode,
+                                'Data': rec.dateLabel,
+                                'Quantidade': rec.quantity,
+                                '% no Prazo': '',
+                              });
+                            });
+                        });
+                      const worksheet = XLSX.utils.json_to_sheet(exportRows);
+                      const workbook = XLSX.utils.book_new();
+                      XLSX.utils.book_append_sheet(workbook, worksheet, `Alerta_${tierKey}`);
+                      XLSX.writeFile(workbook, `alerta_${tierKey}_hierarquico_${new Date().toISOString().slice(0, 10)}.xlsx`);
+                    }}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.05] px-3.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.12] hover:text-white whitespace-nowrap shrink-0"
+                  >
+                    <span>Exportar Excel</span>
+                  </button>
 
                   <button
                     type="button"
@@ -1578,10 +1727,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   </div>
                   <div>
                     <div className="text-[11px] font-medium text-slate-400">
-                      Posições distintas
+                      Linhas individuais
                     </div>
                     <div className="mt-0.5 font-mono text-xl font-bold text-slate-200 tabular-nums sm:text-2xl">
-                      {formatPtBrNumber(tierStats.positionsCount)}
+                      {formatPtBrNumber(tierRecords.length)}
                     </div>
                   </div>
                   <div>
@@ -1601,7 +1750,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 {tierGroups.length > 0 && (
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
-                      <span>Locais neste prazo</span>
+                      <span>Locais neste prazo (Clique para ver ILPNs e PLTs)</span>
                       {tierModalLocFilter !== 'ALL' && (
                         <button
                           type="button"
@@ -1624,7 +1773,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                 prev === grp.code ? 'ALL' : grp.code
                               )
                             }
-                            className={`flex items-center gap-2.5 rounded-lg border px-3 py-1.5 text-left transition-colors ${
+                            className={`flex items-center gap-2.5 rounded-lg border px-3 py-1.5 text-left transition-colors cursor-pointer ${
                               activeLoc
                                 ? 'border-white/35 bg-white/[0.12] text-white'
                                 : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:bg-white/[0.07] hover:text-white'
@@ -1653,60 +1802,94 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 )}
               </div>
 
+              {tierModalLocFilter !== 'ALL' && (
+                <div className="border-b border-white/[0.06] bg-white/[0.02] px-6 py-2.5 flex items-center justify-between text-xs shrink-0">
+                  <span className="font-mono text-slate-300">
+                    Exibindo linhas detalhadas para a posição: <strong className="text-white">{tierModalLocFilter}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTierModalLocFilter('ALL')}
+                    className="font-mono text-blue-400 hover:text-blue-300 underline"
+                  >
+                    ← Voltar para resumo de posições ({tierGroups.length})
+                  </button>
+                </div>
+              )}
+
               {/* Full-Screen Positions Table */}
               <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4">
-                {filteredPositions.length === 0 ? (
+                {tierGroups.filter((grp) => tierModalLocFilter === 'ALL' || tierModalLocFilter === grp.code).length === 0 ? (
                   <div className="flex h-full min-h-[200px] items-center justify-center text-sm text-slate-500">
-                    Nenhuma posição encontrada para este filtro.
+                    Nenhum local encontrado.
                   </div>
                 ) : (
                   <table className="w-full border-collapse text-left text-xs sm:text-[13px]">
                     <thead className="sticky top-0 z-10 bg-[#070A11] border-b border-white/10 text-slate-400">
                       <tr>
-                        <th className="py-3 pr-4 font-medium">Posição</th>
+                        <th className="py-3 px-4 font-medium">Posição / Local</th>
+                        <th className="py-3 px-4 font-medium">ILPN</th>
+                        <th className="py-3 px-4 font-medium">PLT</th>
                         <th className="py-3 px-4 font-medium">Local</th>
-                        <th className="py-3 px-4 font-medium">Última Data</th>
-                        <th className="py-3 px-4 text-right font-medium">Registros</th>
+                        <th className="py-3 px-4 font-medium">Data</th>
                         <th className="py-3 px-4 text-right font-medium">Quantidade</th>
-                        <th className="py-3 pl-4 text-right font-medium">% no prazo</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/[0.06]">
-                      {filteredPositions.map((pos) => (
-                        <tr
-                          key={`${pos.normalizedCode}__${pos.rawPosition}`}
-                          className="transition-colors hover:bg-white/[0.04]"
-                        >
-                          <td className="py-2.5 pr-4 font-mono font-semibold text-white">
-                            {pos.rawPosition}
-                          </td>
-                          <td className="py-2.5 px-4">
-                            <span className="inline-flex items-center gap-2 font-mono text-slate-300">
-                              <span
-                                className="h-2 w-2 rounded-sm shrink-0"
-                                style={{ backgroundColor: pos.color }}
-                              />
-                              <span>{pos.normalizedCode}</span>
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-4 font-mono text-slate-400">
-                            {pos.latestDateLabel}
-                          </td>
-                          <td className="py-2.5 px-4 text-right font-mono text-slate-400 tabular-nums">
-                            {formatPtBrNumber(pos.rowCount)}
-                          </td>
-                          <td className="py-2.5 px-4 text-right font-mono font-semibold text-white tabular-nums">
-                            {formatPtBrNumber(pos.qty)}
-                          </td>
-                          <td className="py-2.5 pl-4 text-right font-mono text-slate-400 tabular-nums">
-                            {pos.sharePct.toLocaleString('pt-BR', {
-                              minimumFractionDigits: 1,
-                              maximumFractionDigits: 1,
-                            })}
-                            %
-                          </td>
-                        </tr>
-                      ))}
+                      {tierGroups
+                        .filter((grp) => tierModalLocFilter === 'ALL' || tierModalLocFilter === grp.code)
+                        .filter((grp) => !q || grp.code.toLowerCase().includes(q) || tierRecords.some(r => r.normalizedCode === grp.code && ((r.ilpn || '').toLowerCase().includes(q) || (r.plt || '').toLowerCase().includes(q) || r.dateLabel.toLowerCase().includes(q))))
+                        .map((grp) => {
+                          const childRecords = tierRecords.filter(
+                            (r) => r.normalizedCode === grp.code &&
+                            (!q || r.rawPosition.toLowerCase().includes(q) || (r.ilpn || '').toLowerCase().includes(q) || (r.plt || '').toLowerCase().includes(q) || r.dateLabel.toLowerCase().includes(q))
+                          );
+                          return (
+                            <React.Fragment key={grp.code}>
+                              <tr className="bg-white/[0.08] font-mono font-semibold text-white">
+                                <td className="py-3 px-4">
+                                  <span className="inline-flex items-center gap-2.5">
+                                    <span
+                                      className="h-3 w-3 rounded-sm shrink-0"
+                                      style={{ backgroundColor: grp.color }}
+                                    />
+                                    <span>{grp.code}</span>
+                                    <span className="text-xs text-slate-400 font-normal">({grp.rowCount} {grp.rowCount === 1 ? 'linha' : 'linhas'})</span>
+                                  </span>
+                                </td>
+                                <td className="py-3 px-4 text-slate-400">—</td>
+                                <td className="py-3 px-4 text-slate-400">—</td>
+                                <td className="py-3 px-4 text-slate-300">{grp.code}</td>
+                                <td className="py-3 px-4 text-slate-400">—</td>
+                                <td className="py-3 px-4 text-right tabular-nums text-white">
+                                  {formatPtBrNumber(grp.qty)} <span className="text-xs text-slate-400 font-normal">({grp.sharePct.toFixed(1)}%)</span>
+                                </td>
+                              </tr>
+                              {childRecords.map((rec, rIdx) => (
+                                <tr key={`${rec.rowNumber}-${rec.normalizedCode}-${rIdx}`} className="hover:bg-white/[0.04] transition-colors">
+                                  <td className="py-2.5 px-4 pl-8 font-mono text-slate-300">
+                                    <span className="text-slate-500 mr-2">#{rec.rowNumber}</span> {rec.rawPosition}
+                                  </td>
+                                  <td className="py-2.5 px-4 font-mono text-slate-200">
+                                    {rec.ilpn?.trim() ? rec.ilpn : '-'}
+                                  </td>
+                                  <td className="py-2.5 px-4 font-mono text-slate-200">
+                                    {rec.plt?.trim() ? rec.plt : '-'}
+                                  </td>
+                                  <td className="py-2.5 px-4 font-mono text-slate-400">
+                                    {rec.normalizedCode}
+                                  </td>
+                                  <td className="py-2.5 px-4 font-mono text-slate-400">
+                                    {rec.dateLabel}
+                                  </td>
+                                  <td className="py-2.5 px-4 text-right font-mono font-medium text-white tabular-nums">
+                                    {formatPtBrNumber(rec.quantity)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </React.Fragment>
+                          );
+                        })}
                     </tbody>
                   </table>
                 )}

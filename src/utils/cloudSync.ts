@@ -1,48 +1,29 @@
 import {
-  collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocFromCache,
   getDocFromServer,
-  getDocs,
-  getDocsFromCache,
-  getDocsFromServer,
-  onSnapshot,
-  query,
   serverTimestamp,
   setDoc,
-  updateDoc,
-  where,
   type DocumentReference,
   type DocumentSnapshot,
-  type Query,
-  type QuerySnapshot,
-  type Unsubscribe,
 } from 'firebase/firestore';
 import {
   db,
-  handleFirestoreError,
   isFirestoreQuotaExceeded,
   isQuotaExceededError,
   markFirestoreQuotaExceeded,
-  OperationType,
 } from '../firebase';
 import type {
   CriteriaConfig,
   GeneralStockCloudBucket,
-  GeneralStockCloudSampleRow,
   GeneralStockFileRecord,
   GeneralStockMappingConfig,
   GeneralStockMappingRule,
-  HistoricoTotaisDoc,
-  HistoricoTotaisFaseSetorItem,
-  HistoricoTotaisPrazo,
   ParsedCell,
   ParsedSheetData,
   SavedSnapshot,
   SorterCloudBucket,
-  SorterCloudSampleRow,
   SorterCriteriaConfig,
   SorterSavedSnapshot,
   TransientFamily,
@@ -50,20 +31,19 @@ import type {
 import { colLetterToIndex, extractTransientData } from './excelParser';
 import {
   buildGeneralStockCloudPayloadData,
-  extractGeneralStockReportAnalytics,
-  getEffectiveAnalyticsIsoDate,
   getReportDefaultIsoDate,
   normalizeCategoryName,
   normalizeCompactKey,
   normalizePlainText,
 } from './generalStockEngine';
-import { buildSorterCloudPayloadData, extractSorterAnalytics } from './sorterEngine';
-import { extractTransientDataForSnapshot } from './inventoryComparison';
-import { classifyCalendarDateTier } from './timeAlertTiers';
+import { buildSorterCloudPayloadData } from './sorterEngine';
 import {
+  deduplicateGeneralStockFilesByReportDate,
   deduplicateSnapshotsByReportDate,
+  deduplicateSorterSnapshotsByReportDate,
   detectIsoDateFromFilename,
   formatIsoDatePtBr,
+  getGeneralStockReportDateKey,
   getSnapshotCutoffDateKey,
   getSnapshotReportDateKey,
   getSorterReportDateKey,
@@ -73,11 +53,22 @@ import {
   sortSnapshotsChronologically,
 } from './snapshotStorage';
 
-
 export const DEFAULT_PANEL_ID = 'principal';
+export const DEPARA_DOC_ID = 'depara_mapa';
+
+const MAX_DOC_BYTES = 860_000;
+const LOCAL_CACHE_PREFIX = 'transitolog_tab_cache_v3_';
+const DEPARA_LOCAL_CACHE_KEY = 'transitolog_depara_cloud_cache_v3';
+
+// Guarantees at most 1 Firestore network read per document per session unless forceServer=true
+const sessionReadCache = new Map<string, unknown>();
+
+export function clearSessionReadCache(): void {
+  sessionReadCache.clear();
+}
 
 export interface CloudCompactRecord {
-  d: string; // dateKey
+  d: string; // dateKey (Coluna S)
   l: string; // dateLabel
   s: number; // dateSortValue
   c: boolean; // isCalendarDate
@@ -85,17 +76,8 @@ export interface CloudCompactRecord {
   f: TransientFamily;
   q: number; // quantity
   n: number; // rowCount
-}
-
-export interface CloudSampleRow {
-  r: number; // rowNumber
-  p: string; // rawPosition
-  n: string; // normalizedCode
-  d: string; // dateLabel
-  q: number; // quantity
-  c0: string;
-  c1: string;
-  c2: string;
+  il?: string; // ILPN
+  pl?: string; // PLT
 }
 
 export interface CloudSnapshotDoc {
@@ -116,7 +98,17 @@ export interface CloudSnapshotDoc {
   quantityColLetter: string;
   dateColLetter: string;
   records: CloudCompactRecord[];
-  sampleRows: CloudSampleRow[];
+}
+
+export interface CloudTabSnapshotsBundleDoc {
+  id: string;
+  panelId: string;
+  tab: 'picking' | 'recebimento' | 'expedicao';
+  ownerUid: string;
+  isPublished: boolean;
+  baselineSnapshotId: string;
+  latestSnapshotId: string;
+  snapshots: CloudSnapshotDoc[];
 }
 
 export interface CloudPanelLoadResult {
@@ -128,20 +120,156 @@ export interface CloudPanelLoadResult {
   snapshots: SavedSnapshot[];
 }
 
+export interface CloudSorterSnapshotDoc {
+  id: string;
+  panelId: string;
+  ownerUid: string;
+  isPublished: boolean;
+  label: string;
+  fileName: string;
+  fileSize: number;
+  extension: string;
+  sheetName: string;
+  hasDetectedHeader: boolean;
+  extractedDate: string;
+  extractedAtIso: string;
+  colFLetter: string;
+  colGLetter: string;
+  colHLetter: string;
+  dateColLetter: string;
+  colFHeader: string;
+  colGHeader: string;
+  colHHeader: string;
+  dateHeader: string;
+  referenceMode: string;
+  maxFileDateIso: string;
+  buckets: SorterCloudBucket[];
+}
+
+export interface CloudTabSorterBundleDoc {
+  id: string;
+  panelId: string;
+  tab: 'sorter';
+  ownerUid: string;
+  isPublished: boolean;
+  snapshots: CloudSorterSnapshotDoc[];
+}
+
+export interface CloudSorterLoadResult {
+  exists: boolean;
+  isPublished: boolean;
+  ownerUid: string | null;
+  snapshots: SorterSavedSnapshot[];
+}
+
+export interface CloudGeneralStockReportDoc {
+  id: string;
+  panelId: string;
+  ownerUid: string;
+  isPublished: boolean;
+  label: string;
+  fileName: string;
+  fileSize: number;
+  extension: string;
+  sheetName: string;
+  selectedSheetIndex: number;
+  detectedDate: string;
+  uploadedAtIso: string;
+  colPosHeader: string;
+  colLHeader: string;
+  colMHeader: string;
+  colNHeader: string;
+  buckets: GeneralStockCloudBucket[];
+}
+
+export interface CloudTabGeneralStockBundleDoc {
+  id: string;
+  panelId: string;
+  tab: 'estoque_geral';
+  ownerUid: string;
+  isPublished: boolean;
+  reports: CloudGeneralStockReportDoc[];
+}
+
+export interface CloudDeParaDoc {
+  id: string;
+  isPublished: boolean;
+  ownerUid: string;
+  fileName: string;
+  sheetName: string;
+  uploadedAtIso: string;
+  ignoredRowsCount: number;
+  byCategory?: Record<string, string[]>;
+  packedRules?: string[];
+  rules?: { v: string; k?: string; ck?: string; c: string; rc?: string }[];
+}
+
+export interface CloudGeneralStockLoadResult {
+  exists: boolean;
+  isPublished: boolean;
+  ownerUid: string | null;
+  reports: GeneralStockFileRecord[];
+  mapping: GeneralStockMappingConfig | null;
+}
+
+export interface PublishSnapshotsResult {
+  publishedDatesMap: Map<string, string>;
+  publishedHashesMap: Map<string, string>;
+  orderedDateLabels: string[];
+}
+
 export function sanitizeFirestoreId(id: string): string {
   const cleaned = id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
   return cleaned || `id_${Date.now()}`;
 }
 
-export function getSorterCloudPanelId(panelId: string = DEFAULT_PANEL_ID): string {
-  return sanitizeFirestoreId(`${panelId}_sorter`).slice(0, 64);
+export const ESTOQUE_GERAL_DOC_ID = 'estoque_geral';
+export const PICKING_DOC_ID = 'picking';
+export const SORTER_DOC_ID = 'sorter';
+export const RECEBIMENTO_DOC_ID = 'recebimento';
+export const EXPEDICAO_DOC_ID = 'expedicao';
+
+export function getSorterCloudPanelId(_panelId: string = DEFAULT_PANEL_ID): string {
+  return SORTER_DOC_ID;
 }
 
 export function getSectorCloudPanelId(
-  panelId: string = DEFAULT_PANEL_ID,
-  sector: 'recebimento' | 'expedicao'
+  _panelId: string = DEFAULT_PANEL_ID,
+  sector: 'recebimento' | 'expedicao' = 'recebimento'
 ): string {
-  return sanitizeFirestoreId(`${panelId}_${sector}`).slice(0, 64);
+  return sector === 'recebimento' ? RECEBIMENTO_DOC_ID : EXPEDICAO_DOC_ID;
+}
+
+export function getTabDocIdForSnapshots(panelIdOrTab: string = DEFAULT_PANEL_ID): {
+  docId: string;
+  tab: 'picking' | 'recebimento' | 'expedicao';
+} {
+  const clean = sanitizeFirestoreId(panelIdOrTab).toLowerCase();
+  if (
+    clean === 'recebimento' ||
+    clean.includes('recebimento') ||
+    clean.endsWith('_recebimento') ||
+    clean.endsWith('_tab_recebimento')
+  ) {
+    return { docId: RECEBIMENTO_DOC_ID, tab: 'recebimento' };
+  }
+  if (
+    clean === 'expedicao' ||
+    clean.includes('expedicao') ||
+    clean.endsWith('_expedicao') ||
+    clean.endsWith('_tab_expedicao')
+  ) {
+    return { docId: EXPEDICAO_DOC_ID, tab: 'expedicao' };
+  }
+  return { docId: PICKING_DOC_ID, tab: 'picking' };
+}
+
+export function getTabDocIdForSorter(_panelId?: string): string {
+  return SORTER_DOC_ID;
+}
+
+export function getTabDocIdForGeneralStock(_panelId?: string): string {
+  return ESTOQUE_GERAL_DOC_ID;
 }
 
 export function getPanelIdFromUrl(): string {
@@ -166,11 +294,16 @@ export function buildShareUrl(
   panelId: string = DEFAULT_PANEL_ID,
   readOnly = true
 ): string {
-  if (typeof window === 'undefined') return '';
-  const url = new URL(window.location.href);
-  if (url.hostname.startsWith('ais-dev-')) {
-    url.hostname = url.hostname.replace(/^ais-dev-/, 'ais-pre-');
+  if (readOnly && panelId === DEFAULT_PANEL_ID) {
+    return 'https://ais-pre-e6nhj4kxdsxxndfus2nwm4-232220072253.us-west2.run.app/?modo=leitura';
   }
+  if (typeof window === 'undefined') return 'https://ais-pre-e6nhj4kxdsxxndfus2nwm4-232220072253.us-west2.run.app/?modo=leitura';
+  let origin = window.location.origin;
+  if (origin.includes('ais-dev-')) {
+    origin = origin.replace('ais-dev-', 'ais-pre-');
+  }
+  const url = new URL(origin);
+  url.pathname = '/';
   url.search = '';
   if (panelId && panelId !== DEFAULT_PANEL_ID) {
     url.searchParams.set('painel', panelId);
@@ -182,16 +315,211 @@ export function buildShareUrl(
   return url.toString();
 }
 
+export async function saveHistoricoTotaisDoc(
+  panelId: string,
+  tabId: string,
+  nomeAba: string,
+  reportDate: string,
+  fileName: string,
+  fileSize: number,
+  onHand: number,
+  allocated: number,
+  qtyAlocavel: number,
+  totaisPorPrazo: { ate48h: number; ate1semana: number; acima1semana: number; semData?: number },
+  porFaseSetor: Record<string, { nome: string; onHand: number; allocated: number; qtyAlocavel: number; total: number }>,
+  ownerUid: string
+): Promise<void> {
+  if (isFirestoreQuotaExceeded()) return;
+  try {
+    const docId = sanitizeFirestoreId(`${panelId}_${tabId}_${reportDate}`);
+    const ref = doc(db, 'historico_totais', docId);
+    const payload = sanitizeFirestorePayload({
+      id: docId,
+      data: reportDate,
+      nomeAba,
+      abaId: tabId,
+      panelId: sanitizeFirestoreId(panelId),
+      ownerUid: sanitizeFirestoreId(ownerUid || 'panel_admin'),
+      isPublished: true,
+      uploadedAtIso: new Date().toISOString(),
+      fileName: nonEmptyTrimmed(fileName, 'planilha.xlsx', 200),
+      fileSize: Number.isFinite(fileSize) ? fileSize : 0,
+      onHand: Number.isFinite(onHand) ? onHand : 0,
+      allocated: Number.isFinite(allocated) ? allocated : 0,
+      qtyAlocavel: Number.isFinite(qtyAlocavel) ? qtyAlocavel : 0,
+      totaisPorPrazo,
+      porFaseSetor,
+      updatedAt: serverTimestamp(),
+      createdAt: serverTimestamp(),
+    });
+    await setDoc(ref, payload);
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded();
+    }
+  }
+}
+
 function nonEmptyTrimmed(value: string | undefined | null, fallback: string, maxLen: number): string {
   const cleaned = String(value ?? '').trim();
   return (cleaned || fallback).slice(0, maxLen);
+}
+
+function readLocalJson<T>(key: string): T | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalJson(key: string, value: unknown): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // localStorage quota exceeded — ignore safely
+  }
+}
+
+function removeLocalJson(key: string): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Single-document read helper:
+ * - Never throws on quota limit (silently marks quota exceeded and returns null so localStorage cache serves UI).
+ * - Makes at most 1 single-document getDoc call.
+ */
+async function readSingleDocQuietly(
+  ref: DocumentReference,
+  forceServer = false
+): Promise<DocumentSnapshot | null> {
+  if (isFirestoreQuotaExceeded()) {
+    try {
+      return await getDocFromCache(ref);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return forceServer ? await getDocFromServer(ref) : await getDoc(ref);
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded();
+    }
+    try {
+      return await getDocFromCache(ref);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function sanitizeFirestorePayload<T>(obj: T): T {
+  if (obj === undefined || obj === null) return '-' as unknown as T;
+  if (typeof obj === 'number' || typeof obj === 'boolean') return obj;
+  if (typeof obj === 'string') {
+    const trimmed = obj.trim();
+    return (trimmed === '' ? '-' : trimmed) as unknown as T;
+  }
+  if (Array.isArray(obj)) {
+    return obj.map((item) => sanitizeFirestorePayload(item)) as unknown as T;
+  }
+  if (typeof obj === 'object') {
+    const cleaned: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (v === undefined || v === null) {
+        cleaned[k] = '-';
+      } else if (typeof v === 'string' && v.trim() === '') {
+        cleaned[k] = '-';
+      } else {
+        cleaned[k] = sanitizeFirestorePayload(v);
+      }
+    }
+    return cleaned as unknown as T;
+  }
+  return obj;
+}
+
+async function writeSingleDocQuietly(
+  ref: DocumentReference,
+  payload: Record<string, unknown>
+): Promise<boolean> {
+  if (isFirestoreQuotaExceeded()) {
+    return false;
+  }
+  try {
+    const sanitized = sanitizeFirestorePayload(payload) as Record<string, unknown>;
+    await setDoc(ref, {
+      ...sanitized,
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExceeded();
+      return false;
+    }
+    console.warn('Falha ao salvar documento consolidado no Firestore:', err);
+    return false;
+  }
+}
+
+export function isInvalidLegacyGeneralDemoReport(report: GeneralStockFileRecord): boolean {
+  const idLower = (report.id || '').toLowerCase();
+  const fileLower = (report.workbook?.fileName || '').toLowerCase();
+  const bucketsCount = report.cloudBuckets?.length ?? 0;
+  const colL = (report.cloudHeaders?.colL || '').toUpperCase();
+  if (idLower.startsWith('geral-demo-') && fileLower === 'exemplo_posicoes_transitorias.xlsx') {
+    return true;
+  }
+  if (
+    report.isCloudCompact &&
+    fileLower === 'exemplo_posicoes_transitorias.xlsx' &&
+    bucketsCount === 0 &&
+    colL === 'QUANTIDADE'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+// ============================================================================
+// PICKING / RECEBIMENTO / EXPEDIÇÃO (1 único documento por aba)
+// ============================================================================
+
+export function computePickingSnapshotHash(s: SavedSnapshot): string {
+  const sheetName =
+    s.workbook.sheets[s.selectedSheetIndex]?.name ||
+    s.workbook.sheets[0]?.name ||
+    '';
+  return [
+    sanitizeFirestoreId(s.id),
+    getSnapshotReportDateKey(s),
+    sheetName,
+    s.isBaseline ? '1' : '0',
+    s.workbook.fileName,
+    s.workbook.fileSize,
+    s.criteria?.positionColLetter || 'C',
+    s.criteria?.quantityColLetter || 'L',
+    s.criteria?.dateColLetter || 'S',
+  ].join(':');
 }
 
 export function compactSnapshotForCloud(
   snapshot: SavedSnapshot,
   panelId: string,
   ownerUid: string
-): Omit<CloudSnapshotDoc, 'createdAt' | 'updatedAt'> {
+): CloudSnapshotDoc {
   const sheet =
     snapshot.workbook.sheets[snapshot.selectedSheetIndex] ||
     snapshot.workbook.sheets[0];
@@ -214,60 +542,41 @@ export function compactSnapshotForCloud(
   );
   const isBase = isBaseline1311Snapshot(snapshot);
 
-  // Aggregate by (dateKey, normalizedCode) so any huge workbook compresses into a clean compact array (<100KB)
-  const bucketMap = new Map<string, CloudCompactRecord>();
+  // Preserva os registros brutos de ILPN e PLT sem agrupar ou somar quantidades
+  let records: CloudCompactRecord[] = [];
   for (const rec of ext.records) {
     const qty = Number.isFinite(rec.quantity) ? rec.quantity : 0;
-    const key = `${rec.dateKey}__${rec.normalizedCode}`;
-    const existing = bucketMap.get(key);
-    if (existing) {
-      existing.q += qty;
-      existing.n += 1;
-    } else {
-      bucketMap.set(key, {
-        d: nonEmptyTrimmed(rec.dateKey, 'SEM_DATA', 32),
-        l: nonEmptyTrimmed(rec.dateLabel, rec.dateKey || 'Sem data', 32),
-        s: Number.isFinite(rec.dateSortValue) ? rec.dateSortValue : 0,
-        c: Boolean(rec.isCalendarDate),
-        p: nonEmptyTrimmed(rec.normalizedCode, rec.family, 48),
-        f: rec.family,
-        q: qty,
-        n: 1,
-      });
-    }
+    records.push({
+      d: nonEmptyTrimmed(rec.dateKey, 'SEM_DATA', 32),
+      l: nonEmptyTrimmed(rec.dateLabel, rec.dateKey || 'Sem data', 32),
+      s: Number.isFinite(rec.dateSortValue) ? rec.dateSortValue : 0,
+      c: Boolean(rec.isCalendarDate),
+      p: nonEmptyTrimmed(rec.normalizedCode, rec.family, 48),
+      f: rec.family,
+      q: qty,
+      n: 1,
+      il: rec.ilpn ? nonEmptyTrimmed(rec.ilpn, '', 64) : undefined,
+      pl: rec.plt ? nonEmptyTrimmed(rec.plt, '', 64) : undefined,
+    });
   }
-
-  let records = Array.from(bucketMap.values());
-  if (records.length > 5000) {
-    // Keep newest dates if ever above Firestore list rule limit of 5000
-    records = records
-      .sort((a, b) => b.s - a.s)
-      .slice(0, 5000)
-      .sort((a, b) => a.s - b.s);
-  }
-
-  // Sample representative rows for the audit drawer (max 500 items)
-  const sampleRows: CloudSampleRow[] = [];
-  if (ext.records.length > 0) {
-    const step = Math.max(1, Math.floor(ext.records.length / 450));
-    for (let i = 0; i < ext.records.length && sampleRows.length < 500; i += step) {
-      const rec = ext.records[i];
-      if (!rec) continue;
-      sampleRows.push({
-        r: Number.isFinite(rec.rowNumber) ? rec.rowNumber : i + 1,
-        p: nonEmptyTrimmed(rec.rawPosition, rec.normalizedCode, 60),
-        n: nonEmptyTrimmed(rec.normalizedCode, rec.family, 48),
-        d: nonEmptyTrimmed(rec.dateLabel, rec.dateKey || 'Sem data', 32),
-        q: Number.isFinite(rec.quantity) ? rec.quantity : 0,
-        c0: String(rec.rawRow[0]?.formatted || '').slice(0, 60),
-        c1: String(rec.rawRow[1]?.formatted || '').slice(0, 60),
-        c2: String(rec.rawRow[2]?.formatted || rec.rawPosition || '').slice(0, 60),
-      });
+  if (records.length > 2500) {
+    // Fallback compaction: group strictly by (dateKey, family) so huge workbooks stay tiny
+    const famMap = new Map<string, CloudCompactRecord>();
+    for (const r of records) {
+      const fk = `${r.d}__${r.f}`;
+      const ex = famMap.get(fk);
+      if (ex) {
+        ex.q += r.q;
+        ex.n += r.n;
+      } else {
+        famMap.set(fk, { ...r, p: r.f });
+      }
     }
+    records = Array.from(famMap.values());
   }
 
   const rawFileSize = Number(snapshot.workbook.fileSize);
-  const payload: Omit<CloudSnapshotDoc, 'createdAt' | 'updatedAt'> = {
+  return {
     id: sanitizeFirestoreId(snapshot.id),
     panelId: sanitizeFirestoreId(panelId).slice(0, 64),
     ownerUid: sanitizeFirestoreId(ownerUid),
@@ -285,24 +594,7 @@ export function compactSnapshotForCloud(
     quantityColLetter: nonEmptyTrimmed(snapshot.criteria.quantityColLetter, 'L', 10),
     dateColLetter: nonEmptyTrimmed(snapshot.criteria.dateColLetter, 'S', 10),
     records,
-    sampleRows,
   };
-
-  // Safety guard against Firestore's 1 MiB document size limit
-  try {
-    let approxBytes = JSON.stringify(payload).length;
-    if (approxBytes > 850_000 && payload.sampleRows.length > 50) {
-      payload.sampleRows = payload.sampleRows.slice(0, 50);
-      approxBytes = JSON.stringify(payload).length;
-    }
-    if (approxBytes > 880_000) {
-      payload.sampleRows = [];
-    }
-  } catch {
-    payload.sampleRows = [];
-  }
-
-  return payload;
 }
 
 function emptyCell(): ParsedCell {
@@ -321,14 +613,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   const posIdx = colLetterToIndex(data.positionColLetter || 'C');
   const qtyIdx = colLetterToIndex(data.quantityColLetter || 'L');
   const dateIdx = colLetterToIndex(data.dateColLetter || 'S');
-  const colCount = Math.max(posIdx + 1, qtyIdx + 1, dateIdx + 1, 19);
-
-  // Build sample lookup for enriching audit rows
-  const sampleLookup = new Map<string, CloudSampleRow>();
-  for (const sr of data.sampleRows || []) {
-    const key = `${sr.n}__${sr.d}`;
-    if (!sampleLookup.has(key)) sampleLookup.set(key, sr);
-  }
+  const colCount = Math.max(posIdx + 1, qtyIdx + 1, dateIdx + 1, 16);
 
   const headerRow: ParsedCell[] = Array.from({ length: colCount }, () => emptyCell());
   headerRow[0] = textCell('ID_PALETE');
@@ -336,11 +621,16 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   headerRow[posIdx] = textCell('POSICAO');
   headerRow[qtyIdx] = textCell('QUANTIDADE');
   headerRow[dateIdx] = textCell('DATA_SALDO');
+  headerRow[4] = textCell('ILPN');
+  headerRow[15] = textCell('PLT');
 
   const rows: ParsedCell[][] = [headerRow];
 
   const isSectorAllPositions =
-    data.panelId.endsWith('_recebimento') || data.panelId.endsWith('_expedicao');
+    data.panelId.endsWith('_recebimento') ||
+    data.panelId.endsWith('_expedicao') ||
+    data.panelId.endsWith('_tab_recebimento') ||
+    data.panelId.endsWith('_tab_expedicao');
 
   const isSorterMode =
     !isSectorAllPositions &&
@@ -350,9 +640,6 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   for (const rec of data.records || []) {
     if (Number.isFinite(rec.q) && rec.q < 0) continue;
     const row: ParsedCell[] = Array.from({ length: colCount }, () => emptyCell());
-    const sample = sampleLookup.get(`${rec.p}__${rec.l}`);
-    if (sample?.c0) row[0] = textCell(sample.c0);
-    if (sample?.c1) row[1] = textCell(sample.c1);
     row[posIdx] = isSorterMode ? emptyCell() : textCell(rec.p);
     row[qtyIdx] = numCell(Number.isFinite(rec.q) ? rec.q : 0);
     if (rec.d !== 'SEM_DATA') {
@@ -361,6 +648,12 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
       if (normalizedDateText) {
         row[dateIdx] = textCell(normalizedDateText);
       }
+    }
+    if (rec.il) {
+      row[4] = textCell(rec.il);
+    }
+    if (rec.pl) {
+      row[15] = textCell(rec.pl);
     }
     rows.push(row);
   }
@@ -373,10 +666,15 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
       }
     }
   }
+
+  // Always preserve Data do Relatório from filename first, then stored extractedDate (never shift by D-1)
   const resolvedReportDate =
     detectIsoDateFromFilename(data.fileName) ||
+    detectIsoDateFromFilename(data.label) ||
+    (data.extractedDate && /^\d{4}-\d{2}-\d{2}$/.test(data.extractedDate)
+      ? data.extractedDate
+      : null) ||
     trueMaxCalendarDate ||
-    data.extractedDate ||
     getTodayIsoDate();
 
   const sheet: ParsedSheetData = {
@@ -386,7 +684,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     rows,
     hasDetectedHeader: true,
     isCloudCompact: true,
-    detectedMaxCalendarDate: trueMaxCalendarDate || data.extractedDate || null,
+    detectedMaxCalendarDate: trueMaxCalendarDate || resolvedReportDate,
   };
 
   const criteria: CriteriaConfig = {
@@ -433,120 +731,8 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   };
 }
 
-async function readDocSmart(
-  ref: DocumentReference,
-  path: string,
-  forceServer = false
-): Promise<DocumentSnapshot> {
-  if (isFirestoreQuotaExceeded()) {
-    try {
-      return await getDocFromCache(ref);
-    } catch (cacheErr) {
-      handleFirestoreError(
-        new Error('Quota limit exceeded (resource-exhausted)'),
-        OperationType.GET,
-        path
-      );
-      throw cacheErr;
-    }
-  }
-  try {
-    return forceServer ? await getDocFromServer(ref) : await getDoc(ref);
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      markFirestoreQuotaExceeded();
-    }
-    try {
-      return await getDocFromCache(ref);
-    } catch {
-      handleFirestoreError(err, OperationType.GET, path);
-    }
-  }
-}
-
-async function readDocsSmart(
-  q: Query,
-  path: string,
-  forceServer = false
-): Promise<QuerySnapshot> {
-  if (isFirestoreQuotaExceeded()) {
-    try {
-      return await getDocsFromCache(q);
-    } catch (cacheErr) {
-      handleFirestoreError(
-        new Error('Quota limit exceeded (resource-exhausted)'),
-        OperationType.LIST,
-        path
-      );
-      throw cacheErr;
-    }
-  }
-  try {
-    return forceServer ? await getDocsFromServer(q) : await getDocs(q);
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      markFirestoreQuotaExceeded();
-    }
-    try {
-      return await getDocsFromCache(q);
-    } catch {
-      handleFirestoreError(err, OperationType.LIST, path);
-    }
-  }
-}
-
-const PANEL_DOC_CACHE_TTL_MS = 15_000;
-const panelDocCache = new Map<string, { fetchedAt: number; snap: DocumentSnapshot }>();
-
-function invalidatePanelDocCache(safePanelId: string): void {
-  panelDocCache.delete(safePanelId);
-}
-
-async function readPanelDocSmart(
-  safePanelId: string,
-  forceServer = false
-): Promise<DocumentSnapshot> {
-  if (!forceServer) {
-    const cached = panelDocCache.get(safePanelId);
-    if (cached && Date.now() - cached.fetchedAt < PANEL_DOC_CACHE_TTL_MS) {
-      return cached.snap;
-    }
-  }
-  const panelPath = `panels/${safePanelId}`;
-  const panelRef = doc(db, 'panels', safePanelId);
-  const snap = await readDocSmart(panelRef, panelPath, forceServer);
-  panelDocCache.set(safePanelId, { fetchedAt: Date.now(), snap });
-  return snap;
-}
-
-export function isInvalidLegacyGeneralDemoReport(report: GeneralStockFileRecord): boolean {
-  const idLower = (report.id || '').toLowerCase();
-  const fileLower = (report.workbook?.fileName || '').toLowerCase();
-  const bucketsCount = report.cloudBuckets?.length ?? 0;
-  const colL = (report.cloudHeaders?.colL || '').toUpperCase();
-  if (idLower.startsWith('geral-demo-') && fileLower === 'exemplo_posicoes_transitorias.xlsx') {
-    return true;
-  }
-  if (
-    report.isCloudCompact &&
-    fileLower === 'exemplo_posicoes_transitorias.xlsx' &&
-    bucketsCount === 0 &&
-    colL === 'QUANTIDADE'
-  ) {
-    return true;
-  }
-  return false;
-}
-
-export async function loadCloudPanelSnapshots(
-  panelId: string = DEFAULT_PANEL_ID,
-  forceServer = false
-): Promise<CloudPanelLoadResult> {
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-
-  const panelSnap = await readPanelDocSmart(safePanelId, forceServer);
-
-  if (!panelSnap.exists()) {
+export function hydrateSnapshotsBundle(bundle: CloudTabSnapshotsBundleDoc | null): CloudPanelLoadResult {
+  if (!bundle || !Array.isArray(bundle.snapshots)) {
     return {
       exists: false,
       isPublished: false,
@@ -556,141 +742,137 @@ export async function loadCloudPanelSnapshots(
       snapshots: [],
     };
   }
-
-  const panelData = panelSnap.data() as {
-    isPublished?: boolean;
-    ownerUid?: string;
-    baselineSnapshotId?: string;
-    latestSnapshotId?: string;
-  };
-
-  const snapshotsPath = `panels/${safePanelId}/snapshots`;
-  const snapsQuery = query(
-    collection(db, 'panels', safePanelId, 'snapshots'),
-    where('isPublished', '==', true)
-  );
-  const snapList = await readDocsSmart(snapsQuery, snapshotsPath, forceServer);
-
-  const rehydrated: SavedSnapshot[] = [];
-  snapList.forEach((docSnap) => {
-    const raw = docSnap.data() as CloudSnapshotDoc;
-    rehydrated.push(rehydrateCloudSnapshot(raw));
-  });
-
+  const rehydrated = bundle.snapshots.map((item) => rehydrateCloudSnapshot(item));
+  const deduped = deduplicateSnapshotsByReportDate(rehydrated);
   return {
     exists: true,
-    isPublished: Boolean(panelData.isPublished),
-    ownerUid: panelData.ownerUid || null,
-    baselineSnapshotId: panelData.baselineSnapshotId || '',
-    latestSnapshotId: panelData.latestSnapshotId || '',
-    snapshots: sortSnapshotsChronologically(rehydrated),
+    isPublished: Boolean(bundle.isPublished ?? true),
+    ownerUid: bundle.ownerUid || null,
+    baselineSnapshotId: bundle.baselineSnapshotId || '',
+    latestSnapshotId: bundle.latestSnapshotId || '',
+    snapshots: sortSnapshotsChronologically(deduped),
   };
 }
 
-export function subscribeCloudPanelSnapshots(
+function fitSnapshotsBundleUnderLimit(
+  bundle: CloudTabSnapshotsBundleDoc
+): CloudTabSnapshotsBundleDoc {
+  const fits = (candidate: CloudTabSnapshotsBundleDoc) => {
+    try {
+      return JSON.stringify(candidate).length <= MAX_DOC_BYTES;
+    } catch {
+      return false;
+    }
+  };
+  if (fits(bundle)) return bundle;
+
+  // Step 1: Compact older snapshots by (dateKey, family) while keeping latest & baseline detailed
+  const compacted = bundle.snapshots.map((snap, idx) => {
+    const isFirst = idx === 0 || snap.isBaseline;
+    const isLast = idx === bundle.snapshots.length - 1;
+    if (isFirst || isLast) return snap;
+    const famMap = new Map<string, CloudCompactRecord>();
+    for (const r of snap.records) {
+      const k = `${r.d}__${r.f}`;
+      const ex = famMap.get(k);
+      if (ex) {
+        ex.q += r.q;
+        ex.n += r.n;
+      } else {
+        famMap.set(k, { ...r, p: r.f });
+      }
+    }
+    return { ...snap, records: Array.from(famMap.values()) };
+  });
+
+  const nextBundle: CloudTabSnapshotsBundleDoc = { ...bundle, snapshots: compacted };
+  if (fits(nextBundle)) return nextBundle;
+
+  // Step 2: Compact all snapshots by (dateKey, family)
+  const allCompact = compacted.map((snap) => {
+    const famMap = new Map<string, CloudCompactRecord>();
+    for (const r of snap.records) {
+      const k = `${r.d}__${r.f}`;
+      const ex = famMap.get(k);
+      if (ex) {
+        ex.q += r.q;
+        ex.n += r.n;
+      } else {
+        famMap.set(k, { ...r, p: r.f });
+      }
+    }
+    return { ...snap, records: Array.from(famMap.values()) };
+  });
+
+  const ultraBundle: CloudTabSnapshotsBundleDoc = { ...bundle, snapshots: allCompact };
+  if (fits(ultraBundle)) return ultraBundle;
+
+  // Step 3: Preserve baseline + most recent daily snapshots
+  const baseIdx = allCompact.findIndex((s) => s.isBaseline);
+  const baseItem = baseIdx >= 0 ? allCompact[baseIdx] : null;
+  const others = allCompact.filter((_, i) => i !== baseIdx);
+  while (others.length > 1) {
+    const candidate: CloudTabSnapshotsBundleDoc = {
+      ...bundle,
+      snapshots: baseItem ? [baseItem, ...others] : [...others],
+    };
+    if (fits(candidate)) return candidate;
+    others.shift();
+  }
+  return {
+    ...bundle,
+    snapshots: baseItem ? [baseItem, ...others] : [...others],
+  };
+}
+
+export function readCachedCloudPanelSnapshots(
+  panelId: string = DEFAULT_PANEL_ID
+): CloudPanelLoadResult | null {
+  const { docId } = getTabDocIdForSnapshots(panelId);
+  const cached = readLocalJson<CloudTabSnapshotsBundleDoc>(`${LOCAL_CACHE_PREFIX}${docId}`);
+  if (!cached) return null;
+  return hydrateSnapshotsBundle(cached);
+}
+
+export async function loadCloudPanelSnapshots(
   panelId: string = DEFAULT_PANEL_ID,
-  onUpdate: (result: CloudPanelLoadResult) => void,
-  onError?: (err: Error) => void
-): Unsubscribe {
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const panelPath = `panels/${safePanelId}`;
-  const snapshotsPath = `panels/${safePanelId}/snapshots`;
-  const panelRef = doc(db, 'panels', safePanelId);
-  const snapshotsQuery = query(
-    collection(db, 'panels', safePanelId, 'snapshots'),
-    where('isPublished', '==', true)
-  );
+  forceServer = false
+): Promise<CloudPanelLoadResult> {
+  const { docId } = getTabDocIdForSnapshots(panelId);
+  const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
-  let latestPanelExists = false;
-  let latestPanelData: {
-    isPublished?: boolean;
-    ownerUid?: string;
-    baselineSnapshotId?: string;
-    latestSnapshotId?: string;
-  } = {};
-  let latestSnapshots: SavedSnapshot[] = [];
-  let panelReady = false;
-  let snapsReady = false;
-  let emitTimer: ReturnType<typeof setTimeout> | null = null;
+  if (!forceServer && sessionReadCache.has(docId)) {
+    return sessionReadCache.get(docId) as CloudPanelLoadResult;
+  }
 
-  const scheduleEmit = () => {
-    if (!panelReady || !snapsReady) return;
-    if (emitTimer) clearTimeout(emitTimer);
-    emitTimer = setTimeout(() => {
-      emitTimer = null;
-      if (!latestPanelExists) {
-        onUpdate({
-          exists: false,
-          isPublished: false,
-          ownerUid: null,
-          baselineSnapshotId: '',
-          latestSnapshotId: '',
-          snapshots: [],
-        });
-        return;
-      }
-      onUpdate({
-        exists: true,
-        isPublished: Boolean(latestPanelData.isPublished),
-        ownerUid: latestPanelData.ownerUid || null,
-        baselineSnapshotId: latestPanelData.baselineSnapshotId || '',
-        latestSnapshotId: latestPanelData.latestSnapshotId || '',
-        snapshots: deduplicateSnapshotsByReportDate(latestSnapshots),
-      });
-    }, 120);
+  const ref = doc(db, 'panels', docId);
+  const snap = await readSingleDocQuietly(ref, forceServer);
+
+  if (snap && snap.exists()) {
+    const raw = snap.data() as CloudTabSnapshotsBundleDoc;
+    writeLocalJson(cacheKey, raw);
+    const hydrated = hydrateSnapshotsBundle(raw);
+    sessionReadCache.set(docId, hydrated);
+    return hydrated;
+  }
+
+  const localCached = readLocalJson<CloudTabSnapshotsBundleDoc>(cacheKey);
+  if (localCached) {
+    const hydrated = hydrateSnapshotsBundle(localCached);
+    sessionReadCache.set(docId, hydrated);
+    return hydrated;
+  }
+
+  const empty: CloudPanelLoadResult = {
+    exists: false,
+    isPublished: false,
+    ownerUid: null,
+    baselineSnapshotId: '',
+    latestSnapshotId: '',
+    snapshots: [],
   };
-
-  const unsubPanel = onSnapshot(
-    panelRef,
-    (snap) => {
-      panelReady = true;
-      latestPanelExists = snap.exists();
-      latestPanelData = snap.exists()
-        ? (snap.data() as typeof latestPanelData)
-        : {};
-      scheduleEmit();
-    },
-    (err) => {
-      try {
-        handleFirestoreError(err, OperationType.GET, panelPath);
-      } catch (wrapped) {
-        onError?.(wrapped instanceof Error ? wrapped : new Error(String(err)));
-      }
-    }
-  );
-
-  const unsubSnaps = onSnapshot(
-    snapshotsQuery,
-    (snapList) => {
-      snapsReady = true;
-      const rehydrated: SavedSnapshot[] = [];
-      snapList.forEach((docSnap) => {
-        const raw = docSnap.data() as CloudSnapshotDoc;
-        rehydrated.push(rehydrateCloudSnapshot(raw));
-      });
-      latestSnapshots = sortSnapshotsChronologically(rehydrated);
-      scheduleEmit();
-    },
-    (err) => {
-      try {
-        handleFirestoreError(err, OperationType.LIST, snapshotsPath);
-      } catch (wrapped) {
-        onError?.(wrapped instanceof Error ? wrapped : new Error(String(err)));
-      }
-    }
-  );
-
-  return () => {
-    if (emitTimer) clearTimeout(emitTimer);
-    unsubPanel();
-    unsubSnaps();
-  };
-}
-
-export interface PublishSnapshotsResult {
-  publishedDatesMap: Map<string, string>;
-  publishedHashesMap: Map<string, string>;
-  orderedDateLabels: string[];
+  sessionReadCache.set(docId, empty);
+  return empty;
 }
 
 export async function publishSnapshotsToCloud(
@@ -698,27 +880,14 @@ export async function publishSnapshotsToCloud(
   snapshots: SavedSnapshot[],
   ownerUid: string,
   baselineSnapshotId: string,
-  latestSnapshotId: string,
-  previousHashes?: Map<string, string>
+  latestSnapshotId: string
 ): Promise<PublishSnapshotsResult> {
+  const { docId, tab } = getTabDocIdForSnapshots(panelId);
   const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  invalidatePanelDocCache(safePanelId);
-  const safeOwnerUid = sanitizeFirestoreId(ownerUid);
-  const panelPath = `panels/${safePanelId}`;
-  const panelRef = doc(db, 'panels', safePanelId);
-
-  if (isFirestoreQuotaExceeded()) {
-    handleFirestoreError(
-      new Error('Quota limit exceeded (resource-exhausted)'),
-      OperationType.WRITE,
-      panelPath
-    );
-  }
+  const safeOwnerUid = sanitizeFirestoreId(ownerUid || 'panel_admin');
+  const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
   const orderedSnapshots = deduplicateSnapshotsByReportDate(snapshots);
-
-  const panelSnap = await readDocSmart(panelRef, panelPath, false);
-
   const effectiveBaselineId = sanitizeFirestoreId(
     baselineSnapshotId || orderedSnapshots[0]?.id || ''
   );
@@ -726,252 +895,73 @@ export async function publishSnapshotsToCloud(
     latestSnapshotId || orderedSnapshots[orderedSnapshots.length - 1]?.id || ''
   );
 
-  const panelMeta = {
-    isPublished: true,
-    baselineSnapshotId: effectiveBaselineId,
-    latestSnapshotId: effectiveLatestId,
-    snapshotCount: orderedSnapshots.length,
-    updatedAt: serverTimestamp(),
-  };
-
-  if (!panelSnap.exists()) {
-    try {
-      await setDoc(panelRef, {
-        id: safePanelId,
-        ownerUid: safeOwnerUid,
-        ...panelMeta,
-        createdAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, panelPath);
-    }
-  } else {
-    try {
-      await updateDoc(panelRef, panelMeta);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, panelPath);
-    }
-  }
-
-  const snapshotsPath = `panels/${safePanelId}/snapshots`;
-  let existingDocs;
-  try {
-    existingDocs = await getDocs(collection(db, 'panels', safePanelId, 'snapshots'));
-  } catch {
-    try {
-      existingDocs = await getDocs(
-        query(collection(db, 'panels', safePanelId, 'snapshots'), where('isPublished', '==', true))
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, snapshotsPath);
-    }
-  }
-
-  const existingIds = new Set<string>();
-  existingDocs.forEach((d) => existingIds.add(d.id));
-
-  const targetIds = new Set<string>();
   const publishedDatesMap = new Map<string, string>();
   const publishedHashesMap = new Map<string, string>();
   const orderedDateLabels: string[] = [];
+  const compactItems: CloudSnapshotDoc[] = [];
 
   for (const snap of orderedSnapshots) {
     const snapId = sanitizeFirestoreId(snap.id);
     const snapHash = computePickingSnapshotHash(snap);
-    const extractedDate = nonEmptyTrimmed(
+    const reportDate = nonEmptyTrimmed(
       getSnapshotReportDateKey(snap) || snap.extractedDate,
       getTodayIsoDate(),
       20
     );
     const cutoffDate = getSnapshotCutoffDateKey(snap);
-    targetIds.add(snapId);
-    publishedDatesMap.set(snapId, extractedDate);
+    publishedDatesMap.set(snapId, reportDate);
     publishedHashesMap.set(snapId, snapHash);
     orderedDateLabels.push(formatIsoDatePtBr(cutoffDate).slice(0, 5) || snap.label);
-
-    if (existingIds.has(snapId) && previousHashes?.get(snapId) === snapHash) {
-      continue;
-    }
-
-    const snapRef = doc(db, 'panels', safePanelId, 'snapshots', snapId);
-    const snapPath = `panels/${safePanelId}/snapshots/${snapId}`;
-    const payload = compactSnapshotForCloud(snap, safePanelId, safeOwnerUid);
-
-    if (existingIds.has(snapId)) {
-      try {
-        await updateDoc(snapRef, {
-          ...payload,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, snapPath);
-      }
-    } else {
-      try {
-        await setDoc(snapRef, {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, snapPath);
-      }
-    }
+    compactItems.push(compactSnapshotForCloud(snap, safePanelId, safeOwnerUid));
   }
 
-  // Delete cloud snapshots removed or superseded locally (e.g. stale dates)
-  for (const oldId of existingIds) {
-    if (!targetIds.has(oldId)) {
-      const oldPath = `panels/${safePanelId}/snapshots/${oldId}`;
-      try {
-        await deleteDoc(doc(db, 'panels', safePanelId, 'snapshots', oldId));
-      } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, oldPath);
-      }
-    }
-  }
+  const bundle = fitSnapshotsBundleUnderLimit({
+    id: docId,
+    panelId: safePanelId,
+    tab,
+    ownerUid: safeOwnerUid,
+    isPublished: true,
+    baselineSnapshotId: effectiveBaselineId,
+    latestSnapshotId: effectiveLatestId,
+    snapshots: compactItems,
+  });
+
+  // Always update localStorage cache immediately so next open is instant
+  writeLocalJson(cacheKey, bundle);
+  sessionReadCache.set(docId, hydrateSnapshotsBundle(bundle));
+
+  // Single-document write (1 write total for the entire tab)
+  const ref = doc(db, 'panels', docId);
+  await writeSingleDocQuietly(ref, bundle as unknown as Record<string, unknown>);
 
   return { publishedDatesMap, publishedHashesMap, orderedDateLabels };
 }
 
-export async function saveCompactSnapshotToCloud(
-  snapshot: SavedSnapshot,
-  panelId: string = DEFAULT_PANEL_ID,
-  ownerUid: string = ''
-): Promise<boolean> {
-  if (isFirestoreQuotaExceeded()) return false;
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const snapId = sanitizeFirestoreId(snapshot.id);
-  const snapPath = `panels/${safePanelId}/snapshots/${snapId}`;
-  try {
-    const payload = compactSnapshotForCloud(snapshot, safePanelId, ownerUid);
-    const snapRef = doc(db, 'panels', safePanelId, 'snapshots', snapId);
-    await setDoc(
-      snapRef,
-      {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
-    return true;
-  } catch (error) {
-    if (isQuotaExceededError(error)) {
-      markFirestoreQuotaExceeded();
-      return false;
-    }
-    handleFirestoreError(error, OperationType.WRITE, snapPath);
-    return false;
-  }
-}
-
 export async function clearCloudPanelSnapshots(panelId: string): Promise<void> {
+  const { docId, tab } = getTabDocIdForSnapshots(panelId);
   const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const panelPath = `panels/${safePanelId}`;
-  const panelRef = doc(db, 'panels', safePanelId);
+  const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
-  let panelSnap;
-  try {
-    panelSnap = await getDocFromServer(panelRef);
-  } catch {
-    try {
-      panelSnap = await getDoc(panelRef);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, panelPath);
-    }
-  }
-  if (!panelSnap.exists()) return;
+  removeLocalJson(cacheKey);
+  const emptyBundle: CloudTabSnapshotsBundleDoc = {
+    id: docId,
+    panelId: safePanelId,
+    tab,
+    ownerUid: 'panel_admin',
+    isPublished: true,
+    baselineSnapshotId: '',
+    latestSnapshotId: '',
+    snapshots: [],
+  };
+  sessionReadCache.set(docId, hydrateSnapshotsBundle(emptyBundle));
 
-  const snapshotsPath = `panels/${safePanelId}/snapshots`;
-  let existingDocs;
-  try {
-    existingDocs = await getDocsFromServer(collection(db, 'panels', safePanelId, 'snapshots'));
-  } catch {
-    try {
-      existingDocs = await getDocs(
-        query(collection(db, 'panels', safePanelId, 'snapshots'), where('isPublished', '==', true))
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, snapshotsPath);
-    }
-  }
-
-  for (const d of existingDocs.docs) {
-    try {
-      await deleteDoc(d.ref);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `${snapshotsPath}/${d.id}`);
-    }
-  }
-
-  try {
-    await updateDoc(panelRef, {
-      baselineSnapshotId: '',
-      latestSnapshotId: '',
-      snapshotCount: 0,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, panelPath);
-  }
+  const ref = doc(db, 'panels', docId);
+  await writeSingleDocQuietly(ref, emptyBundle as unknown as Record<string, unknown>);
 }
 
-// ---------------------------------------------------------------------------
-// SORTER (Columns F, G, H + 48h / >7d Aging Alerts) Cloud Sync
-// ---------------------------------------------------------------------------
-
-export interface CloudSorterSnapshotDoc {
-  id: string;
-  panelId: string;
-  ownerUid: string;
-  isPublished: boolean;
-  label: string;
-  fileName: string;
-  fileSize: number;
-  extension: string;
-  sheetName: string;
-  hasDetectedHeader: boolean;
-  extractedDate: string;
-  extractedAtIso: string;
-  colFLetter: string;
-  colGLetter: string;
-  colHLetter: string;
-  dateColLetter: string;
-  colFHeader: string;
-  colGHeader: string;
-  colHHeader: string;
-  dateHeader: string;
-  referenceMode: string;
-  maxFileDateIso: string;
-  buckets: SorterCloudBucket[];
-  sampleRows: SorterCloudSampleRow[];
-}
-
-export interface CloudSorterLoadResult {
-  exists: boolean;
-  isPublished: boolean;
-  ownerUid: string | null;
-  snapshots: SorterSavedSnapshot[];
-}
-
-export function computePickingSnapshotHash(s: SavedSnapshot): string {
-  const sheetName =
-    s.workbook.sheets[s.selectedSheetIndex]?.name ||
-    s.workbook.sheets[0]?.name ||
-    '';
-  return [
-    sanitizeFirestoreId(s.id),
-    getSnapshotReportDateKey(s),
-    sheetName,
-    s.isBaseline ? '1' : '0',
-    s.workbook.fileName,
-    s.workbook.fileSize,
-    s.criteria?.positionColLetter || 'C',
-    s.criteria?.quantityColLetter || 'L',
-    s.criteria?.dateColLetter || 'S',
-  ].join(':');
-}
+// ============================================================================
+// SORTER (1 único documento para a aba Sorter)
+// ============================================================================
 
 export function computeSorterSnapshotHash(s: SorterSavedSnapshot): string {
   const sheetName =
@@ -979,19 +969,15 @@ export function computeSorterSnapshotHash(s: SorterSavedSnapshot): string {
     s.workbook.sheets[0]?.name ||
     '';
   const cloudBuckets = s.cloudBuckets || [];
-  const cloudSamples = s.cloudSampleRows || [];
   const hasCde =
     !s.isCloudCompact ||
-    (cloudBuckets.length === 0 && cloudSamples.length === 0) ||
+    cloudBuckets.length === 0 ||
     cloudBuckets.some(
       (b) => b.st !== undefined || b.es !== undefined || b.v !== undefined
-    ) ||
-    cloudSamples.some(
-      (r) => r.st !== undefined || r.es !== undefined || r.v !== undefined
     );
   return [
     sanitizeFirestoreId(s.id),
-    s.extractedDate,
+    getSorterReportDateKey(s),
     sheetName,
     s.workbook.fileName,
     s.workbook.fileSize,
@@ -1009,19 +995,19 @@ export function compactSorterSnapshotForCloud(
   snapshot: SorterSavedSnapshot,
   panelId: string,
   ownerUid: string
-): Omit<CloudSorterSnapshotDoc, 'createdAt' | 'updatedAt'> {
+): CloudSorterSnapshotDoc {
   const sheet =
     snapshot.workbook.sheets[snapshot.selectedSheetIndex] ||
     snapshot.workbook.sheets[0];
 
-  const { buckets, sampleRows, headers, maxFileTimestampMs } =
-    buildSorterCloudPayloadData(snapshot);
-
+  const { buckets, headers, maxFileTimestampMs } = buildSorterCloudPayloadData(snapshot);
   const rawFileSize = Number(snapshot.workbook.fileSize);
-  const payload: Omit<CloudSorterSnapshotDoc, 'createdAt' | 'updatedAt'> = {
+
+  // Salva apenas o resumo agrupado por data/sorter (nunca sampleRows / linhas brutas)
+  return {
     id: sanitizeFirestoreId(snapshot.id),
     panelId: sanitizeFirestoreId(panelId).slice(0, 64),
-    ownerUid: sanitizeFirestoreId(ownerUid),
+    ownerUid: sanitizeFirestoreId(ownerUid || 'panel_admin'),
     isPublished: true,
     label: nonEmptyTrimmed(snapshot.label || snapshot.workbook.fileName, 'Sorter', 200),
     fileName: nonEmptyTrimmed(snapshot.workbook.fileName, 'sorter.xlsx', 200),
@@ -1045,31 +1031,13 @@ export function compactSorterSnapshotForCloud(
         ? new Date(maxFileTimestampMs).toISOString().slice(0, 35)
         : '',
     buckets,
-    sampleRows,
   };
-
-  try {
-    let approxBytes = JSON.stringify(payload).length;
-    if (approxBytes > 850_000 && payload.sampleRows.length > 50) {
-      payload.sampleRows = payload.sampleRows.slice(0, 50);
-      approxBytes = JSON.stringify(payload).length;
-    }
-    if (approxBytes > 880_000) {
-      payload.sampleRows = [];
-    }
-  } catch {
-    payload.sampleRows = [];
-  }
-
-  return payload;
 }
 
 export function rehydrateCloudSorterSnapshot(
   data: CloudSorterSnapshotDoc
 ): SorterSavedSnapshot {
-  const maxFileTimestampMs = data.maxFileDateIso
-    ? Date.parse(data.maxFileDateIso)
-    : null;
+  const maxFileTimestampMs = data.maxFileDateIso ? Date.parse(data.maxFileDateIso) : null;
 
   const criteria: SorterCriteriaConfig = {
     colFLetter: data.colFLetter || 'F',
@@ -1080,20 +1048,28 @@ export function rehydrateCloudSorterSnapshot(
     referenceMode: data.referenceMode === 'file_max' ? 'file_max' : 'now',
   };
 
+  const resolvedDate =
+    detectIsoDateFromFilename(data.fileName) ||
+    detectIsoDateFromFilename(data.label) ||
+    (data.extractedDate && /^\d{4}-\d{2}-\d{2}$/.test(data.extractedDate)
+      ? data.extractedDate
+      : null) ||
+    getTodayIsoDate();
+
   const sheet: ParsedSheetData = {
     name: data.sheetName || 'Planilha1',
-    rowCount: (data.sampleRows || []).length,
+    rowCount: (data.buckets || []).length,
     colCount: 19,
     rows: [],
     hasDetectedHeader: Boolean(data.hasDetectedHeader),
     isCloudCompact: true,
-    detectedMaxCalendarDate: data.extractedDate || null,
+    detectedMaxCalendarDate: resolvedDate,
   };
 
   return {
     id: data.id,
     label: data.label,
-    extractedDate: detectIsoDateFromFilename(data.fileName) || data.extractedDate,
+    extractedDate: resolvedDate,
     extractedAtIso: data.extractedAtIso,
     workbook: {
       fileName: data.fileName,
@@ -1105,11 +1081,9 @@ export function rehydrateCloudSorterSnapshot(
     selectedSheetIndex: 0,
     criteria,
     maxFileTimestampMs:
-      maxFileTimestampMs && Number.isFinite(maxFileTimestampMs)
-        ? maxFileTimestampMs
-        : null,
+      maxFileTimestampMs && Number.isFinite(maxFileTimestampMs) ? maxFileTimestampMs : null,
     cloudBuckets: data.buckets || [],
-    cloudSampleRows: data.sampleRows || [],
+    cloudSampleRows: [],
     cloudHeaders: {
       f: data.colFHeader || `Coluna ${criteria.colFLetter}`,
       g: data.colGHeader || `Coluna ${criteria.colGLetter}`,
@@ -1120,359 +1094,170 @@ export function rehydrateCloudSorterSnapshot(
   };
 }
 
+export function hydrateSorterBundle(bundle: CloudTabSorterBundleDoc | null): CloudSorterLoadResult {
+  if (!bundle || !Array.isArray(bundle.snapshots)) {
+    return { exists: false, isPublished: false, ownerUid: null, snapshots: [] };
+  }
+  const rehydrated = bundle.snapshots.map((item) => rehydrateCloudSorterSnapshot(item));
+  const deduped = deduplicateSorterSnapshotsByReportDate(rehydrated);
+  return {
+    exists: true,
+    isPublished: Boolean(bundle.isPublished ?? true),
+    ownerUid: bundle.ownerUid || null,
+    snapshots: deduped,
+  };
+}
+
+function fitSorterBundleUnderLimit(
+  bundle: CloudTabSorterBundleDoc
+): CloudTabSorterBundleDoc {
+  const fits = (candidate: CloudTabSorterBundleDoc) => {
+    try {
+      return JSON.stringify(candidate).length <= MAX_DOC_BYTES;
+    } catch {
+      return false;
+    }
+  };
+  if (fits(bundle)) return bundle;
+
+  // Compact buckets by (sorter, dateKey) keeping setor/es/v
+  const compacted = bundle.snapshots.map((snap) => {
+    const map = new Map<string, SorterCloudBucket>();
+    for (const b of snap.buckets) {
+      const k = `${b.s}__${b.d}__${b.st || ''}`;
+      const ex = map.get(k);
+      if (ex) {
+        ex.f += b.f;
+        ex.g += b.g;
+        ex.n += b.n;
+      } else {
+        map.set(k, { ...b });
+      }
+    }
+    return { ...snap, buckets: Array.from(map.values()) };
+  });
+
+  const next: CloudTabSorterBundleDoc = { ...bundle, snapshots: compacted };
+  if (fits(next)) return next;
+
+  const trimmed = [...compacted];
+  while (trimmed.length > 1) {
+    const candidate: CloudTabSorterBundleDoc = { ...bundle, snapshots: trimmed };
+    if (fits(candidate)) return candidate;
+    trimmed.shift();
+  }
+  return { ...bundle, snapshots: trimmed };
+}
+
+export function readCachedCloudSorterSnapshots(
+  panelId: string = DEFAULT_PANEL_ID
+): CloudSorterLoadResult | null {
+  const docId = getTabDocIdForSorter(panelId);
+  const cached = readLocalJson<CloudTabSorterBundleDoc>(`${LOCAL_CACHE_PREFIX}${docId}`);
+  if (!cached) return null;
+  return hydrateSorterBundle(cached);
+}
+
 export async function loadCloudSorterSnapshots(
   panelId: string = DEFAULT_PANEL_ID,
   forceServer = false
 ): Promise<CloudSorterLoadResult> {
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
+  const docId = getTabDocIdForSorter(panelId);
+  const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
-  const panelSnap = await readPanelDocSmart(safePanelId, forceServer);
-
-  if (!panelSnap.exists()) {
-    return {
-      exists: false,
-      isPublished: false,
-      ownerUid: null,
-      snapshots: [],
-    };
+  if (!forceServer && sessionReadCache.has(docId)) {
+    return sessionReadCache.get(docId) as CloudSorterLoadResult;
   }
 
-  const panelData = panelSnap.data() as {
-    isPublished?: boolean;
-    ownerUid?: string;
+  const ref = doc(db, 'panels', docId);
+  const snap = await readSingleDocQuietly(ref, forceServer);
+
+  if (snap && snap.exists()) {
+    const raw = snap.data() as CloudTabSorterBundleDoc;
+    writeLocalJson(cacheKey, raw);
+    const hydrated = hydrateSorterBundle(raw);
+    sessionReadCache.set(docId, hydrated);
+    return hydrated;
+  }
+
+  const localCached = readLocalJson<CloudTabSorterBundleDoc>(cacheKey);
+  if (localCached) {
+    const hydrated = hydrateSorterBundle(localCached);
+    sessionReadCache.set(docId, hydrated);
+    return hydrated;
+  }
+
+  const empty: CloudSorterLoadResult = {
+    exists: false,
+    isPublished: false,
+    ownerUid: null,
+    snapshots: [],
   };
-
-  const sorterPath = `panels/${safePanelId}/sorterSnapshots`;
-  const sorterQuery = query(
-    collection(db, 'panels', safePanelId, 'sorterSnapshots'),
-    where('isPublished', '==', true)
-  );
-
-  const snapList = await readDocsSmart(sorterQuery, sorterPath, forceServer);
-
-  const rehydrated: SorterSavedSnapshot[] = [];
-  snapList.forEach((docSnap) => {
-    const raw = docSnap.data() as CloudSorterSnapshotDoc;
-    rehydrated.push(rehydrateCloudSorterSnapshot(raw));
-  });
-
-  rehydrated.sort((a, b) => {
-    const d = a.extractedDate.localeCompare(b.extractedDate);
-    if (d !== 0) return d;
-    return a.extractedAtIso.localeCompare(b.extractedAtIso);
-  });
-
-  return {
-    exists: true,
-    isPublished: Boolean(panelData.isPublished),
-    ownerUid: panelData.ownerUid || null,
-    snapshots: rehydrated,
-  };
-}
-
-export function subscribeCloudSorterSnapshots(
-  panelId: string = DEFAULT_PANEL_ID,
-  onUpdate: (result: CloudSorterLoadResult) => void,
-  onError?: (err: Error) => void
-): Unsubscribe {
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const panelPath = `panels/${safePanelId}`;
-  const sorterPath = `panels/${safePanelId}/sorterSnapshots`;
-  const panelRef = doc(db, 'panels', safePanelId);
-  const sorterQuery = query(
-    collection(db, 'panels', safePanelId, 'sorterSnapshots'),
-    where('isPublished', '==', true)
-  );
-
-  let latestPanelExists = false;
-  let latestPanelData: { isPublished?: boolean; ownerUid?: string } = {};
-  let latestSnapshots: SorterSavedSnapshot[] = [];
-  let panelReady = false;
-  let snapsReady = false;
-  let emitTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const scheduleEmit = () => {
-    if (!panelReady || !snapsReady) return;
-    if (emitTimer) clearTimeout(emitTimer);
-    emitTimer = setTimeout(() => {
-      emitTimer = null;
-      if (!latestPanelExists) {
-        onUpdate({
-          exists: false,
-          isPublished: false,
-          ownerUid: null,
-          snapshots: [],
-        });
-        return;
-      }
-      onUpdate({
-        exists: true,
-        isPublished: Boolean(latestPanelData.isPublished),
-        ownerUid: latestPanelData.ownerUid || null,
-        snapshots: latestSnapshots,
-      });
-    }, 120);
-  };
-
-  const unsubPanel = onSnapshot(
-    panelRef,
-    (snap) => {
-      panelReady = true;
-      latestPanelExists = snap.exists();
-      latestPanelData = snap.exists() ? (snap.data() as typeof latestPanelData) : {};
-      scheduleEmit();
-    },
-    (err) => {
-      try {
-        handleFirestoreError(err, OperationType.GET, panelPath);
-      } catch (wrapped) {
-        onError?.(wrapped instanceof Error ? wrapped : new Error(String(err)));
-      }
-    }
-  );
-
-  const unsubSnaps = onSnapshot(
-    sorterQuery,
-    (snapList) => {
-      snapsReady = true;
-      const rehydrated: SorterSavedSnapshot[] = [];
-      snapList.forEach((docSnap) => {
-        const raw = docSnap.data() as CloudSorterSnapshotDoc;
-        rehydrated.push(rehydrateCloudSorterSnapshot(raw));
-      });
-      rehydrated.sort((a, b) => {
-        const d = a.extractedDate.localeCompare(b.extractedDate);
-        if (d !== 0) return d;
-        return a.extractedAtIso.localeCompare(b.extractedAtIso);
-      });
-      latestSnapshots = rehydrated;
-      scheduleEmit();
-    },
-    (err) => {
-      try {
-        handleFirestoreError(err, OperationType.LIST, sorterPath);
-      } catch (wrapped) {
-        onError?.(wrapped instanceof Error ? wrapped : new Error(String(err)));
-      }
-    }
-  );
-
-  return () => {
-    if (emitTimer) clearTimeout(emitTimer);
-    unsubPanel();
-    unsubSnaps();
-  };
+  sessionReadCache.set(docId, empty);
+  return empty;
 }
 
 export async function publishSorterSnapshotsToCloud(
   panelId: string,
   snapshots: SorterSavedSnapshot[],
-  ownerUid: string,
-  previousHashes?: Map<string, string>
+  ownerUid: string
 ): Promise<Map<string, string>> {
+  const docId = getTabDocIdForSorter(panelId);
   const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  invalidatePanelDocCache(safePanelId);
-  const safeOwnerUid = sanitizeFirestoreId(ownerUid);
-  const panelPath = `panels/${safePanelId}`;
-  const panelRef = doc(db, 'panels', safePanelId);
+  const safeOwnerUid = sanitizeFirestoreId(ownerUid || 'panel_admin');
+  const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
-  if (isFirestoreQuotaExceeded()) {
-    handleFirestoreError(
-      new Error('Quota limit exceeded (resource-exhausted)'),
-      OperationType.WRITE,
-      panelPath
-    );
-  }
-
-  const panelSnap = await readDocSmart(panelRef, panelPath, false);
-
-  if (!panelSnap.exists()) {
-    try {
-      await setDoc(panelRef, {
-        id: safePanelId,
-        ownerUid: safeOwnerUid,
-        isPublished: true,
-        baselineSnapshotId: '',
-        latestSnapshotId: '',
-        snapshotCount: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, panelPath);
-    }
-  } else {
-    try {
-      await updateDoc(panelRef, {
-        isPublished: true,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, panelPath);
-    }
-  }
-
-  const sorterPath = `panels/${safePanelId}/sorterSnapshots`;
-  let existingDocs;
-  try {
-    existingDocs = await getDocs(
-      collection(db, 'panels', safePanelId, 'sorterSnapshots')
-    );
-  } catch {
-    try {
-      existingDocs = await getDocs(
-        query(
-          collection(db, 'panels', safePanelId, 'sorterSnapshots'),
-          where('isPublished', '==', true)
-        )
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, sorterPath);
-    }
-  }
-
-  const existingIds = new Set<string>();
-  existingDocs.forEach((d) => existingIds.add(d.id));
-
-  const targetIds = new Set<string>();
+  const ordered = deduplicateSorterSnapshotsByReportDate(snapshots);
   const publishedHashes = new Map<string, string>();
+  const compactItems: CloudSorterSnapshotDoc[] = [];
 
-  for (const snap of snapshots) {
+  for (const snap of ordered) {
     const snapId = sanitizeFirestoreId(snap.id);
-    const snapHash = computeSorterSnapshotHash(snap);
-    targetIds.add(snapId);
-    publishedHashes.set(snapId, snapHash);
-
-    if (existingIds.has(snapId) && previousHashes?.get(snapId) === snapHash) {
-      continue;
-    }
-
-    const summaryDoc = buildHistoricoTotaisForSorter(snap, safePanelId, safeOwnerUid);
-    await saveHistoricoTotaisToCloud(summaryDoc);
+    publishedHashes.set(snapId, computeSorterSnapshotHash(snap));
+    compactItems.push(compactSorterSnapshotForCloud(snap, safePanelId, safeOwnerUid));
   }
 
-  for (const oldId of existingIds) {
-    if (!targetIds.has(oldId)) {
-      const oldPath = `panels/${safePanelId}/sorterSnapshots/${oldId}`;
-      try {
-        await deleteDoc(doc(db, 'panels', safePanelId, 'sorterSnapshots', oldId));
-      } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, oldPath);
-      }
-    }
-  }
+  const bundle = fitSorterBundleUnderLimit({
+    id: docId,
+    panelId: safePanelId,
+    tab: 'sorter',
+    ownerUid: safeOwnerUid,
+    isPublished: true,
+    snapshots: compactItems,
+  });
+
+  writeLocalJson(cacheKey, bundle);
+  sessionReadCache.set(docId, hydrateSorterBundle(bundle));
+
+  const ref = doc(db, 'panels', docId);
+  await writeSingleDocQuietly(ref, bundle as unknown as Record<string, unknown>);
 
   return publishedHashes;
 }
 
 export async function clearCloudSorterSnapshots(panelId: string): Promise<void> {
+  const docId = getTabDocIdForSorter(panelId);
   const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const panelPath = `panels/${safePanelId}`;
-  const panelRef = doc(db, 'panels', safePanelId);
+  const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
-  let panelSnap;
-  try {
-    panelSnap = await getDocFromServer(panelRef);
-  } catch {
-    try {
-      panelSnap = await getDoc(panelRef);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, panelPath);
-    }
-  }
-  if (!panelSnap.exists()) return;
+  removeLocalJson(cacheKey);
+  const emptyBundle: CloudTabSorterBundleDoc = {
+    id: docId,
+    panelId: safePanelId,
+    tab: 'sorter',
+    ownerUid: 'panel_admin',
+    isPublished: true,
+    snapshots: [],
+  };
+  sessionReadCache.set(docId, hydrateSorterBundle(emptyBundle));
 
-  const sorterPath = `panels/${safePanelId}/sorterSnapshots`;
-  let existingDocs;
-  try {
-    existingDocs = await getDocsFromServer(
-      collection(db, 'panels', safePanelId, 'sorterSnapshots')
-    );
-  } catch {
-    try {
-      existingDocs = await getDocs(
-        query(
-          collection(db, 'panels', safePanelId, 'sorterSnapshots'),
-          where('isPublished', '==', true)
-        )
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, sorterPath);
-    }
-  }
-
-  for (const d of existingDocs.docs) {
-    try {
-      await deleteDoc(d.ref);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `${sorterPath}/${d.id}`);
-    }
-  }
-
-  try {
-    await updateDoc(panelRef, {
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, panelPath);
-  }
+  const ref = doc(db, 'panels', docId);
+  await writeSingleDocQuietly(ref, emptyBundle as unknown as Record<string, unknown>);
 }
 
-// ---------------------------------------------------------------------------
-// ESTOQUE GERAL (Relatório de Estoque CDA + De/Para) Cloud Sync
-// ---------------------------------------------------------------------------
-
-export interface CloudGeneralStockReportDoc {
-  id: string;
-  panelId: string;
-  ownerUid: string;
-  isPublished: boolean;
-  label: string;
-  fileName: string;
-  fileSize: number;
-  extension: string;
-  sheetName: string;
-  selectedSheetIndex: number;
-  detectedDate: string;
-  uploadedAtIso: string;
-  colPosHeader: string;
-  colLHeader: string;
-  colMHeader: string;
-  colNHeader: string;
-  buckets: GeneralStockCloudBucket[];
-  sampleRows: GeneralStockCloudSampleRow[];
-}
-
-export interface CloudGeneralStockMappingRule {
-  v: string;
-  k: string;
-  ck: string;
-  c: string;
-  rc: string;
-}
-
-export interface CloudGeneralStockMappingDoc {
-  id: string;
-  panelId: string;
-  ownerUid: string;
-  isPublished: boolean;
-  fileName: string;
-  sheetName: string;
-  uploadedAtIso: string;
-  ignoredRowsCount: number;
-  rules?: CloudGeneralStockMappingRule[];
-  packedRules?: string[];
-  chunkIndex?: number;
-  totalChunks?: number;
-}
-
-export interface CloudGeneralStockLoadResult {
-  exists: boolean;
-  isPublished: boolean;
-  ownerUid: string | null;
-  reports: GeneralStockFileRecord[];
-  mapping: GeneralStockMappingConfig | null;
-}
+// ============================================================================
+// DE/PARA (1 único documento JSON em panels/depara_mapa)
+// ============================================================================
 
 export function computeGeneralStockMappingHash(
   mapping: GeneralStockMappingConfig | null
@@ -1487,6 +1272,161 @@ export function computeGeneralStockMappingHash(
   ].join(':');
 }
 
+function compactDeParaForSingleDoc(
+  mapping: GeneralStockMappingConfig,
+  ownerUid: string
+): CloudDeParaDoc {
+  const byCategory: Record<string, string[]> = {};
+  const seenPerCat = new Map<string, Set<string>>();
+  let approxBytes = 512;
+
+  for (const r of mapping.rules) {
+    const variation = nonEmptyTrimmed(r.variation, r.normalizedKey || 'POS', 100);
+    const category = nonEmptyTrimmed(r.category, 'Posição de estoque', 40);
+    let seen = seenPerCat.get(category);
+    if (!seen) {
+      seen = new Set<string>();
+      seenPerCat.set(category, seen);
+      byCategory[category] = [];
+      approxBytes += category.length + 12;
+    }
+    if (seen.has(variation)) continue;
+    const nextBytes = approxBytes + variation.length + 4;
+    if (nextBytes > MAX_DOC_BYTES) break;
+    seen.add(variation);
+    byCategory[category]!.push(variation);
+    approxBytes = nextBytes;
+  }
+
+  return {
+    id: DEPARA_DOC_ID,
+    isPublished: true,
+    ownerUid: sanitizeFirestoreId(ownerUid || 'panel_admin'),
+    fileName: nonEmptyTrimmed(mapping.fileName, 'de_para.xlsx', 200),
+    sheetName: nonEmptyTrimmed(mapping.sheetName, 'ENDEREÇOS', 120),
+    uploadedAtIso: nonEmptyTrimmed(mapping.uploadedAtIso, new Date().toISOString(), 50),
+    ignoredRowsCount:
+      Number.isFinite(mapping.ignoredRowsCount) && mapping.ignoredRowsCount >= 0
+        ? mapping.ignoredRowsCount
+        : 0,
+    byCategory,
+  };
+}
+
+export function rehydrateDeParaDoc(data: CloudDeParaDoc | null): GeneralStockMappingConfig | null {
+  if (!data) return null;
+  const rules: GeneralStockMappingRule[] = [];
+
+  if (data.byCategory && typeof data.byCategory === 'object') {
+    for (const [rawCat, variations] of Object.entries(data.byCategory)) {
+      const cat = normalizeCategoryName(rawCat);
+      if (!cat || !Array.isArray(variations)) continue;
+      for (const variation of variations) {
+        if (typeof variation !== 'string' || !variation.trim()) continue;
+        const norm = normalizePlainText(variation);
+        const compact = normalizeCompactKey(variation);
+        const isImported =
+          norm === 'IMPORTED' ||
+          compact === 'IMPORTED' ||
+          norm === 'IMPORTADO' ||
+          compact === 'IMPORTADO' ||
+          /^IMPORTED(?:[\s\-_].*)?$/.test(norm);
+        const finalCat = isImported ? ('Importado' as const) : cat;
+        rules.push({
+          variation,
+          normalizedKey: norm,
+          compactKey: compact,
+          category: finalCat,
+          rawCategory: isImported ? 'Importado' : rawCat || cat,
+        });
+      }
+    }
+  } else if (Array.isArray(data.packedRules)) {
+    for (const packed of data.packedRules) {
+      if (typeof packed !== 'string') continue;
+      const tabIdx = packed.indexOf('\t');
+      if (tabIdx <= 0) continue;
+      const variation = packed.slice(0, tabIdx);
+      const rawCat = packed.slice(tabIdx + 1);
+      const cat = normalizeCategoryName(rawCat);
+      if (!cat) continue;
+      rules.push({
+        variation,
+        normalizedKey: normalizePlainText(variation),
+        compactKey: normalizeCompactKey(variation),
+        category: cat,
+        rawCategory: rawCat || cat,
+      });
+    }
+  } else if (Array.isArray(data.rules)) {
+    for (const r of data.rules) {
+      const cat = normalizeCategoryName(r.c);
+      if (!cat) continue;
+      rules.push({
+        variation: r.v,
+        normalizedKey: r.k || normalizePlainText(r.v),
+        compactKey: r.ck || normalizeCompactKey(r.v),
+        category: cat,
+        rawCategory: r.rc || cat,
+      });
+    }
+  }
+
+  if (rules.length === 0) return null;
+
+  return {
+    id: DEPARA_DOC_ID,
+    fileName: data.fileName || 'Gestão - Posições Transitórias',
+    sheetName: data.sheetName || 'ENDEREÇOS',
+    uploadedAtIso: data.uploadedAtIso || new Date().toISOString(),
+    rules,
+    ignoredRowsCount: data.ignoredRowsCount || 0,
+  };
+}
+
+export function readCachedDeParaMapping(): GeneralStockMappingConfig | null {
+  const cached = readLocalJson<CloudDeParaDoc>(DEPARA_LOCAL_CACHE_KEY);
+  return rehydrateDeParaDoc(cached);
+}
+
+export async function loadCloudDeParaMapping(
+  forceServer = false
+): Promise<GeneralStockMappingConfig | null> {
+  if (!forceServer && sessionReadCache.has(DEPARA_DOC_ID)) {
+    return (sessionReadCache.get(DEPARA_DOC_ID) as GeneralStockMappingConfig | null) ?? null;
+  }
+
+  const ref = doc(db, 'panels', DEPARA_DOC_ID);
+  const snap = await readSingleDocQuietly(ref, forceServer);
+  if (snap && snap.exists()) {
+    const raw = snap.data() as CloudDeParaDoc;
+    writeLocalJson(DEPARA_LOCAL_CACHE_KEY, raw);
+    const hydrated = rehydrateDeParaDoc(raw);
+    sessionReadCache.set(DEPARA_DOC_ID, hydrated);
+    return hydrated;
+  }
+
+  const localCached = readCachedDeParaMapping();
+  sessionReadCache.set(DEPARA_DOC_ID, localCached);
+  return localCached;
+}
+
+export async function saveCloudDeParaMapping(
+  mapping: GeneralStockMappingConfig,
+  ownerUid: string
+): Promise<boolean> {
+  const payload = compactDeParaForSingleDoc(mapping, ownerUid);
+  writeLocalJson(DEPARA_LOCAL_CACHE_KEY, payload);
+  sessionReadCache.set(DEPARA_DOC_ID, rehydrateDeParaDoc(payload));
+
+  const ref = doc(db, 'panels', DEPARA_DOC_ID);
+  return writeSingleDocQuietly(ref, payload as unknown as Record<string, unknown>);
+}
+
+// ============================================================================
+// ESTOQUE GERAL (1 único documento para a aba + 1 único documento panels/depara_mapa)
+// ============================================================================
+
 export function computeGeneralStockReportHash(
   report: GeneralStockFileRecord,
   mapping: GeneralStockMappingConfig | null
@@ -1497,7 +1437,7 @@ export function computeGeneralStockReportHash(
     '';
   return [
     sanitizeFirestoreId(report.id),
-    getReportDefaultIsoDate(report),
+    getGeneralStockReportDateKey(report),
     sheetName,
     report.selectedSheetIndex,
     report.workbook.fileName,
@@ -1506,145 +1446,40 @@ export function computeGeneralStockReportHash(
   ].join(':');
 }
 
-const MAX_MAPPING_CHUNK_BYTES = 720_000;
-
-export function compactGeneralStockMappingChunksForCloud(
-  mapping: GeneralStockMappingConfig,
-  panelId: string,
-  ownerUid: string
-): Omit<CloudGeneralStockMappingDoc, 'createdAt' | 'updatedAt'>[] {
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const safeOwnerUid = sanitizeFirestoreId(ownerUid);
-  const fileName = nonEmptyTrimmed(mapping.fileName, 'de_para.xlsx', 200);
-  const sheetName = nonEmptyTrimmed(mapping.sheetName, 'ENDEREÇOS', 120);
-  const uploadedAtIso = nonEmptyTrimmed(mapping.uploadedAtIso, new Date().toISOString(), 50);
-  const ignoredRowsCount =
-    Number.isFinite(mapping.ignoredRowsCount) && mapping.ignoredRowsCount >= 0
-      ? mapping.ignoredRowsCount
-      : 0;
-
-  const packedChunks: string[][] = [];
-  let currentChunk: string[] = [];
-  let currentBytes = 0;
-
-  for (const r of mapping.rules) {
-    const variation = nonEmptyTrimmed(r.variation, r.normalizedKey || 'POS', 100).replace(
-      /\t/g,
-      ' '
-    );
-    const category = nonEmptyTrimmed(r.category, 'Posição de estoque', 40).replace(/\t/g, ' ');
-    const entry = `${variation}\t${category}`;
-    const entryBytes = entry.length + 4;
-    if (currentChunk.length > 0 && currentBytes + entryBytes > MAX_MAPPING_CHUNK_BYTES) {
-      packedChunks.push(currentChunk);
-      currentChunk = [];
-      currentBytes = 0;
-    }
-    currentChunk.push(entry);
-    currentBytes += entryBytes;
-  }
-  if (currentChunk.length > 0 || packedChunks.length === 0) {
-    packedChunks.push(currentChunk);
-  }
-
-  const totalChunks = packedChunks.length;
-  return packedChunks.map((packedRules, idx) => ({
-    id: idx === 0 ? 'current' : `current_p${idx}`,
-    panelId: safePanelId,
-    ownerUid: safeOwnerUid,
-    isPublished: true,
-    fileName,
-    sheetName,
-    uploadedAtIso,
-    ignoredRowsCount,
-    rules: [],
-    packedRules,
-    chunkIndex: idx,
-    totalChunks,
-  }));
-}
-
-export function compactGeneralStockMappingForCloud(
-  mapping: GeneralStockMappingConfig,
-  panelId: string,
-  ownerUid: string
-): Omit<CloudGeneralStockMappingDoc, 'createdAt' | 'updatedAt'> {
-  return compactGeneralStockMappingChunksForCloud(mapping, panelId, ownerUid)[0]!;
-}
-
-export function rehydrateCloudGeneralStockMapping(
-  data: CloudGeneralStockMappingDoc
-): GeneralStockMappingConfig {
-  return rehydrateCloudGeneralStockMappings([data])!;
-}
-
-export function rehydrateCloudGeneralStockMappings(
-  docs: CloudGeneralStockMappingDoc[]
-): GeneralStockMappingConfig | null {
-  if (!docs || docs.length === 0) return null;
-
-  const sortedDocs = [...docs].sort((a, b) => {
-    const ai =
-      typeof a.chunkIndex === 'number'
-        ? a.chunkIndex
-        : a.id === 'current'
-          ? 0
-          : Number(a.id.replace(/^current_p/, '')) || 0;
-    const bi =
-      typeof b.chunkIndex === 'number'
-        ? b.chunkIndex
-        : b.id === 'current'
-          ? 0
-          : Number(b.id.replace(/^current_p/, '')) || 0;
-    return ai - bi;
-  });
-
-  const primary = sortedDocs[0]!;
-  const rules: GeneralStockMappingRule[] = [];
-
-  for (const data of sortedDocs) {
-    if (Array.isArray(data.packedRules) && data.packedRules.length > 0) {
-      for (const packed of data.packedRules) {
-        if (typeof packed !== 'string') continue;
-        const tabIdx = packed.indexOf('\t');
-        if (tabIdx <= 0) continue;
-        const variation = packed.slice(0, tabIdx);
-        const rawCat = packed.slice(tabIdx + 1);
-        const cat = normalizeCategoryName(rawCat);
-        if (!cat) continue;
-        rules.push({
-          variation,
-          normalizedKey: normalizePlainText(variation),
-          compactKey: normalizeCompactKey(variation),
-          category: cat,
-          rawCategory: rawCat || cat,
-        });
-      }
-    } else if (Array.isArray(data.rules) && data.rules.length > 0) {
-      for (const r of data.rules) {
-        const cat = normalizeCategoryName(r.c);
-        if (!cat) continue;
-        rules.push({
-          variation: r.v,
-          normalizedKey: r.k || normalizePlainText(r.v),
-          compactKey: r.ck || normalizeCompactKey(r.v),
-          category: cat,
-          rawCategory: r.rc || cat,
-        });
-      }
+function aggregateGeneralBucketsByDateAndCategory(
+  buckets: GeneralStockCloudBucket[]
+): GeneralStockCloudBucket[] {
+  // Agrupa exclusivamente por (Data da Coluna S, FASE) — zero linhas brutas do Excel
+  const grouped = new Map<string, GeneralStockCloudBucket>();
+  for (const b of buckets) {
+    const cat = (b.c || '').trim();
+    const posLabel =
+      cat === 'Sem Endereço'
+        ? '(Coluna C vazia)'
+        : cat === 'Importado'
+          ? 'Importado'
+          : cat || b.p.slice(0, 48);
+    const key = cat ? `${b.d}__CAT__${cat}` : `${b.d}__UNMAPPED__${b.p.slice(0, 48)}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.ql += b.ql;
+      existing.qm += b.qm;
+      existing.n += b.n;
+    } else {
+      grouped.set(key, {
+        d: b.d,
+        l: b.l,
+        s: b.s,
+        cd: b.cd,
+        p: posLabel,
+        c: cat,
+        ql: b.ql,
+        qm: b.qm,
+        n: b.n,
+      });
     }
   }
-
-  if (rules.length === 0) return null;
-
-  return {
-    id: primary.id || 'current',
-    fileName: primary.fileName || 'Gestão - Posições Transitórias',
-    sheetName: primary.sheetName || 'ENDEREÇOS',
-    uploadedAtIso: primary.uploadedAtIso || new Date().toISOString(),
-    rules,
-    ignoredRowsCount: primary.ignoredRowsCount || 0,
-  };
+  return Array.from(grouped.values());
 }
 
 export function compactGeneralStockReportForCloud(
@@ -1652,26 +1487,24 @@ export function compactGeneralStockReportForCloud(
   mapping: GeneralStockMappingConfig | null,
   panelId: string,
   ownerUid: string
-): Omit<CloudGeneralStockReportDoc, 'createdAt' | 'updatedAt'> {
+): CloudGeneralStockReportDoc {
   const sheet =
     report.workbook.sheets[report.selectedSheetIndex] || report.workbook.sheets[0];
 
-  const { headers, buckets, sampleRows } = buildGeneralStockCloudPayloadData(
-    report,
-    mapping
-  );
+  const { headers, buckets } = buildGeneralStockCloudPayloadData(report, mapping);
+  const summaryBuckets = aggregateGeneralBucketsByDateAndCategory(buckets);
 
   const rawFileSize = Number(report.workbook.fileSize);
   const detectedDate = nonEmptyTrimmed(
-    getReportDefaultIsoDate(report),
+    getGeneralStockReportDateKey(report) || getReportDefaultIsoDate(report),
     getTodayIsoDate(),
     20
   );
 
-  const payload: Omit<CloudGeneralStockReportDoc, 'createdAt' | 'updatedAt'> = {
+  return {
     id: sanitizeFirestoreId(report.id),
     panelId: sanitizeFirestoreId(panelId).slice(0, 64),
-    ownerUid: sanitizeFirestoreId(ownerUid),
+    ownerUid: sanitizeFirestoreId(ownerUid || 'panel_admin'),
     isPublished: true,
     label: nonEmptyTrimmed(report.label || report.workbook.fileName, 'Estoque Geral', 200),
     fileName: nonEmptyTrimmed(report.workbook.fileName, 'relatorio_cda.xlsx', 200),
@@ -1688,44 +1521,36 @@ export function compactGeneralStockReportForCloud(
     colLHeader: String(headers.colL || 'Coluna L').slice(0, 120),
     colMHeader: String(headers.colM || 'Coluna M').slice(0, 120),
     colNHeader: String(headers.colN || 'Diferença').slice(0, 120),
-    buckets: buckets.slice(0, 5000),
-    sampleRows: sampleRows.slice(0, 500),
+    buckets: summaryBuckets,
   };
-
-  try {
-    let approxBytes = JSON.stringify(payload).length;
-    if (approxBytes > 850_000 && payload.sampleRows.length > 50) {
-      payload.sampleRows = payload.sampleRows.slice(0, 50);
-      approxBytes = JSON.stringify(payload).length;
-    }
-    if (approxBytes > 880_000) {
-      payload.sampleRows = [];
-    }
-  } catch {
-    payload.sampleRows = [];
-  }
-
-  return payload;
 }
 
 export function rehydrateCloudGeneralStockReport(
   data: CloudGeneralStockReportDoc
 ): GeneralStockFileRecord {
+  const resolvedDate =
+    detectIsoDateFromFilename(data.fileName) ||
+    detectIsoDateFromFilename(data.label) ||
+    (data.detectedDate && /^\d{4}-\d{2}-\d{2}$/.test(data.detectedDate)
+      ? data.detectedDate
+      : null) ||
+    getTodayIsoDate();
+
   const sheet: ParsedSheetData = {
     name: data.sheetName || 'Planilha1',
-    rowCount: (data.sampleRows || []).length,
+    rowCount: (data.buckets || []).length,
     colCount: 14,
     rows: [],
     hasDetectedHeader: true,
     isCloudCompact: true,
-    detectedMaxCalendarDate: data.detectedDate || null,
+    detectedMaxCalendarDate: resolvedDate,
   };
 
   return {
     id: data.id,
     label: data.label,
     uploadedAtIso: data.uploadedAtIso,
-    detectedDate: detectIsoDateFromFilename(data.fileName) || data.detectedDate,
+    detectedDate: resolvedDate,
     workbook: {
       fileName: data.fileName,
       fileSize: data.fileSize,
@@ -1735,7 +1560,7 @@ export function rehydrateCloudGeneralStockReport(
     },
     selectedSheetIndex: 0,
     cloudBuckets: data.buckets || [],
-    cloudSampleRows: data.sampleRows || [],
+    cloudSampleRows: [],
     cloudHeaders: {
       pos: data.colPosHeader || 'Posição',
       colL: data.colLHeader || 'Coluna L',
@@ -1746,199 +1571,119 @@ export function rehydrateCloudGeneralStockReport(
   };
 }
 
+export function hydrateGeneralBundle(
+  bundle: CloudTabGeneralStockBundleDoc | null,
+  mapping: GeneralStockMappingConfig | null
+): CloudGeneralStockLoadResult {
+  if (!bundle || !Array.isArray(bundle.reports)) {
+    return {
+      exists: Boolean(mapping),
+      isPublished: Boolean(mapping),
+      ownerUid: null,
+      reports: [],
+      mapping,
+    };
+  }
+  const reports: GeneralStockFileRecord[] = [];
+  for (const item of bundle.reports) {
+    const rehydrated = rehydrateCloudGeneralStockReport(item);
+    if (!isInvalidLegacyGeneralDemoReport(rehydrated)) {
+      reports.push(rehydrated);
+    }
+  }
+  const deduped = deduplicateGeneralStockFilesByReportDate(reports);
+  return {
+    exists: true,
+    isPublished: Boolean(bundle.isPublished ?? true),
+    ownerUid: bundle.ownerUid || null,
+    reports: sortGeneralStockFilesChronologically(deduped),
+    mapping,
+  };
+}
+
+function fitGeneralBundleUnderLimit(
+  bundle: CloudTabGeneralStockBundleDoc
+): CloudTabGeneralStockBundleDoc {
+  const fits = (candidate: CloudTabGeneralStockBundleDoc) => {
+    try {
+      return JSON.stringify(candidate).length <= MAX_DOC_BYTES;
+    } catch {
+      return false;
+    }
+  };
+  if (fits(bundle)) return bundle;
+
+  // Collapse unmapped buckets by date if needed
+  const collapsed = bundle.reports.map((rep) => {
+    const map = new Map<string, GeneralStockCloudBucket>();
+    for (const b of rep.buckets) {
+      const cat = b.c || '';
+      const k = `${b.d}__${cat}`;
+      const ex = map.get(k);
+      if (ex) {
+        ex.ql += b.ql;
+        ex.qm += b.qm;
+        ex.n += b.n;
+      } else {
+        map.set(k, { ...b, p: cat || 'Não mapeado' });
+      }
+    }
+    return { ...rep, buckets: Array.from(map.values()) };
+  });
+
+  const next: CloudTabGeneralStockBundleDoc = { ...bundle, reports: collapsed };
+  if (fits(next)) return next;
+
+  const trimmed = [...collapsed];
+  while (trimmed.length > 1) {
+    const candidate: CloudTabGeneralStockBundleDoc = { ...bundle, reports: trimmed };
+    if (fits(candidate)) return candidate;
+    trimmed.shift();
+  }
+  return { ...bundle, reports: trimmed };
+}
+
+export function readCachedCloudGeneralStock(
+  panelId: string = DEFAULT_PANEL_ID
+): CloudGeneralStockLoadResult | null {
+  const docId = getTabDocIdForGeneralStock(panelId);
+  const cachedBundle = readLocalJson<CloudTabGeneralStockBundleDoc>(
+    `${LOCAL_CACHE_PREFIX}${docId}`
+  );
+  const cachedMapping = readCachedDeParaMapping();
+  if (!cachedBundle && !cachedMapping) return null;
+  return hydrateGeneralBundle(cachedBundle, cachedMapping);
+}
+
 export async function loadCloudGeneralStock(
   panelId: string = DEFAULT_PANEL_ID,
   forceServer = false
 ): Promise<CloudGeneralStockLoadResult> {
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
+  const docId = getTabDocIdForGeneralStock(panelId);
+  const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
-  const panelSnap = await readPanelDocSmart(safePanelId, forceServer);
-
-  if (!panelSnap.exists()) {
-    return {
-      exists: false,
-      isPublished: false,
-      ownerUid: null,
-      reports: [],
-      mapping: null,
-    };
+  if (!forceServer && sessionReadCache.has(docId)) {
+    return sessionReadCache.get(docId) as CloudGeneralStockLoadResult;
   }
 
-  const panelData = panelSnap.data() as {
-    isPublished?: boolean;
-    ownerUid?: string;
-  };
-
-  const reportsPath = `panels/${safePanelId}/generalStockReports`;
-  const reportsQuery = query(
-    collection(db, 'panels', safePanelId, 'generalStockReports'),
-    where('isPublished', '==', true)
-  );
-  const mappingsPath = `panels/${safePanelId}/generalStockMappings`;
-  const mappingsQuery = query(
-    collection(db, 'panels', safePanelId, 'generalStockMappings'),
-    where('isPublished', '==', true)
-  );
-
-  const [reportDocs, mappingDocs] = await Promise.all([
-    readDocsSmart(reportsQuery, reportsPath, forceServer),
-    readDocsSmart(mappingsQuery, mappingsPath, forceServer).catch(() => null),
+  // At most 1 read for Estoque Geral tab doc + 1 read for panels/depara_mapa
+  const tabRef = doc(db, 'panels', docId);
+  const [tabSnap, cloudMapping] = await Promise.all([
+    readSingleDocQuietly(tabRef, forceServer),
+    loadCloudDeParaMapping(forceServer),
   ]);
 
-  const reports: GeneralStockFileRecord[] = [];
-  reportDocs.forEach((docSnap) => {
-    const rehydrated = rehydrateCloudGeneralStockReport(
-      docSnap.data() as CloudGeneralStockReportDoc
-    );
-    if (!isInvalidLegacyGeneralDemoReport(rehydrated)) {
-      reports.push(rehydrated);
-    }
-  });
-  const sortedReports = sortGeneralStockFilesChronologically(reports);
-
-  const rawMappings: CloudGeneralStockMappingDoc[] = [];
-  if (mappingDocs) {
-    mappingDocs.forEach((docSnap) => {
-      rawMappings.push({
-        ...(docSnap.data() as CloudGeneralStockMappingDoc),
-        id: docSnap.id,
-      });
-    });
+  let bundle: CloudTabGeneralStockBundleDoc | null = null;
+  if (tabSnap && tabSnap.exists()) {
+    bundle = tabSnap.data() as CloudTabGeneralStockBundleDoc;
+    writeLocalJson(cacheKey, bundle);
+  } else {
+    bundle = readLocalJson<CloudTabGeneralStockBundleDoc>(cacheKey);
   }
-  const loadedMapping = rehydrateCloudGeneralStockMappings(rawMappings);
 
-  return {
-    exists: true,
-    isPublished: Boolean(panelData.isPublished),
-    ownerUid: panelData.ownerUid || null,
-    reports: sortedReports,
-    mapping: loadedMapping,
-  };
-}
-
-export function subscribeCloudGeneralStock(
-  panelId: string = DEFAULT_PANEL_ID,
-  onUpdate: (result: CloudGeneralStockLoadResult) => void,
-  onError?: (err: Error) => void
-): Unsubscribe {
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const panelPath = `panels/${safePanelId}`;
-  const reportsPath = `panels/${safePanelId}/generalStockReports`;
-  const mappingsPath = `panels/${safePanelId}/generalStockMappings`;
-  const panelRef = doc(db, 'panels', safePanelId);
-  const reportsQuery = query(
-    collection(db, 'panels', safePanelId, 'generalStockReports'),
-    where('isPublished', '==', true)
-  );
-  const mappingsQuery = query(
-    collection(db, 'panels', safePanelId, 'generalStockMappings'),
-    where('isPublished', '==', true)
-  );
-
-  let latestPanelExists = false;
-  let latestPanelData: { isPublished?: boolean; ownerUid?: string } = {};
-  let latestReports: GeneralStockFileRecord[] = [];
-  let latestMapping: GeneralStockMappingConfig | null = null;
-  let panelReady = false;
-  let reportsReady = false;
-  let mappingsReady = false;
-  let emitTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const scheduleEmit = () => {
-    if (!panelReady || !reportsReady || !mappingsReady) return;
-    if (emitTimer) clearTimeout(emitTimer);
-    emitTimer = setTimeout(() => {
-      emitTimer = null;
-      if (!latestPanelExists) {
-        onUpdate({
-          exists: false,
-          isPublished: false,
-          ownerUid: null,
-          reports: [],
-          mapping: null,
-        });
-        return;
-      }
-      onUpdate({
-        exists: true,
-        isPublished: Boolean(latestPanelData.isPublished),
-        ownerUid: latestPanelData.ownerUid || null,
-        reports: latestReports,
-        mapping: latestMapping,
-      });
-    }, 120);
-  };
-
-  const unsubPanel = onSnapshot(
-    panelRef,
-    (snap) => {
-      panelReady = true;
-      latestPanelExists = snap.exists();
-      latestPanelData = snap.exists() ? (snap.data() as typeof latestPanelData) : {};
-      scheduleEmit();
-    },
-    (err) => {
-      try {
-        handleFirestoreError(err, OperationType.GET, panelPath);
-      } catch (wrapped) {
-        onError?.(wrapped instanceof Error ? wrapped : new Error(String(err)));
-      }
-    }
-  );
-
-  const unsubReports = onSnapshot(
-    reportsQuery,
-    (snapList) => {
-      reportsReady = true;
-      const list: GeneralStockFileRecord[] = [];
-      snapList.forEach((docSnap) => {
-        list.push(
-          rehydrateCloudGeneralStockReport(docSnap.data() as CloudGeneralStockReportDoc)
-        );
-      });
-      latestReports = sortGeneralStockFilesChronologically(list);
-      scheduleEmit();
-    },
-    (err) => {
-      try {
-        handleFirestoreError(err, OperationType.LIST, reportsPath);
-      } catch (wrapped) {
-        onError?.(wrapped instanceof Error ? wrapped : new Error(String(err)));
-      }
-    }
-  );
-
-  const unsubMappings = onSnapshot(
-    mappingsQuery,
-    (snapList) => {
-      mappingsReady = true;
-      const rawMappings: CloudGeneralStockMappingDoc[] = [];
-      snapList.forEach((docSnap) => {
-        rawMappings.push({
-          ...(docSnap.data() as CloudGeneralStockMappingDoc),
-          id: docSnap.id,
-        });
-      });
-      latestMapping = rehydrateCloudGeneralStockMappings(rawMappings);
-      scheduleEmit();
-    },
-    (err) => {
-      mappingsReady = true;
-      scheduleEmit();
-      try {
-        handleFirestoreError(err, OperationType.LIST, mappingsPath);
-      } catch (wrapped) {
-        onError?.(wrapped instanceof Error ? wrapped : new Error(String(err)));
-      }
-    }
-  );
-
-  return () => {
-    if (emitTimer) clearTimeout(emitTimer);
-    unsubPanel();
-    unsubReports();
-    unsubMappings();
-  };
+  const hydrated = hydrateGeneralBundle(bundle, cloudMapping);
+  sessionReadCache.set(docId, hydrated);
+  return hydrated;
 }
 
 export async function publishGeneralStockToCloud(
@@ -1946,832 +1691,71 @@ export async function publishGeneralStockToCloud(
   reports: GeneralStockFileRecord[],
   mapping: GeneralStockMappingConfig | null,
   ownerUid: string,
-  previousReportHashes?: Map<string, string>,
+  _previousReportHashes?: Map<string, string>,
   previousMappingHash?: string
 ): Promise<{ reportHashes: Map<string, string>; mappingHash: string }> {
+  const docId = getTabDocIdForGeneralStock(panelId);
   const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  invalidatePanelDocCache(safePanelId);
-  const safeOwnerUid = sanitizeFirestoreId(ownerUid);
-  const panelPath = `panels/${safePanelId}`;
-  const panelRef = doc(db, 'panels', safePanelId);
+  const safeOwnerUid = sanitizeFirestoreId(ownerUid || 'panel_admin');
+  const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
-  if (isFirestoreQuotaExceeded()) {
-    handleFirestoreError(
-      new Error('Quota limit exceeded (resource-exhausted)'),
-      OperationType.WRITE,
-      panelPath
-    );
-  }
-
-  const panelSnap = await readDocSmart(panelRef, panelPath, false);
-
-  if (!panelSnap.exists()) {
-    try {
-      await setDoc(panelRef, {
-        id: safePanelId,
-        ownerUid: safeOwnerUid,
-        isPublished: true,
-        baselineSnapshotId: '',
-        latestSnapshotId: '',
-        snapshotCount: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, panelPath);
-    }
-  } else {
-    try {
-      await updateDoc(panelRef, {
-        isPublished: true,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, panelPath);
-    }
-  }
-
-  // 1. Sync De/Para mapping
-  const mappingsPath = `panels/${safePanelId}/generalStockMappings`;
-  let existingMappingDocs;
-  try {
-    existingMappingDocs = await getDocs(
-      collection(db, 'panels', safePanelId, 'generalStockMappings')
-    );
-  } catch {
-    try {
-      existingMappingDocs = await getDocs(
-        query(
-          collection(db, 'panels', safePanelId, 'generalStockMappings'),
-          where('isPublished', '==', true)
-        )
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, mappingsPath);
-    }
-  }
-
-  const existingMappingIds = new Set<string>();
-  existingMappingDocs.forEach((d) => existingMappingIds.add(d.id));
   const nextMappingHash = computeGeneralStockMappingHash(mapping);
 
-  if (mapping && mapping.rules.length > 0) {
-    const mapChunks = compactGeneralStockMappingChunksForCloud(
-      mapping,
-      safePanelId,
-      safeOwnerUid
-    );
-    const keepIds = new Set(mapChunks.map((c) => c.id));
-    const allChunksExist = mapChunks.every((c) => existingMappingIds.has(c.id));
-    const mappingUnchanged =
-      allChunksExist &&
-      existingMappingIds.size === keepIds.size &&
-      Boolean(previousMappingHash) &&
-      previousMappingHash === nextMappingHash;
-
-    if (!mappingUnchanged) {
-      for (const mapPayload of mapChunks) {
-        const mapRef = doc(db, 'panels', safePanelId, 'generalStockMappings', mapPayload.id);
-        const mapPath = `${mappingsPath}/${mapPayload.id}`;
-        try {
-          await setDoc(mapRef, {
-            ...mapPayload,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, mapPath);
-        }
-      }
-    }
-    for (const oldId of existingMappingIds) {
-      if (!keepIds.has(oldId)) {
-        try {
-          await deleteDoc(doc(db, 'panels', safePanelId, 'generalStockMappings', oldId));
-        } catch (error) {
-          handleFirestoreError(error, OperationType.DELETE, `${mappingsPath}/${oldId}`);
-        }
-      }
-    }
-  } else {
-    for (const oldId of existingMappingIds) {
-      try {
-        await deleteDoc(doc(db, 'panels', safePanelId, 'generalStockMappings', oldId));
-      } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, `${mappingsPath}/${oldId}`);
-      }
-    }
+  // 1. Save De/Para in 1 single JSON doc (panels/depara_mapa) only if changed
+  if (mapping && mapping.rules.length > 0 && previousMappingHash !== nextMappingHash) {
+    await saveCloudDeParaMapping(mapping, safeOwnerUid);
   }
 
-  // 2. Sync Relatório de Estoque CDA reports
-  const reportsPath = `panels/${safePanelId}/generalStockReports`;
-  let existingReportDocs;
-  try {
-    existingReportDocs = await getDocs(
-      collection(db, 'panels', safePanelId, 'generalStockReports')
-    );
-  } catch {
-    try {
-      existingReportDocs = await getDocs(
-        query(
-          collection(db, 'panels', safePanelId, 'generalStockReports'),
-          where('isPublished', '==', true)
-        )
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, reportsPath);
-    }
-  }
-
-  const existingIds = new Set<string>();
-  existingReportDocs.forEach((d) => existingIds.add(d.id));
-
-  const targetIds = new Set<string>();
+  // 2. Save Estoque Geral consolidated summaries in 1 single doc for the tab
+  const ordered = deduplicateGeneralStockFilesByReportDate(reports);
   const reportHashes = new Map<string, string>();
+  const compactReports: CloudGeneralStockReportDoc[] = [];
 
-  for (const rep of reports) {
+  for (const rep of ordered) {
     const repId = sanitizeFirestoreId(rep.id);
-    const repHash = computeGeneralStockReportHash(rep, mapping);
-    targetIds.add(repId);
-    reportHashes.set(repId, repHash);
-
-    if (existingIds.has(repId) && previousReportHashes?.get(repId) === repHash) {
-      continue;
-    }
-
-    const summaryDoc = buildHistoricoTotaisForGeneralStock(rep, mapping, safePanelId, safeOwnerUid);
-    await saveHistoricoTotaisToCloud(summaryDoc);
+    reportHashes.set(repId, computeGeneralStockReportHash(rep, mapping));
+    compactReports.push(
+      compactGeneralStockReportForCloud(rep, mapping, safePanelId, safeOwnerUid)
+    );
   }
 
-  for (const oldId of existingIds) {
-    if (!targetIds.has(oldId)) {
-      try {
-        await deleteDoc(doc(db, 'panels', safePanelId, 'generalStockReports', oldId));
-      } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, `${reportsPath}/${oldId}`);
-      }
-    }
-  }
+  const bundle = fitGeneralBundleUnderLimit({
+    id: docId,
+    panelId: safePanelId,
+    tab: 'estoque_geral',
+    ownerUid: safeOwnerUid,
+    isPublished: true,
+    reports: compactReports,
+  });
+
+  writeLocalJson(cacheKey, bundle);
+  sessionReadCache.set(docId, hydrateGeneralBundle(bundle, mapping));
+
+  const ref = doc(db, 'panels', docId);
+  await writeSingleDocQuietly(ref, bundle as unknown as Record<string, unknown>);
 
   return {
     reportHashes,
-    mappingHash: computeGeneralStockMappingHash(mapping),
+    mappingHash: mapping ? nextMappingHash : '',
   };
 }
 
 export async function clearCloudGeneralStockReports(panelId: string): Promise<void> {
+  const docId = getTabDocIdForGeneralStock(panelId);
   const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const panelPath = `panels/${safePanelId}`;
-  const panelRef = doc(db, 'panels', safePanelId);
+  const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
-  let panelSnap;
-  try {
-    panelSnap = await getDocFromServer(panelRef);
-  } catch {
-    try {
-      panelSnap = await getDoc(panelRef);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, panelPath);
-    }
-  }
-  if (!panelSnap.exists()) return;
-
-  const reportsPath = `panels/${safePanelId}/generalStockReports`;
-  let existingDocs;
-  try {
-    existingDocs = await getDocsFromServer(
-      collection(db, 'panels', safePanelId, 'generalStockReports')
-    );
-  } catch {
-    try {
-      existingDocs = await getDocs(
-        query(
-          collection(db, 'panels', safePanelId, 'generalStockReports'),
-          where('isPublished', '==', true)
-        )
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, reportsPath);
-    }
-  }
-
-  for (const d of existingDocs.docs) {
-    try {
-      await deleteDoc(d.ref);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `${reportsPath}/${d.id}`);
-    }
-  }
-
-  try {
-    await updateDoc(panelRef, {
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, panelPath);
-  }
-}
-
-// ============================================================================
-// COLEÇÃO historico_totais (Resumos consolidados sem linhas brutas de planilha)
-// ============================================================================
-
-export function buildHistoricoTotaisForGeneralStock(
-  report: GeneralStockFileRecord,
-  mapping: GeneralStockMappingConfig | null,
-  panelId: string = DEFAULT_PANEL_ID,
-  ownerUid: string = ''
-): HistoricoTotaisDoc {
-  const analytics = extractGeneralStockReportAnalytics(report, mapping);
-  const data = getEffectiveAnalyticsIsoDate(report, analytics) || getTodayIsoDate();
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const safeId = sanitizeFirestoreId(`estoque_geral_${data}_${report.id}`).slice(0, 128);
-
-  const totaisPorPrazo: HistoricoTotaisPrazo = {
-    ate48h: analytics.deadlineTiers?.decision48h.totalL ?? 0,
-    ate1semana: analytics.deadlineTiers?.critical7d.totalL ?? 0,
-    acima1semana: analytics.deadlineTiers?.adjustableOver7d.totalL ?? 0,
-    semData: 0,
-  };
-
-  const porFaseSetor: Record<string, HistoricoTotaisFaseSetorItem> = {};
-  for (const cat of analytics.categories) {
-    porFaseSetor[cat.category] = {
-      nome: cat.category,
-      onHand: cat.totalL,
-      allocated: cat.totalM,
-      qtyAlocavel: cat.diff,
-      total: cat.totalL,
-    };
-  }
-
-  return {
-    id: safeId,
-    data,
-    nomeAba: 'ESTOQUE GERAL',
-    abaId: 'estoque_geral',
+  removeLocalJson(cacheKey);
+  const emptyBundle: CloudTabGeneralStockBundleDoc = {
+    id: docId,
     panelId: safePanelId,
-    ownerUid: sanitizeFirestoreId(ownerUid),
+    tab: 'estoque_geral',
+    ownerUid: 'panel_admin',
     isPublished: true,
-    uploadedAtIso: report.uploadedAtIso || new Date().toISOString(),
-    fileName: nonEmptyTrimmed(report.workbook.fileName, 'relatorio_cda.xlsx', 200),
-    fileSize: Number.isFinite(report.workbook.fileSize) && report.workbook.fileSize >= 0 ? report.workbook.fileSize : 0,
-    onHand: analytics.totals.totalL,
-    allocated: analytics.totals.totalM,
-    qtyAlocavel: analytics.totals.diff,
-    totaisPorPrazo,
-    porFaseSetor,
+    reports: [],
   };
-}
+  sessionReadCache.set(docId, hydrateGeneralBundle(emptyBundle, readCachedDeParaMapping()));
 
-export function buildHistoricoTotaisForSorter(
-  snapshot: SorterSavedSnapshot,
-  panelId: string = DEFAULT_PANEL_ID,
-  ownerUid: string = ''
-): HistoricoTotaisDoc {
-  const analytics = extractSorterAnalytics(snapshot, { selectedSorter: 'ALL', selectedDateKeys: [] });
-  const data = getSorterReportDateKey(snapshot) || getTodayIsoDate();
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const safeId = sanitizeFirestoreId(`sorter_${data}_${snapshot.id}`).slice(0, 128);
-
-  const porFaseSetor: Record<string, HistoricoTotaisFaseSetorItem> = {};
-  for (const s of analytics.bySetor || []) {
-    porFaseSetor[s.setor] = {
-      nome: s.setor,
-      onHand: s.totalF,
-      allocated: s.totalG,
-      qtyAlocavel: s.diff,
-      total: s.diff,
-      ate48h: s.decision48h?.diff ?? 0,
-      ate1semana: s.critical7d?.diff ?? 0,
-      acima1semana: s.adjustableOver7d?.diff ?? 0,
-    };
-  }
-  for (const s of analytics.bySorter || []) {
-    if (!porFaseSetor[s.sorter]) {
-      porFaseSetor[s.sorter] = {
-        nome: s.sorter,
-        onHand: s.totalF,
-        allocated: s.totalG,
-        qtyAlocavel: s.diff,
-        total: s.diff,
-        ate48h: s.decision48h?.diff ?? 0,
-        ate1semana: s.critical7d?.diff ?? 0,
-        acima1semana: s.adjustableOver7d?.diff ?? 0,
-      };
-    }
-  }
-
-  return {
-    id: safeId,
-    data,
-    nomeAba: 'SORTER',
-    abaId: 'sorter',
-    panelId: safePanelId,
-    ownerUid: sanitizeFirestoreId(ownerUid),
-    isPublished: true,
-    uploadedAtIso: snapshot.extractedAtIso || new Date().toISOString(),
-    fileName: nonEmptyTrimmed(snapshot.workbook.fileName, 'sorter.xlsx', 200),
-    fileSize: Number.isFinite(snapshot.workbook.fileSize) && snapshot.workbook.fileSize >= 0 ? snapshot.workbook.fileSize : 0,
-    onHand: analytics.geral.totalF,
-    allocated: analytics.geral.totalG,
-    qtyAlocavel: analytics.geral.diff,
-    totaisPorPrazo: {
-      ate48h: analytics.geral.decision48h?.diff ?? 0,
-      ate1semana: analytics.geral.critical7d?.diff ?? 0,
-      acima1semana: analytics.geral.adjustableOver7d?.diff ?? 0,
-      semData: analytics.geral.undated?.diff ?? 0,
-    },
-    porFaseSetor,
-  };
-}
-
-export function buildHistoricoTotaisForPicking(
-  snapshot: SavedSnapshot,
-  panelId: string = DEFAULT_PANEL_ID,
-  ownerUid: string = ''
-): HistoricoTotaisDoc {
-  const ext = extractTransientDataForSnapshot(snapshot);
-  const reportDate = getSnapshotReportDateKey(snapshot) || snapshot.extractedDate || getTodayIsoDate();
-  const data = getSnapshotCutoffDateKey(snapshot) || reportDate;
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const safeId = sanitizeFirestoreId(`inventario_${reportDate}_${snapshot.id}`).slice(0, 128);
-
-  const records = ext?.records || [];
-  let onHand = 0;
-  let ate48h = 0;
-  let ate1semana = 0;
-  let acima1semana = 0;
-  const refMs = Date.now();
-
-  const familyMap: Record<string, { onHand: number; allocated: number; qtyAlocavel: number; total: number; ate48h: number; ate1semana: number; acima1semana: number }> = {
-    PICSHORT: { onHand: 0, allocated: 0, qtyAlocavel: 0, total: 0, ate48h: 0, ate1semana: 0, acima1semana: 0 },
-    SUBIDA: { onHand: 0, allocated: 0, qtyAlocavel: 0, total: 0, ate48h: 0, ate1semana: 0, acima1semana: 0 },
-    RUA: { onHand: 0, allocated: 0, qtyAlocavel: 0, total: 0, ate48h: 0, ate1semana: 0, acima1semana: 0 },
-  };
-
-  for (const r of records) {
-    onHand += r.quantity;
-    const tier = classifyCalendarDateTier(r.dateKey, r.isCalendarDate, refMs);
-    if (tier === 'decision_48h') ate48h += r.quantity;
-    else if (tier === 'critical_7d') ate1semana += r.quantity;
-    else if (tier === 'adjustable_over_7d') acima1semana += r.quantity;
-
-    const fam = (r.family as string) || 'PICSHORT';
-    if (!familyMap[fam]) {
-      familyMap[fam] = { onHand: 0, allocated: 0, qtyAlocavel: 0, total: 0, ate48h: 0, ate1semana: 0, acima1semana: 0 };
-    }
-    familyMap[fam].onHand += r.quantity;
-    familyMap[fam].qtyAlocavel += r.quantity;
-    familyMap[fam].total += r.quantity;
-    if (tier === 'decision_48h') familyMap[fam].ate48h += r.quantity;
-    else if (tier === 'critical_7d') familyMap[fam].ate1semana += r.quantity;
-    else if (tier === 'adjustable_over_7d') familyMap[fam].acima1semana += r.quantity;
-  }
-
-  const porFaseSetor: Record<string, HistoricoTotaisFaseSetorItem> = {};
-  for (const [k, v] of Object.entries(familyMap)) {
-    porFaseSetor[k] = {
-      nome: k,
-      ...v,
-    };
-  }
-
-  return {
-    id: safeId,
-    data,
-    nomeAba: 'PICKING',
-    abaId: 'inventario',
-    panelId: safePanelId,
-    ownerUid: sanitizeFirestoreId(ownerUid),
-    isPublished: true,
-    uploadedAtIso: snapshot.extractedAtIso || new Date().toISOString(),
-    fileName: nonEmptyTrimmed(snapshot.workbook.fileName, 'picking.xlsx', 200),
-    fileSize: Number.isFinite(snapshot.workbook.fileSize) && snapshot.workbook.fileSize >= 0 ? snapshot.workbook.fileSize : 0,
-    onHand,
-    allocated: 0,
-    qtyAlocavel: onHand,
-    totaisPorPrazo: {
-      ate48h,
-      ate1semana,
-      acima1semana,
-      semData: 0,
-    },
-    porFaseSetor,
-  };
-}
-
-export function buildHistoricoTotaisForSector(
-  sector: 'recebimento' | 'expedicao',
-  snapshot: SavedSnapshot,
-  panelId: string = DEFAULT_PANEL_ID,
-  ownerUid: string = ''
-): HistoricoTotaisDoc {
-  const ext = extractTransientDataForSnapshot(snapshot);
-  const reportDate = getSnapshotReportDateKey(snapshot) || snapshot.extractedDate || getTodayIsoDate();
-  const data = getSnapshotCutoffDateKey(snapshot) || reportDate;
-  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
-  const safeId = sanitizeFirestoreId(`${sector}_${reportDate}_${snapshot.id}`).slice(0, 128);
-
-  const records = ext?.records || [];
-  let onHand = 0;
-  let ate48h = 0;
-  let ate1semana = 0;
-  let acima1semana = 0;
-  const refMs = Date.now();
-
-  const groupMap: Record<string, { onHand: number; allocated: number; qtyAlocavel: number; total: number; ate48h: number; ate1semana: number; acima1semana: number }> = {};
-
-  for (const r of records) {
-    onHand += r.quantity;
-    const tier = classifyCalendarDateTier(r.dateKey, r.isCalendarDate, refMs);
-    if (tier === 'decision_48h') ate48h += r.quantity;
-    else if (tier === 'critical_7d') ate1semana += r.quantity;
-    else if (tier === 'adjustable_over_7d') acima1semana += r.quantity;
-
-    const grp = (r.normalizedCode || r.rawPosition || r.family || 'SETOR').trim().toUpperCase() || 'SETOR';
-    if (!groupMap[grp]) {
-      groupMap[grp] = { onHand: 0, allocated: 0, qtyAlocavel: 0, total: 0, ate48h: 0, ate1semana: 0, acima1semana: 0 };
-    }
-    groupMap[grp].onHand += r.quantity;
-    groupMap[grp].qtyAlocavel += r.quantity;
-    groupMap[grp].total += r.quantity;
-    if (tier === 'decision_48h') groupMap[grp].ate48h += r.quantity;
-    else if (tier === 'critical_7d') groupMap[grp].ate1semana += r.quantity;
-    else if (tier === 'adjustable_over_7d') groupMap[grp].acima1semana += r.quantity;
-  }
-
-  const porFaseSetor: Record<string, HistoricoTotaisFaseSetorItem> = {};
-  for (const [k, v] of Object.entries(groupMap)) {
-    porFaseSetor[k] = {
-      nome: k,
-      ...v,
-    };
-  }
-
-  return {
-    id: safeId,
-    data,
-    nomeAba: sector === 'recebimento' ? 'RECEBIMENTO' : 'EXPEDIÇÃO',
-    abaId: sector,
-    panelId: safePanelId,
-    ownerUid: sanitizeFirestoreId(ownerUid),
-    isPublished: true,
-    uploadedAtIso: snapshot.extractedAtIso || new Date().toISOString(),
-    fileName: nonEmptyTrimmed(snapshot.workbook.fileName, `${sector}.xlsx`, 200),
-    fileSize: Number.isFinite(snapshot.workbook.fileSize) && snapshot.workbook.fileSize >= 0 ? snapshot.workbook.fileSize : 0,
-    onHand,
-    allocated: 0,
-    qtyAlocavel: onHand,
-    totaisPorPrazo: {
-      ate48h,
-      ate1semana,
-      acima1semana,
-      semData: 0,
-    },
-    porFaseSetor,
-  };
-}
-
-export async function saveHistoricoTotaisToCloud(docData: HistoricoTotaisDoc): Promise<boolean> {
-  if (isFirestoreQuotaExceeded()) return false;
-  const path = `historico_totais/${docData.id}`;
-  try {
-    const docRef = doc(db, 'historico_totais', docData.id);
-    const payload = {
-      id: docData.id,
-      data: docData.data,
-      nomeAba: docData.nomeAba,
-      abaId: docData.abaId,
-      panelId: docData.panelId,
-      ownerUid: docData.ownerUid,
-      isPublished: true,
-      uploadedAtIso: docData.uploadedAtIso,
-      fileName: docData.fileName,
-      fileSize: docData.fileSize || 0,
-      onHand: Number(docData.onHand) || 0,
-      allocated: Number(docData.allocated) || 0,
-      qtyAlocavel: Number(docData.qtyAlocavel) || 0,
-      totaisPorPrazo: docData.totaisPorPrazo || { ate48h: 0, ate1semana: 0, acima1semana: 0, semData: 0 },
-      porFaseSetor: docData.porFaseSetor || {},
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    await setDoc(docRef, payload);
-    return true;
-  } catch (error) {
-    if (isQuotaExceededError(error)) {
-      markFirestoreQuotaExceeded();
-      return false;
-    }
-    handleFirestoreError(error, OperationType.WRITE, path);
-    return false;
-  }
-}
-
-export async function loadCloudHistoricoTotais(
-  panelId: string = DEFAULT_PANEL_ID,
-  forceServer = false
-): Promise<HistoricoTotaisDoc[]> {
-  if (isFirestoreQuotaExceeded()) return [];
-  const colRef = collection(db, 'historico_totais');
-  try {
-    let snaps;
-    if (forceServer) {
-      snaps = await getDocsFromServer(colRef);
-    } else {
-      try {
-        snaps = await getDocsFromCache(colRef);
-        if (snaps.empty) {
-          snaps = await getDocs(colRef);
-        }
-      } catch {
-        snaps = await getDocs(colRef);
-      }
-    }
-    const list: HistoricoTotaisDoc[] = [];
-    snaps.forEach((docSnap) => {
-      if (docSnap.exists()) {
-        const d = docSnap.data() as HistoricoTotaisDoc;
-        list.push({ ...d, id: docSnap.id });
-      }
-    });
-    return list.sort((a, b) => {
-      const cmp = a.data.localeCompare(b.data);
-      if (cmp !== 0) return cmp;
-      return (a.uploadedAtIso || '').localeCompare(b.uploadedAtIso || '');
-    });
-  } catch (error) {
-    if (isQuotaExceededError(error)) {
-      markFirestoreQuotaExceeded();
-      return [];
-    }
-    try {
-      handleFirestoreError(error, OperationType.LIST, 'historico_totais');
-    } catch {
-      // Avoid propagating uncaught error from historico_totais read
-    }
-    return [];
-  }
-}
-
-export function subscribeCloudHistoricoTotais(
-  panelId: string = DEFAULT_PANEL_ID,
-  onUpdate: (docs: HistoricoTotaisDoc[]) => void,
-  onError?: (err: unknown) => void
-): Unsubscribe {
-  if (isFirestoreQuotaExceeded()) {
-    onUpdate([]);
-    return () => {};
-  }
-  const colRef = collection(db, 'historico_totais');
-  return onSnapshot(
-    colRef,
-    (snaps) => {
-      const list: HistoricoTotaisDoc[] = [];
-      snaps.forEach((docSnap) => {
-        if (docSnap.exists()) {
-          const d = docSnap.data() as HistoricoTotaisDoc;
-          list.push({ ...d, id: docSnap.id });
-        }
-      });
-      list.sort((a, b) => {
-        const cmp = a.data.localeCompare(b.data);
-        if (cmp !== 0) return cmp;
-        return (a.uploadedAtIso || '').localeCompare(b.uploadedAtIso || '');
-      });
-      onUpdate(list);
-    },
-    (error) => {
-      if (isQuotaExceededError(error)) {
-        markFirestoreQuotaExceeded();
-      }
-      try {
-        handleFirestoreError(error, OperationType.LIST, 'historico_totais');
-      } catch (wrapped) {
-        onError?.(wrapped instanceof Error ? wrapped : new Error(String(error)));
-      }
-    }
-  );
-}
-
-export async function deleteHistoricoTotaisFromCloud(id: string): Promise<boolean> {
-  if (isFirestoreQuotaExceeded()) return false;
-  const path = `historico_totais/${id}`;
-  try {
-    await deleteDoc(doc(db, 'historico_totais', id));
-    return true;
-  } catch (error) {
-    if (isQuotaExceededError(error)) {
-      markFirestoreQuotaExceeded();
-      return false;
-    }
-    handleFirestoreError(error, OperationType.DELETE, path);
-    return false;
-  }
-}
-
-export function historicoTotaisToGeneralStockFile(doc: HistoricoTotaisDoc): GeneralStockFileRecord {
-  const cloudBuckets: GeneralStockCloudBucket[] = [];
-  const entries = Object.entries(doc.porFaseSetor || {});
-
-  for (const [fase, item] of entries) {
-    cloudBuckets.push({
-      d: doc.data,
-      l: formatIsoDatePtBr(doc.data),
-      s: new Date(doc.data).getTime() || 0,
-      cd: true,
-      p: fase,
-      c: fase,
-      ql: item.onHand,
-      qm: item.allocated,
-      n: 1,
-    });
-  }
-
-  if (cloudBuckets.length === 0) {
-    cloudBuckets.push({
-      d: doc.data,
-      l: formatIsoDatePtBr(doc.data),
-      s: new Date(doc.data).getTime() || 0,
-      cd: true,
-      p: 'Posição de estoque',
-      c: 'Posição de estoque',
-      ql: doc.onHand,
-      qm: doc.allocated,
-      n: 1,
-    });
-  }
-
-  return {
-    id: doc.id,
-    label: `${doc.fileName} (${formatIsoDatePtBr(doc.data)})`,
-    uploadedAtIso: doc.uploadedAtIso,
-    detectedDate: doc.data,
-    workbook: {
-      fileName: doc.fileName,
-      fileSize: doc.fileSize || 0,
-      extension: 'xlsx',
-      loadedAt: doc.uploadedAtIso,
-      sheets: [
-        {
-          name: 'Resumo Consolidado',
-          rowCount: cloudBuckets.length,
-          colCount: 14,
-          rows: [],
-          hasDetectedHeader: true,
-          isCloudCompact: true,
-          detectedMaxCalendarDate: doc.data,
-        },
-      ],
-    },
-    selectedSheetIndex: 0,
-    cloudBuckets,
-    cloudSampleRows: [],
-    cloudHeaders: {
-      pos: 'FASE',
-      colL: 'On Hand',
-      colM: 'Allocated',
-      colN: 'QTY Alocável',
-    },
-    isCloudCompact: true,
-  };
-}
-
-export function historicoTotaisToSorterSnapshot(doc: HistoricoTotaisDoc): SorterSavedSnapshot {
-  const cloudBuckets: SorterCloudBucket[] = [];
-  const entries = Object.entries(doc.porFaseSetor || {});
-
-  for (const [name, item] of entries) {
-    cloudBuckets.push({
-      s: name,
-      d: doc.data,
-      l: formatIsoDatePtBr(doc.data),
-      t: new Date(doc.data).getTime() || 0,
-      h: false,
-      c: true,
-      f: item.onHand,
-      g: item.allocated,
-      n: 1,
-      st: name,
-    });
-  }
-
-  if (cloudBuckets.length === 0) {
-    cloudBuckets.push({
-      s: 'SORTER GERAL',
-      d: doc.data,
-      l: formatIsoDatePtBr(doc.data),
-      t: new Date(doc.data).getTime() || 0,
-      h: false,
-      c: true,
-      f: doc.onHand,
-      g: doc.allocated,
-      n: 1,
-      st: 'SORTER GERAL',
-    });
-  }
-
-  return {
-    id: doc.id,
-    label: `${doc.fileName} (${formatIsoDatePtBr(doc.data)})`,
-    extractedDate: doc.data,
-    extractedAtIso: doc.uploadedAtIso,
-    workbook: {
-      fileName: doc.fileName,
-      fileSize: doc.fileSize || 0,
-      extension: 'xlsx',
-      loadedAt: doc.uploadedAtIso,
-      sheets: [
-        {
-          name: 'Resumo Consolidado Sorter',
-          rowCount: cloudBuckets.length,
-          colCount: 10,
-          rows: [],
-          hasDetectedHeader: true,
-          isCloudCompact: true,
-          detectedMaxCalendarDate: doc.data,
-        },
-      ],
-    },
-    selectedSheetIndex: 0,
-    criteria: {
-      colFLetter: 'F',
-      colGLetter: 'G',
-      colHLetter: 'H',
-      dateColLetter: 'J',
-      hasHeaderRow: true,
-      referenceMode: 'file_max',
-    },
-    maxFileTimestampMs: new Date(doc.data).getTime() || 0,
-    cloudBuckets,
-    cloudSampleRows: [],
-    cloudHeaders: {
-      f: 'On Hand (F)',
-      g: 'Allocated (G)',
-      h: 'SORTER',
-      d: 'DATA',
-    },
-    isCloudCompact: true,
-  };
-}
-
-export function historicoTotaisToSavedSnapshot(
-  doc: HistoricoTotaisDoc,
-  moduleKind: 'picking' | 'recebimento' | 'expedicao' = 'picking'
-): SavedSnapshot {
-  const entries = Object.entries(doc.porFaseSetor || {});
-  const records: CloudCompactRecord[] = [];
-
-  for (const [code, item] of entries) {
-    const fam: TransientFamily =
-      code === 'SUBIDA' || code === 'RUA' || code === 'PICSHORT'
-        ? code
-        : 'PICSHORT';
-
-    records.push({
-      d: doc.data,
-      l: formatIsoDatePtBr(doc.data),
-      s: new Date(doc.data).getTime() || 0,
-      c: true,
-      p: code,
-      f: fam,
-      q: item.onHand,
-      n: 1,
-    });
-  }
-
-  if (records.length === 0) {
-    records.push({
-      d: doc.data,
-      l: formatIsoDatePtBr(doc.data),
-      s: new Date(doc.data).getTime() || 0,
-      c: true,
-      p: 'PICSHORT',
-      f: 'PICSHORT',
-      q: doc.onHand,
-      n: 1,
-    });
-  }
-
-  return rehydrateCloudSnapshot({
-    id: doc.id,
-    panelId: doc.panelId || DEFAULT_PANEL_ID,
-    ownerUid: doc.ownerUid || '',
-    isPublished: true,
-    label: `${doc.fileName} (${formatIsoDatePtBr(doc.data)})`,
-    fileName: doc.fileName,
-    fileSize: doc.fileSize || 0,
-    extension: 'xlsx',
-    sheetName: 'Resumo Consolidado',
-    hasDetectedHeader: true,
-    extractedDate: doc.data,
-    extractedAtIso: doc.uploadedAtIso,
-    isBaseline: doc.data.endsWith('-11-13'),
-    positionColLetter: 'C',
-    quantityColLetter: 'L',
-    dateColLetter: 'S',
-    records,
-    sampleRows: [],
-  });
+  const ref = doc(db, 'panels', docId);
+  await writeSingleDocQuietly(ref, emptyBundle as unknown as Record<string, unknown>);
 }

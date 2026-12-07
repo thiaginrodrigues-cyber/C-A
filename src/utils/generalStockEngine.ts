@@ -62,6 +62,7 @@ export const GENERAL_STOCK_CATEGORY_COLORS: Record<GeneralStockCategory, string>
   Avaria: '#EF4444',
   CQ: '#FBBF24',
   Devolução: '#A78BFA',
+  Expedição: '#8B5CF6',
   Importado: '#818CF8',
   'Pendencias Importado': '#FB7185',
   Picking: '#22B8CF',
@@ -71,6 +72,7 @@ export const GENERAL_STOCK_CATEGORY_COLORS: Record<GeneralStockCategory, string>
   Reintegração: '#38BDF8',
   'Sem endereço': '#F97316',
   'Sem utilização': '#94A3B8',
+  Sorter: '#F97316',
   Subida: '#F59E0B',
 };
 
@@ -135,7 +137,14 @@ export function isImportedPosition(rawPosition: unknown): boolean {
   return /^IMPORTED(?:[\s\-_].*)?$/.test(norm);
 }
 
+export function isC1ToC5Position(rawPosition: unknown): boolean {
+  const norm = normalizePlainText(rawPosition);
+  if (!norm) return false;
+  return /^C[1-5]/.test(norm);
+}
+
 export function isForcedPickingPosition(rawPosition: unknown): boolean {
+  if (isC1ToC5Position(rawPosition)) return false;
   return classifyTransientPosition(rawPosition) !== null;
 }
 
@@ -143,13 +152,16 @@ export function resolveEffectiveGeneralStockCategory(
   rawPosition: unknown,
   candidateCategory: GeneralStockCategory | null
 ): GeneralStockCategory | null {
+  if (isC1ToC5Position(rawPosition)) {
+    return 'Posição de estoque';
+  }
   if (isImportedPosition(rawPosition)) {
     return 'Importado';
   }
   if (isForcedPickingPosition(rawPosition)) {
     return 'Picking';
   }
-  if (candidateCategory === 'Subida') {
+  if (candidateCategory === 'Subida' && !isC1ToC5Position(rawPosition)) {
     return 'Picking';
   }
   return candidateCategory;
@@ -690,6 +702,13 @@ export function resolvePositionWithMapping(
       };
     }
     return { category: null, matchedRuleVariation: null };
+  }
+
+  if (isC1ToC5Position(rawPosition)) {
+    return {
+      category: 'Posição de estoque',
+      matchedRuleVariation: `${rawPosition.trim()} → Posição de estoque (C1-C5)`,
+    };
   }
 
   // Regra fixa explícita: IMPORTED sempre mapeia para a fase IMPORTADO (removendo de PENDÊNCIA / PENDENCIA)
@@ -2448,5 +2467,137 @@ export function buildGeneralStockCloudPayloadData(
     headers: analytics.headers,
     buckets,
     sampleRows,
+  };
+}
+
+export function transformAnalyticsToMacroView(
+  analytics: GeneralStockReportAnalytics
+): GeneralStockReportAnalytics {
+  if (!analytics || !analytics.categories) return analytics;
+
+  const macroBuckets = new Map<string, {
+    category: string;
+    color: string;
+    rowCount: number;
+    totalL: number;
+    totalM: number;
+    diff: number;
+    variationsMap: Map<string, { rowCount: number; totalL: number; totalM: number; diff: number }>;
+    rows: GeneralStockRowRecord[];
+  }>([
+    ['Picking', { category: 'Picking', color: '#22B8CF', rowCount: 0, totalL: 0, totalM: 0, diff: 0, variationsMap: new Map(), rows: [] }],
+    ['Sorter', { category: 'Sorter', color: '#F97316', rowCount: 0, totalL: 0, totalM: 0, diff: 0, variationsMap: new Map(), rows: [] }],
+    ['Recebimento', { category: 'Recebimento', color: '#34D399', rowCount: 0, totalL: 0, totalM: 0, diff: 0, variationsMap: new Map(), rows: [] }],
+    ['Expedição', { category: 'Expedição', color: '#8B5CF6', rowCount: 0, totalL: 0, totalM: 0, diff: 0, variationsMap: new Map(), rows: [] }],
+  ]);
+
+  const categoriesLength = analytics.categories.length;
+  for (let i = 0; i < categoriesLength; i++) {
+    const catObj = analytics.categories[i];
+    if (!catObj) continue;
+    const rawCatName = String(catObj.category || '').trim();
+    const norm = normalizePlainText(rawCatName);
+    let targetMacro: string | null = null;
+
+    if (
+      norm === 'PICKING' ||
+      norm === 'SUBIDA' ||
+      norm.startsWith('RUA') ||
+      norm.includes('PICSHORT')
+    ) {
+      targetMacro = 'Picking';
+    } else if (
+      !norm ||
+      norm === 'SEM ENDERECO' ||
+      norm === '(COLUNA C VAZIA)' ||
+      norm === 'VAZIO' ||
+      norm === '(VAZIO)'
+    ) {
+      targetMacro = 'Sorter';
+    } else if (
+      norm === 'RECEBIMENTO' ||
+      norm === 'CQ' ||
+      norm === 'DEVOLUCAO' ||
+      norm === 'IMPORTADO'
+    ) {
+      targetMacro = 'Recebimento';
+    } else {
+      continue;
+    }
+
+    const bucket = macroBuckets.get(targetMacro);
+    if (!bucket) continue;
+
+    bucket.rowCount += catObj.rowCount || 0;
+    bucket.totalL += catObj.totalL || 0;
+    bucket.totalM += catObj.totalM || 0;
+    bucket.diff += catObj.diff || 0;
+
+    const catRows = catObj.rows;
+    if (catRows && catRows.length > 0) {
+      for (let r = 0; r < catRows.length; r++) {
+        bucket.rows.push(catRows[r]);
+      }
+    }
+
+    const variations = catObj.variations;
+    if (variations && variations.length > 0) {
+      for (let v = 0; v < variations.length; v++) {
+        const item = variations[v];
+        if (!item) continue;
+        const ex = bucket.variationsMap.get(item.rawPosition) || { rowCount: 0, totalL: 0, totalM: 0, diff: 0 };
+        ex.rowCount += item.rowCount || 0;
+        ex.totalL += item.totalL || 0;
+        ex.totalM += item.totalM || 0;
+        ex.diff += item.diff || 0;
+        bucket.variationsMap.set(item.rawPosition, ex);
+      }
+    }
+  }
+
+  let totalAbsL = 0;
+  const macroBucketsValues = Array.from(macroBuckets.values());
+  for (let i = 0; i < macroBucketsValues.length; i++) {
+    const b = macroBucketsValues[i];
+    const maxVal = b.totalL > 0 ? b.totalL : 0;
+    totalAbsL += maxVal;
+  }
+
+  const macroNames = ['Picking', 'Sorter', 'Recebimento', 'Expedição'];
+  const categories: GeneralStockCategorySummary[] = [];
+  for (let m = 0; m < macroNames.length; m++) {
+    const macroName = macroNames[m];
+    const b = macroBuckets.get(macroName)!;
+    const hasDivergence = Math.abs(b.diff) > 0.0001;
+    const isCriticalCategory = macroName === 'Sorter' || macroName === 'Recebimento';
+    const alertLevel = hasDivergence ? 'divergence' : isCriticalCategory && b.totalL > 0 ? 'attention' : 'ok';
+
+    const variations = Array.from(b.variationsMap.entries()).map(([rawPosition, v]) => ({
+      rawPosition,
+      rowCount: v.rowCount,
+      totalL: v.totalL,
+      totalM: v.totalM,
+      diff: v.diff,
+    })).sort((a, bVar) => Math.abs(bVar.totalL) - Math.abs(a.totalL));
+
+    categories.push({
+      category: macroName as GeneralStockCategory,
+      color: b.color,
+      rowCount: b.rowCount,
+      totalL: b.totalL,
+      totalM: b.totalM,
+      diff: b.diff,
+      shareL: totalAbsL > 0 && b.totalL > 0 ? (b.totalL / totalAbsL) * 100 : 0,
+      hasDivergence,
+      isCriticalCategory,
+      alertLevel,
+      variations,
+      rows: b.rows,
+    });
+  }
+
+  return {
+    ...analytics,
+    categories,
   };
 }

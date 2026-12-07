@@ -1129,6 +1129,20 @@ export function extractTransientData(
   let ignoredRowCount = 0;
   let emptyPositionRowCount = 0;
 
+  let ilpnIdx = 4; // Column E
+  let pltIdx = 15; // Column P
+  if (sheet.hasDetectedHeader && sheet.rows[0]) {
+    for (let c = 0; c < sheet.rows[0].length; c++) {
+      const hText = (sheet.rows[0][c]?.formatted || String(sheet.rows[0][c]?.raw ?? '')).toUpperCase();
+      if (/ILPN|ID[\s\-_]*ILPN|\bLPN\b/.test(hText)) {
+        ilpnIdx = c;
+      }
+      if (/PLT|PALLET|PALETE/.test(hText)) {
+        pltIdx = c;
+      }
+    }
+  }
+
   const minQtyVal = criteria.minQty.trim() !== '' ? parseFlexibleNumber(criteria.minQty, false) : NaN;
   const maxQtyVal = criteria.maxQty.trim() !== '' ? parseFlexibleNumber(criteria.maxQty, false) : NaN;
   const textSearch = criteria.textFilter.trim().toUpperCase();
@@ -1141,9 +1155,38 @@ export function extractTransientData(
     const posCell = row[posIdx];
     const qtyCell = row[qtyIdx];
     const dateCell = row[dateIdx];
+    const ilpnCell = row[ilpnIdx];
+    const pltCell = row[pltIdx];
 
     const rawPos = (posCell?.formatted || String(posCell?.raw ?? '')).trim();
     const qty = parseFlexibleNumber(qtyCell?.raw ?? qtyCell?.formatted ?? 0, true);
+    let ilpn = (ilpnCell?.formatted || String(ilpnCell?.raw ?? '')).trim();
+    let plt = (pltCell?.formatted || String(pltCell?.raw ?? '')).trim();
+
+    if (!ilpn || ilpn === '-' || ilpn === '') {
+      for (const cell of row) {
+        const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
+        if (/^i?LPN/i.test(val)) {
+          ilpn = val;
+          break;
+        }
+      }
+    }
+    if (!plt || plt === '-' || plt === '') {
+      const col0 = (row[0]?.formatted || String(row[0]?.raw ?? '')).trim();
+      if (/^PLT/i.test(col0)) {
+        plt = col0;
+      } else {
+        for (const cell of row) {
+          const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
+          if (/^PLT/i.test(val) || /^PALLET/i.test(val)) {
+            plt = val;
+            break;
+          }
+        }
+      }
+    }
+
     if (qty < 0) continue;
 
     if (criteria.positionMatchMode === 'empty_col_c') {
@@ -1187,6 +1230,8 @@ export function extractTransientData(
         dateLabel: dateInfo.label,
         dateSortValue: dateInfo.sortValue,
         isCalendarDate: dateInfo.isCalendarDate,
+        ilpn: ilpn || undefined,
+        plt: plt || undefined,
         rawRow: row,
       });
       continue;
@@ -1242,6 +1287,8 @@ export function extractTransientData(
         dateLabel: dateInfo.label,
         dateSortValue: dateInfo.sortValue,
         isCalendarDate: dateInfo.isCalendarDate,
+        ilpn: ilpn || undefined,
+        plt: plt || undefined,
         rawRow: row,
       });
       continue;
@@ -1288,6 +1335,8 @@ export function extractTransientData(
       dateLabel: dateInfo.label,
       dateSortValue: dateInfo.sortValue,
       isCalendarDate: dateInfo.isCalendarDate,
+      ilpn: ilpn || undefined,
+      plt: plt || undefined,
       rawRow: row,
     });
   }

@@ -27,6 +27,7 @@ import {
   getReportDefaultIsoDate,
   normalizePlainText,
   resolveEffectiveGeneralStockCategory,
+  transformAnalyticsToMacroView,
 } from '../utils/generalStockEngine';
 import { formatIsoDatePtBr } from '../utils/snapshotStorage';
 import {
@@ -125,18 +126,29 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
   const setSelectedDateKeys = (nextKeys: string[]) =>
     setDateSelectionState({ reportKey, keys: nextKeys });
 
+  const [viewMode, setViewMode] = useState<'macro' | 'detailed'>('macro');
+
   const baseAnalytics = useMemo(() => {
     if (!effectiveReport) return null;
-    return extractGeneralStockReportAnalytics(effectiveReport, mapping);
-  }, [effectiveReport, mapping]);
+    const an = extractGeneralStockReportAnalytics(effectiveReport, mapping);
+    return viewMode === 'macro' ? transformAnalyticsToMacroView(an) : an;
+  }, [effectiveReport, mapping, viewMode]);
 
-  const analytics = useMemo(() => {
+  const rawAnalytics = useMemo(() => {
     if (!effectiveReport) return null;
     return extractGeneralStockReportAnalytics(effectiveReport, mapping, {
       selectedDateKeys,
       tierFilter: selectedTier,
     });
   }, [effectiveReport, mapping, selectedDateKeys, selectedTier]);
+
+  const analytics = useMemo(() => {
+    if (!rawAnalytics) return null;
+    if (viewMode === 'macro') {
+      return transformAnalyticsToMacroView(rawAnalytics);
+    }
+    return rawAnalytics;
+  }, [rawAnalytics, viewMode]);
 
   const searchedCategories = useMemo(() => {
     if (!analytics || !analytics.categories) return [];
@@ -427,6 +439,31 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
       {/* Floating Open Command Bar (No enclosing box) */}
       <div className="relative z-30 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex rounded-full border border-white/15 bg-white/[0.04] p-1 font-mono text-[11px]">
+            <button
+              type="button"
+              onClick={() => setViewMode('macro')}
+              className={`rounded-full px-4 py-1.5 transition-colors ${
+                viewMode === 'macro'
+                  ? 'bg-blue-600 font-semibold text-white shadow'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Visão Macro-Posições
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('detailed')}
+              className={`rounded-full px-4 py-1.5 transition-colors ${
+                viewMode === 'detailed'
+                  ? 'bg-blue-600 font-semibold text-white shadow'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Visão Detalhada
+            </button>
+          </div>
+
           <DateMultiPicker
             availableDays={availableDays}
             selectedDateKeys={selectedDateKeys}
@@ -707,7 +744,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
         <section aria-label="Alertas de prazo" className="space-y-2.5">
           <div className="flex items-center justify-between px-1">
             <h2 className="font-mono text-[10.5px] font-semibold tracking-wider text-slate-400">
-              PRAZOS
+              PRAZOS POSIÇÕES TRANSITORIAS
             </h2>
             {selectedTier !== 'ALL' && (
               <button
