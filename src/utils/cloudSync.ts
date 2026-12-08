@@ -72,12 +72,14 @@ export interface CloudCompactRecord {
   l: string; // dateLabel
   s: number; // dateSortValue
   c: boolean; // isCalendarDate
-  p: string; // normalizedCode
+  p: string; // normalizedCode (Local, Coluna C)
   f: TransientFamily;
-  q: number; // quantity
+  q: number; // total quantity (On Hand)
   n: number; // rowCount
-  il?: string; // ILPN
-  pl?: string; // PLT
+  r?: number; // first 1-based Excel row number
+  il?: string; // legacy ILPN
+  pl?: string; // legacy single PLT
+  plts?: Record<string, number>; // ALL distinct PLTs (Coluna P / Parent LPN ID) -> summed quantity
 }
 
 export interface CloudSnapshotDoc {
@@ -498,14 +500,16 @@ export function isInvalidLegacyGeneralDemoReport(report: GeneralStockFileRecord)
 // ============================================================================
 
 export function computePickingSnapshotHash(s: SavedSnapshot): string {
-  const sheetName =
-    s.workbook.sheets[s.selectedSheetIndex]?.name ||
-    s.workbook.sheets[0]?.name ||
-    '';
+  const sheet =
+    s.workbook.sheets[s.selectedSheetIndex] ||
+    s.workbook.sheets[0];
+  const sheetName = sheet?.name || '';
   return [
+    'plts_v2',
     sanitizeFirestoreId(s.id),
     getSnapshotReportDateKey(s),
     sheetName,
+    String(sheet?.rowCount ?? 0),
     s.isBaseline ? '1' : '0',
     s.workbook.fileName,
     s.workbook.fileSize,
@@ -515,11 +519,27 @@ export function computePickingSnapshotHash(s: SavedSnapshot): string {
   ].join(':');
 }
 
+function isValidPltKey(val: string | undefined | null): val is string {
+  if (!val) return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  const upper = trimmed.toUpperCase();
+  return (
+    trimmed !== '-' &&
+    trimmed !== '—' &&
+    trimmed !== '–' &&
+    upper !== 'N/A' &&
+    upper !== 'NA' &&
+    upper !== 'NULL' &&
+    upper !== 'UNDEFINED'
+  );
+}
+
 export function compactSnapshotForCloud(
   snapshot: SavedSnapshot,
   panelId: string,
   ownerUid: string,
-  isLatest: boolean = false
+  _isLatest: boolean = false
 ): CloudSnapshotDoc {
   const sheet =
     snapshot.workbook.sheets[snapshot.selectedSheetIndex] ||
@@ -543,38 +563,88 @@ export function compactSnapshotForCloud(
   );
   const isBase = isBaseline1311Snapshot(snapshot);
 
-  // Preserva os registros brutos de ILPN e PLT sem agrupar ou somar quantidades
-  let records: CloudCompactRecord[] = [];
+  // Agrupa 100% das linhas por Local (Coluna C) + Data (Coluna S),
+  // acumulando TODOS os PLTs distintos da Coluna P (Parent LPN ID) em plts: Record<string, number>
+  const groupedMap = new Map<
+    string,
+    {
+      d: string;
+      l: string;
+      s: number;
+      c: boolean;
+      p: string;
+      f: TransientFamily;
+      q: number;
+      n: number;
+      r: number;
+      plts: Record<string, number>;
+    }
+  >();
+
   for (const rec of ext.records) {
     const qty = Number.isFinite(rec.quantity) ? rec.quantity : 0;
-    records.push({
-      d: nonEmptyTrimmed(rec.dateKey, 'SEM_DATA', 32),
-      l: nonEmptyTrimmed(rec.dateLabel, rec.dateKey || 'Sem data', 32),
-      s: Number.isFinite(rec.dateSortValue) ? rec.dateSortValue : 0,
-      c: Boolean(rec.isCalendarDate),
-      p: nonEmptyTrimmed(rec.normalizedCode, rec.family, 48),
-      f: rec.family,
-      q: qty,
-      n: 1,
-      il: rec.ilpn ? nonEmptyTrimmed(rec.ilpn, '', 64) : undefined,
-      pl: rec.plt ? nonEmptyTrimmed(rec.plt, '', 64) : undefined,
-    });
-  }
-  if (!isLatest && records.length > 2500) {
-    // Fallback compaction: group strictly by (dateKey, family) for older snapshots only
-    const famMap = new Map<string, CloudCompactRecord>();
-    for (const r of records) {
-      const fk = `${r.d}__${r.f}`;
-      const ex = famMap.get(fk);
-      if (ex) {
-        ex.q += r.q;
-        ex.n += r.n;
-      } else {
-        famMap.set(fk, { ...r, p: r.f });
+    const dateKey = nonEmptyTrimmed(rec.dateKey, 'SEM_DATA', 32);
+    const dateLabel = nonEmptyTrimmed(rec.dateLabel, rec.dateKey || 'Sem data', 32);
+    const localCode = nonEmptyTrimmed(rec.normalizedCode, rec.family, 48);
+    const groupKey = `${localCode}__${dateKey}`;
+
+    let entry = groupedMap.get(groupKey);
+    if (!entry) {
+      entry = {
+        d: dateKey,
+        l: dateLabel,
+        s: Number.isFinite(rec.dateSortValue) ? rec.dateSortValue : 0,
+        c: Boolean(rec.isCalendarDate),
+        p: localCode,
+        f: rec.family,
+        q: 0,
+        n: 0,
+        r: Number.isFinite(rec.rowNumber) ? rec.rowNumber : 1,
+        plts: {},
+      };
+      groupedMap.set(groupKey, entry);
+    }
+
+    entry.q += qty;
+    entry.n += 1;
+    if (Number.isFinite(rec.rowNumber) && rec.rowNumber < entry.r) {
+      entry.r = rec.rowNumber;
+    }
+
+    if (rec.plts && typeof rec.plts === 'object') {
+      for (const [rawCode, rawQty] of Object.entries(rec.plts)) {
+        if (!isValidPltKey(rawCode)) continue;
+        const safeCode = nonEmptyTrimmed(rawCode, '', 64);
+        if (!safeCode) continue;
+        const pQty = Number.isFinite(rawQty) ? rawQty : 0;
+        entry.plts[safeCode] = (entry.plts[safeCode] || 0) + pQty;
+      }
+    } else if (isValidPltKey(rec.plt)) {
+      const safeCode = nonEmptyTrimmed(rec.plt, '', 64);
+      if (safeCode) {
+        entry.plts[safeCode] = (entry.plts[safeCode] || 0) + qty;
       }
     }
-    records = Array.from(famMap.values());
   }
+
+  const records: CloudCompactRecord[] = Array.from(groupedMap.values()).map((entry) => {
+    const hasPlts = Object.keys(entry.plts).length > 0;
+    const compactRec: CloudCompactRecord = {
+      d: entry.d,
+      l: entry.l,
+      s: entry.s,
+      c: entry.c,
+      p: entry.p,
+      f: entry.f,
+      q: entry.q,
+      n: entry.n,
+      r: entry.r,
+    };
+    if (hasPlts) {
+      compactRec.plts = entry.plts;
+    }
+    return compactRec;
+  });
 
   const rawFileSize = Number(snapshot.workbook.fileSize);
   return {
@@ -614,16 +684,16 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   const posIdx = colLetterToIndex(data.positionColLetter || 'C');
   const qtyIdx = colLetterToIndex(data.quantityColLetter || 'L');
   const dateIdx = colLetterToIndex(data.dateColLetter || 'S');
-  const colCount = Math.max(posIdx + 1, qtyIdx + 1, dateIdx + 1, 16);
+  const colCount = Math.max(posIdx + 1, qtyIdx + 1, dateIdx + 1, 19);
 
   const headerRow: ParsedCell[] = Array.from({ length: colCount }, () => emptyCell());
-  headerRow[0] = textCell('ID_PALETE');
+  headerRow[0] = textCell('ID_REGISTRO');
   headerRow[1] = textCell('DEPOSITO');
   headerRow[posIdx] = textCell('POSICAO');
   headerRow[qtyIdx] = textCell('QUANTIDADE');
   headerRow[dateIdx] = textCell('DATA_SALDO');
   headerRow[4] = textCell('ILPN');
-  headerRow[15] = textCell('PLT');
+  headerRow[15] = textCell('Parent LPN ID');
 
   const rows: ParsedCell[][] = [headerRow];
 
@@ -638,11 +708,15 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     (data.panelId.endsWith('_sorter') ||
       (data.records || []).some((r) => r.f === 'SORTER' || r.p === 'COLUNA C VAZIA'));
 
-  for (const rec of data.records || []) {
-    if (Number.isFinite(rec.q) && rec.q < 0) continue;
+  const buildRow = (
+    rec: CloudCompactRecord,
+    qtyValue: number,
+    pltCode?: string,
+    ilpnCode?: string
+  ): ParsedCell[] => {
     const row: ParsedCell[] = Array.from({ length: colCount }, () => emptyCell());
     row[posIdx] = isSorterMode ? emptyCell() : textCell(rec.p);
-    row[qtyIdx] = numCell(Number.isFinite(rec.q) ? rec.q : 0);
+    row[qtyIdx] = numCell(Number.isFinite(qtyValue) ? qtyValue : 0);
     if (rec.d !== 'SEM_DATA') {
       const normalizedDateText =
         rec.c && /^\d{4}-\d{2}-\d{2}$/.test(rec.d) ? formatIsoDatePtBr(rec.d) : rec.l;
@@ -650,13 +724,46 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
         row[dateIdx] = textCell(normalizedDateText);
       }
     }
-    if (rec.il) {
-      row[4] = textCell(rec.il);
+    if (ilpnCode) {
+      row[4] = textCell(ilpnCode);
     }
-    if (rec.pl) {
-      row[15] = textCell(rec.pl);
+    if (pltCode) {
+      row[15] = textCell(pltCode);
     }
-    rows.push(row);
+    return row;
+  };
+
+  for (const rec of data.records || []) {
+    const totalQty = Number.isFinite(rec.q) ? rec.q : 0;
+    if (totalQty < 0) continue;
+
+    const pltEntries =
+      rec.plts && typeof rec.plts === 'object'
+        ? Object.entries(rec.plts).filter(([code]) => isValidPltKey(code))
+        : [];
+
+    if (pltEntries.length > 0) {
+      let pltsSum = 0;
+      for (const [pltCode, pltQtyRaw] of pltEntries) {
+        const pltQty = Number.isFinite(pltQtyRaw) ? pltQtyRaw : 0;
+        if (pltQty < 0) continue;
+        pltsSum += pltQty;
+        rows.push(buildRow(rec, pltQty, pltCode.trim()));
+      }
+      const remainder = totalQty - pltsSum;
+      if (remainder > 1e-6) {
+        rows.push(buildRow(rec, Number(remainder.toFixed(6))));
+      }
+    } else {
+      rows.push(
+        buildRow(
+          rec,
+          totalQty,
+          isValidPltKey(rec.pl) ? rec.pl.trim() : undefined,
+          rec.il || undefined
+        )
+      );
+    }
   }
 
   let trueMaxCalendarDate: string | null = null;
@@ -755,6 +862,58 @@ export function hydrateSnapshotsBundle(bundle: CloudTabSnapshotsBundleDoc | null
   };
 }
 
+function stripPltsFromSnapshot(snap: CloudSnapshotDoc): CloudSnapshotDoc {
+  return {
+    ...snap,
+    records: snap.records.map(({ plts: _plts, pl: _pl, il: _il, ...rest }) => rest),
+  };
+}
+
+function compactSnapshotByFamily(
+  snap: CloudSnapshotDoc,
+  preservePlts: boolean
+): CloudSnapshotDoc {
+  const famMap = new Map<string, CloudCompactRecord>();
+  for (const r of snap.records) {
+    const k = `${r.d}__${r.f}`;
+    const ex = famMap.get(k);
+    if (ex) {
+      ex.q += r.q;
+      ex.n += r.n;
+      if (preservePlts) {
+        if (!ex.plts) ex.plts = {};
+        if (r.plts) {
+          for (const [code, pQty] of Object.entries(r.plts)) {
+            if (!isValidPltKey(code)) continue;
+            ex.plts[code] = (ex.plts[code] || 0) + pQty;
+          }
+        } else if (isValidPltKey(r.pl)) {
+          ex.plts[r.pl] = (ex.plts[r.pl] || 0) + r.q;
+        }
+      }
+    } else {
+      const { plts, pl, il: _il, ...base } = r;
+      const nextRec: CloudCompactRecord = { ...base, p: r.f };
+      if (preservePlts) {
+        const mergedPlts: Record<string, number> = {};
+        if (plts) {
+          for (const [code, pQty] of Object.entries(plts)) {
+            if (!isValidPltKey(code)) continue;
+            mergedPlts[code] = (mergedPlts[code] || 0) + pQty;
+          }
+        } else if (isValidPltKey(pl)) {
+          mergedPlts[pl] = r.q;
+        }
+        if (Object.keys(mergedPlts).length > 0) {
+          nextRec.plts = mergedPlts;
+        }
+      }
+      famMap.set(k, nextRec);
+    }
+  }
+  return { ...snap, records: Array.from(famMap.values()) };
+}
+
 function fitSnapshotsBundleUnderLimit(
   bundle: CloudTabSnapshotsBundleDoc
 ): CloudTabSnapshotsBundleDoc {
@@ -767,51 +926,28 @@ function fitSnapshotsBundleUnderLimit(
   };
   if (fits(bundle)) return bundle;
 
-  // Step 1: Compact older snapshots by (dateKey, family) while keeping latest & baseline detailed
-  const compacted = bundle.snapshots.map((snap, idx) => {
+  // Step 1: Drop PLT breakdown ONLY from non-latest snapshots (keep 100% of PLTs on the latest snapshot)
+  const latestIdx = bundle.snapshots.length - 1;
+  const keepLatestPltsOnly = bundle.snapshots.map((snap, idx) =>
+    idx === latestIdx ? snap : stripPltsFromSnapshot(snap)
+  );
+  const step1Bundle: CloudTabSnapshotsBundleDoc = { ...bundle, snapshots: keepLatestPltsOnly };
+  if (fits(step1Bundle)) return step1Bundle;
+
+  // Step 2: Compact older non-baseline/non-latest snapshots by (dateKey, family), keeping latest 100% intact
+  const compactedMiddle = keepLatestPltsOnly.map((snap, idx) => {
     const isFirst = idx === 0 || snap.isBaseline;
-    const isLast = idx === bundle.snapshots.length - 1;
+    const isLast = idx === latestIdx;
     if (isFirst || isLast) return snap;
-    const famMap = new Map<string, CloudCompactRecord>();
-    for (const r of snap.records) {
-      const k = `${r.d}__${r.f}`;
-      const ex = famMap.get(k);
-      if (ex) {
-        ex.q += r.q;
-        ex.n += r.n;
-      } else {
-        famMap.set(k, { ...r, p: r.f });
-      }
-    }
-    return { ...snap, records: Array.from(famMap.values()) };
+    return compactSnapshotByFamily(snap, false);
   });
+  const step2Bundle: CloudTabSnapshotsBundleDoc = { ...bundle, snapshots: compactedMiddle };
+  if (fits(step2Bundle)) return step2Bundle;
 
-  const nextBundle: CloudTabSnapshotsBundleDoc = { ...bundle, snapshots: compacted };
-  if (fits(nextBundle)) return nextBundle;
-
-  // Step 2: Compact all snapshots by (dateKey, family)
-  const allCompact = compacted.map((snap) => {
-    const famMap = new Map<string, CloudCompactRecord>();
-    for (const r of snap.records) {
-      const k = `${r.d}__${r.f}`;
-      const ex = famMap.get(k);
-      if (ex) {
-        ex.q += r.q;
-        ex.n += r.n;
-      } else {
-        famMap.set(k, { ...r, p: r.f });
-      }
-    }
-    return { ...snap, records: Array.from(famMap.values()) };
-  });
-
-  const ultraBundle: CloudTabSnapshotsBundleDoc = { ...bundle, snapshots: allCompact };
-  if (fits(ultraBundle)) return ultraBundle;
-
-  // Step 3: Preserve baseline + most recent daily snapshots
-  const baseIdx = allCompact.findIndex((s) => s.isBaseline);
-  const baseItem = baseIdx >= 0 ? allCompact[baseIdx] : null;
-  const others = allCompact.filter((_, i) => i !== baseIdx);
+  // Step 3: Preserve baseline + most recent daily snapshots (always keeping latest with 100% of its PLTs)
+  const baseIdx = compactedMiddle.findIndex((s) => s.isBaseline);
+  const baseItem = baseIdx >= 0 ? compactedMiddle[baseIdx] : null;
+  const others = compactedMiddle.filter((_, i) => i !== baseIdx);
   while (others.length > 1) {
     const candidate: CloudTabSnapshotsBundleDoc = {
       ...bundle,
@@ -820,9 +956,22 @@ function fitSnapshotsBundleUnderLimit(
     if (fits(candidate)) return candidate;
     others.shift();
   }
-  return {
+
+  const trimmedBundle: CloudTabSnapshotsBundleDoc = {
     ...bundle,
     snapshots: baseItem ? [baseItem, ...others] : [...others],
+  };
+  if (fits(trimmedBundle)) return trimmedBundle;
+
+  // Step 4: Last-resort family compaction while STILL merging all PLTs on the latest snapshot
+  const mergedLatest = trimmedBundle.snapshots.map((snap, idx) =>
+    idx === trimmedBundle.snapshots.length - 1
+      ? compactSnapshotByFamily(snap, true)
+      : compactSnapshotByFamily(snap, false)
+  );
+  return {
+    ...bundle,
+    snapshots: mergedLatest,
   };
 }
 

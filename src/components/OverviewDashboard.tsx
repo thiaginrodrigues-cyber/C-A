@@ -14,7 +14,9 @@ import type {
 } from '../types/warehouse';
 import {
   classifyTransientPosition,
+  detectIlpnAndPltColumns,
   formatPtBrNumber,
+  normalizePltCode,
   parseFlexibleDate,
   parseFlexibleNumber,
 } from '../utils/excelParser';
@@ -337,19 +339,36 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       qty: number;
       rowCount: number;
     }
-    interface TierRecordEntry {
+    interface TierDateRecordEntry {
       rowNumber: number;
       rawPosition: string;
       normalizedCode: string;
       family: TransientFamily;
-      ilpn?: string;
-      plt?: string;
+      dateKey: string;
       dateLabel: string;
       dateSortValue: number;
       quantity: number;
+      plts: Record<string, number>;
+      pltCount: number;
       color: string;
       sharePct: number;
     }
+    const isValidPltString = (val: string | undefined | null): val is string => {
+      if (!val) return false;
+      const trimmed = val.trim();
+      if (!trimmed) return false;
+      const upper = trimmed.toUpperCase();
+      return (
+        trimmed !== '-' &&
+        trimmed !== '—' &&
+        trimmed !== '–' &&
+        upper !== 'N/A' &&
+        upper !== 'NA' &&
+        upper !== 'NULL' &&
+        upper !== 'UNDEFINED'
+      );
+    };
+
     const buckets: Record<
       ActiveTimeAlertTier,
       {
@@ -367,15 +386,14 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             dateLabel: string;
             dateSortValue: number;
             quantity: number;
-            pltsMap: Map<string, number>;
+            plts: Record<string, number>;
           }
         >;
-        recordsList: any[];
       }
     > = {
-      decision_48h: { qty: 0, rowCount: 0, locationMap: new Map(), dateLocMap: new Map(), recordsList: [] },
-      critical_7d: { qty: 0, rowCount: 0, locationMap: new Map(), dateLocMap: new Map(), recordsList: [] },
-      adjustable_over_7d: { qty: 0, rowCount: 0, locationMap: new Map(), dateLocMap: new Map(), recordsList: [] },
+      decision_48h: { qty: 0, rowCount: 0, locationMap: new Map(), dateLocMap: new Map() },
+      critical_7d: { qty: 0, rowCount: 0, locationMap: new Map(), dateLocMap: new Map() },
+      adjustable_over_7d: { qty: 0, rowCount: 0, locationMap: new Map(), dateLocMap: new Map() },
     };
     let totalQty = 0;
 
@@ -386,6 +404,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       family: TransientFamily;
       ilpn?: string;
       plt?: string;
+      plts?: Record<string, number>;
       dateKey: string;
       dateLabel: string;
       dateSortValue: number;
@@ -398,28 +417,16 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         const report = generalStockFiles[generalStockFiles.length - 1];
         if (report) {
           const sheet = report.workbook?.sheets[report.selectedSheetIndex ?? 0] || report.workbook?.sheets[0];
-          if (sheet && sheet.rows) {
+          if (sheet && sheet.rows && sheet.rows.length > 0) {
             const startRow = sheet.hasDetectedHeader ? 1 : 0;
             const fallbackIso = getReportDefaultIsoDate(report) || report.detectedDate || '2026-12-07';
             const fallbackLabel = formatIsoDatePtBr(fallbackIso);
 
-            let ilpnIdx = 4; // Column E
-            let pltIdx = 15; // Column P
-            if (sheet.hasDetectedHeader && sheet.rows[0]) {
-              for (let c = 0; c < sheet.rows[0].length; c++) {
-                const hText = (sheet.rows[0][c]?.formatted || String(sheet.rows[0][c]?.raw ?? '')).toUpperCase();
-                if (/ILPN|ID[\s\-_]*ILPN|\bLPN\b/.test(hText)) {
-                  ilpnIdx = c;
-                }
-                if (/PLT|PALLET|PALETE/.test(hText)) {
-                  pltIdx = c;
-                }
-              }
-            }
+            const { ilpnIdx, pltIdx } = detectIlpnAndPltColumns(sheet);
 
             for (let r = startRow; r < sheet.rows.length; r++) {
               const row = sheet.rows[r];
-              if (!row || row.every((c: any) => (c?.formatted ?? '').trim() === '')) continue;
+              if (!row || row.every((c) => (c?.formatted ?? '').trim() === '')) continue;
               const rawPos = (row[2]?.formatted || String(row[2]?.raw ?? '')).trim(); // Column C = Location ID
               if (!rawPos) continue;
 
@@ -438,34 +445,19 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               const pltCell = row[pltIdx];
 
               let ilpn = (ilpnCell?.formatted || String(ilpnCell?.raw ?? '')).trim();
-              let plt = (pltCell?.formatted || String(pltCell?.raw ?? '')).trim();
-
               if (!ilpn || ilpn === '-' || ilpn === '') {
-                for (const cell of row) {
-                  const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
+                for (let c = 0; c < row.length; c++) {
+                  if (c === pltIdx) continue;
+                  const val = (row[c]?.formatted || String(row[c]?.raw ?? '')).trim();
                   if (/^i?LPN/i.test(val)) {
                     ilpn = val;
                     break;
                   }
                 }
               }
-              if (!plt || plt === '-' || plt === '') {
-                const col0 = (row[0]?.formatted || String(row[0]?.raw ?? '')).trim();
-                if (/^PLT/i.test(col0)) {
-                  plt = col0;
-                } else {
-                  for (const cell of row) {
-                    const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
-                    if (/^PLT/i.test(val) || /^PALLET/i.test(val)) {
-                      plt = val;
-                      break;
-                    }
-                  }
-                }
-              }
 
-              const finalIlpn = ilpn && ilpn !== '-' ? ilpn : '-';
-              const finalPlt = plt && plt !== '-' ? plt : '-';
+              const finalIlpn = ilpn && ilpn !== '-' ? ilpn : undefined;
+              const finalPlt = normalizePltCode(pltCell) ?? undefined;
 
               let dateKey = fallbackIso;
               let dateLabel = fallbackLabel;
@@ -510,13 +502,15 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         }
       }
 
-      if (sourceRecords.length === 0 && (!generalStockFiles || generalStockFiles.length === 0)) {
+      if (sourceRecords.length === 0) {
         sourceRecords = scopedActiveRecords;
       }
     } else {
       sourceRecords = scopedActiveRecords;
     }
 
+    // Varredura completa (100% das linhas): agrupa por Local (Coluna C) + Data (Coluna S)
+    // e acumula TODOS os PLTs distintos da Coluna P (Parent LPN ID) em plts: Record<string, number>
     for (const rec of sourceRecords) {
       if (rec.quantity < 0) continue;
       const tier = classifyCalendarDateTier(rec.dateKey, rec.isCalendarDate, refMs);
@@ -537,27 +531,37 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       b.locationMap.set(rec.normalizedCode, locExisting);
 
       const dlKey = `${rec.normalizedCode}__${rec.dateKey}`;
-      const dlExisting = b.dateLocMap.get(dlKey) || {
-        rowNumber: rec.rowNumber,
-        rawPosition: (rec.rawPosition || '').trim() || rec.normalizedCode,
-        normalizedCode: rec.normalizedCode,
-        family: rec.family,
-        dateKey: rec.dateKey,
-        dateLabel: rec.dateLabel,
-        dateSortValue: rec.dateSortValue,
-        quantity: 0,
-        pltsMap: new Map<string, number>(),
-      };
+      let dlExisting = b.dateLocMap.get(dlKey);
+      if (!dlExisting) {
+        dlExisting = {
+          rowNumber: rec.rowNumber,
+          rawPosition: (rec.rawPosition || '').trim() || rec.normalizedCode,
+          normalizedCode: rec.normalizedCode,
+          family: rec.family,
+          dateKey: rec.dateKey,
+          dateLabel: rec.dateLabel,
+          dateSortValue: rec.dateSortValue,
+          quantity: 0,
+          plts: {},
+        };
+        b.dateLocMap.set(dlKey, dlExisting);
+      }
+
       dlExisting.quantity += rec.quantity;
       if (rec.rowNumber < dlExisting.rowNumber) {
         dlExisting.rowNumber = rec.rowNumber;
       }
-      const pCode = (rec.plt || '').trim();
-      if (pCode && pCode !== '-' && pCode !== '') {
-        const prevPltQty = dlExisting.pltsMap.get(pCode) || 0;
-        dlExisting.pltsMap.set(pCode, prevPltQty + rec.quantity);
+
+      if (rec.plts && typeof rec.plts === 'object') {
+        for (const [codigoPLT, qtdPlt] of Object.entries(rec.plts)) {
+          if (!isValidPltString(codigoPLT)) continue;
+          const cleanCode = codigoPLT.trim();
+          dlExisting.plts[cleanCode] = (dlExisting.plts[cleanCode] || 0) + (Number.isFinite(qtdPlt) ? qtdPlt : 0);
+        }
+      } else if (isValidPltString(rec.plt)) {
+        const codigoPLT = rec.plt.trim();
+        dlExisting.plts[codigoPLT] = (dlExisting.plts[codigoPLT] || 0) + rec.quantity;
       }
-      b.dateLocMap.set(dlKey, dlExisting);
     }
 
     const toStat = (tier: ActiveTimeAlertTier) => {
@@ -572,36 +576,41 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         }));
       const groupColorMap = new Map(groups.map((g) => [g.code, g.color]));
 
-      const recordsList = Array.from(b.dateLocMap.values())
+      const recordsList: TierDateRecordEntry[] = Array.from(b.dateLocMap.values())
         .map((dl) => {
-          const pltsList = Array.from(dl.pltsMap.entries())
-            .map(([plt, quantity]) => ({ plt, quantity }))
-            .sort((x, y) => y.quantity - x.quantity);
+          const sortedEntries = Object.entries(dl.plts).sort(
+            (x, y) => y[1] - x[1] || x[0].localeCompare(y[0], 'pt-BR', { numeric: true })
+          );
+          const sortedPlts: Record<string, number> = {};
+          for (const [code, pQty] of sortedEntries) {
+            sortedPlts[code] = pQty;
+          }
 
           return {
             rowNumber: dl.rowNumber,
             rawPosition: dl.rawPosition,
             normalizedCode: dl.normalizedCode,
             family: dl.family,
-            ilpn: '-',
-            plt: '-',
+            dateKey: dl.dateKey,
             dateLabel: dl.dateLabel,
             dateSortValue: dl.dateSortValue,
             quantity: dl.quantity,
-            pltsList,
-            pltChildren: pltsList,
-            pltCount: pltsList.length,
+            plts: sortedPlts,
+            pltCount: sortedEntries.length,
             color: groupColorMap.get(dl.normalizedCode) || FAMILY_COLORS[dl.family],
             sharePct: tierPositive > 0 && dl.quantity > 0 ? (dl.quantity / tierPositive) * 100 : 0,
           };
         })
         .sort((x, y) => y.dateSortValue - x.dateSortValue || x.rowNumber - y.rowNumber);
 
+      const totalPltsCount = recordsList.reduce((acc, item) => acc + item.pltCount, 0);
+
       return {
         qty: b.qty,
         rowCount: b.rowCount,
         locationsCount: b.locationMap.size,
-        recordsCount: b.recordsList.length,
+        recordsCount: recordsList.length,
+        totalPltsCount,
         groups,
         recordsList,
         sharePct: totalQty > 0 && b.qty > 0 ? (b.qty / totalQty) * 100 : 0,
@@ -1653,19 +1662,17 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           const tierRecords = tierStats.recordsList;
 
           const q = tierModalSearch.trim().toLowerCase();
-          const filteredRecords = tierRecords.filter((rec) => {
-            if (tierModalLocFilter !== 'ALL' && rec.normalizedCode !== tierModalLocFilter) {
-              return false;
-            }
+          const recordMatchesQuery = (rec: (typeof tierRecords)[number]) => {
             if (!q) return true;
-            return (
+            if (
               rec.rawPosition.toLowerCase().includes(q) ||
-              (rec.ilpn || '').toLowerCase().includes(q) ||
-              (rec.plt || '').toLowerCase().includes(q) ||
               rec.normalizedCode.toLowerCase().includes(q) ||
               rec.dateLabel.toLowerCase().includes(q)
-            );
-          });
+            ) {
+              return true;
+            }
+            return Object.keys(rec.plts).some((pltCode) => pltCode.toLowerCase().includes(q));
+          };
 
           const isTierFilteredOnDashboard = selectedTier === tierKey;
 
@@ -1692,7 +1699,9 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                       {tierGroups.length}{' '}
                       {tierGroups.length === 1 ? 'local' : 'locais'} ·{' '}
                       {tierRecords.length}{' '}
-                      {tierRecords.length === 1 ? 'linha' : 'linhas'}
+                      {tierRecords.length === 1 ? 'data' : 'datas'} ·{' '}
+                      {formatPtBrNumber(tierStats.totalPltsCount)}{' '}
+                      {tierStats.totalPltsCount === 1 ? 'PLT' : 'PLTs'}
                     </p>
                   </div>
                 </div>
@@ -1704,7 +1713,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                       type="text"
                       value={tierModalSearch}
                       onChange={(e) => setTierModalSearch(e.target.value)}
-                      placeholder="Buscar posição, ILPN, PLT ou local..."
+                      placeholder="Buscar posição, PLT, local ou data..."
                       className="h-9 w-64 rounded-lg border border-white/[0.1] bg-white/[0.04] pl-8 pr-8 text-xs text-white placeholder:text-slate-500 focus:border-white/25 focus:outline-none sm:w-72"
                     />
                     {tierModalSearch && (
@@ -1722,7 +1731,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      const exportRows: any[] = [];
+                      const exportRows: Record<string, string | number>[] = [];
                       tierGroups
                         .filter((grp) => tierModalLocFilter === 'ALL' || tierModalLocFilter === grp.code)
                         .forEach((grp) => {
@@ -1738,14 +1747,29 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                           tierRecords
                             .filter((r) => r.normalizedCode === grp.code)
                             .forEach((rec) => {
+                              const pltEntries = Object.entries(rec.plts);
                               exportRows.push({
-                                'Posição / Local': rec.rawPosition,
-                                'ILPN': rec.ilpn?.trim() ? rec.ilpn : '-',
-                                'PLT': rec.plt?.trim() ? rec.plt : '-',
+                                'Posição / Local': `#${rec.rowNumber} ${rec.rawPosition}`,
+                                'ILPN': '—',
+                                'PLT':
+                                  pltEntries.length > 0
+                                    ? `${pltEntries.length} ${pltEntries.length === 1 ? 'PLT' : 'PLTs'}`
+                                    : '—',
                                 'Local': rec.normalizedCode,
                                 'Data': rec.dateLabel,
                                 'Quantidade': rec.quantity,
                                 '% no Prazo': '',
+                              });
+                              pltEntries.forEach(([pltCode, pltQty]) => {
+                                exportRows.push({
+                                  'Posição / Local': `↳ ${pltCode}`,
+                                  'ILPN': '—',
+                                  'PLT': pltCode,
+                                  'Local': rec.normalizedCode,
+                                  'Data': rec.dateLabel,
+                                  'Quantidade': pltQty,
+                                  '% no Prazo': '',
+                                });
                               });
                             });
                         });
@@ -1808,10 +1832,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   </div>
                   <div>
                     <div className="text-[11px] font-medium text-slate-400">
-                      Linhas individuais
+                      PLTs únicos
                     </div>
                     <div className="mt-0.5 font-mono text-xl font-bold text-slate-200 tabular-nums sm:text-2xl">
-                      {formatPtBrNumber(tierRecords.length)}
+                      {formatPtBrNumber(tierStats.totalPltsCount)}
                     </div>
                   </div>
                   <div>
@@ -1919,12 +1943,17 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                     <tbody className="divide-y divide-white/[0.06]">
                       {tierGroups
                         .filter((grp) => tierModalLocFilter === 'ALL' || tierModalLocFilter === grp.code)
-                        .filter((grp) => !q || grp.code.toLowerCase().includes(q) || tierRecords.some(r => r.normalizedCode === grp.code && ((r.ilpn || '').toLowerCase().includes(q) || (r.plt || '').toLowerCase().includes(q) || r.dateLabel.toLowerCase().includes(q))))
+                        .filter(
+                          (grp) =>
+                            !q ||
+                            grp.code.toLowerCase().includes(q) ||
+                            tierRecords.some((r) => r.normalizedCode === grp.code && recordMatchesQuery(r))
+                        )
                         .map((grp) => {
-                          const childRecords = tierRecords.filter(
-                            (r) => r.normalizedCode === grp.code &&
-                            (!q || r.rawPosition.toLowerCase().includes(q) || (r.ilpn || '').toLowerCase().includes(q) || (r.plt || '').toLowerCase().includes(q) || r.dateLabel.toLowerCase().includes(q))
-                          );
+                          const locRecords = tierRecords.filter((r) => r.normalizedCode === grp.code);
+                          const childRecords = locRecords.filter((r) => recordMatchesQuery(r));
+                          const groupPltCount = locRecords.reduce((acc, r) => acc + r.pltCount, 0);
+
                           return (
                             <React.Fragment key={grp.code}>
                               <tr className="bg-white/[0.08] font-mono font-semibold text-white">
@@ -1935,57 +1964,103 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                       style={{ backgroundColor: grp.color }}
                                     />
                                     <span>{grp.code}</span>
-                                    <span className="text-xs text-slate-400 font-normal">({grp.rowCount} {grp.rowCount === 1 ? 'linha' : 'linhas'})</span>
+                                    <span className="text-xs text-slate-400 font-normal">
+                                      ({locRecords.length} {locRecords.length === 1 ? 'data' : 'datas'} · {groupPltCount}{' '}
+                                      {groupPltCount === 1 ? 'PLT' : 'PLTs'})
+                                    </span>
                                   </span>
                                 </td>
                                 <td className="py-3 px-4 text-slate-400">—</td>
-                                <td className="py-3 px-4 text-slate-400">—</td>
+                                <td className="py-3 px-4 text-slate-400">
+                                  {groupPltCount > 0 ? (
+                                    <span className="inline-flex items-center rounded border border-white/15 bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-200 tabular-nums">
+                                      {groupPltCount} {groupPltCount === 1 ? 'PLT' : 'PLTs'}
+                                    </span>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
                                 <td className="py-3 px-4 text-slate-300">{grp.code}</td>
                                 <td className="py-3 px-4 text-slate-400">—</td>
                                 <td className="py-3 px-4 text-right tabular-nums text-white">
-                                  {formatPtBrNumber(grp.qty)} <span className="text-xs text-slate-400 font-normal">({grp.sharePct.toFixed(1)}%)</span>
+                                  {formatPtBrNumber(grp.qty)}{' '}
+                                  <span className="text-xs text-slate-400 font-normal">
+                                    ({grp.sharePct.toFixed(1)}%)
+                                  </span>
                                 </td>
                               </tr>
-                              {childRecords.map((rec, rIdx) => (
-                                <React.Fragment key={`${rec.rowNumber}-${rec.normalizedCode}-${rIdx}`}>
-                                  <tr className="hover:bg-white/[0.04] transition-colors">
-                                    <td className="py-2.5 px-4 pl-8 font-mono text-slate-300">
-                                      <span className="text-slate-500 mr-2">#{rec.rowNumber}</span> {rec.rawPosition}
-                                    </td>
-                                    <td className="py-2.5 px-4 font-mono text-slate-400">—</td>
-                                    <td className="py-2.5 px-4 font-mono text-slate-400">—</td>
-                                    <td className="py-2.5 px-4 font-mono text-slate-400">
-                                      {rec.normalizedCode}
-                                    </td>
-                                    <td className="py-2.5 px-4 font-mono text-slate-400">
-                                      {rec.dateLabel}
-                                    </td>
-                                    <td className="py-2.5 px-4 text-right font-mono font-medium text-white tabular-nums">
-                                      {formatPtBrNumber(rec.quantity)}
-                                    </td>
-                                  </tr>
-                                  {rec.pltChildren && rec.pltChildren.map((child, cIdx) => (
-                                    <tr key={`${rec.rowNumber}-${rec.normalizedCode}-${rIdx}-plt-${cIdx}`} className="hover:bg-white/[0.04] transition-colors bg-white/[0.015]">
-                                      <td className="py-2 px-4 pl-12 font-mono text-slate-400">
-                                        <span className="text-slate-600 mr-1.5">↳</span> {child.plt}
+                              {childRecords.map((rec, rIdx) => {
+                                const allPltEntries = Object.entries(rec.plts);
+                                const dateRowMatchesDirectly =
+                                  !q ||
+                                  rec.rawPosition.toLowerCase().includes(q) ||
+                                  rec.normalizedCode.toLowerCase().includes(q) ||
+                                  rec.dateLabel.toLowerCase().includes(q);
+                                const visiblePltEntries = dateRowMatchesDirectly
+                                  ? allPltEntries
+                                  : allPltEntries.filter(([pltCode]) =>
+                                      pltCode.toLowerCase().includes(q)
+                                    );
+                                const totalPltsForDate = allPltEntries.length;
+
+                                return (
+                                  <React.Fragment key={`${rec.rowNumber}-${rec.normalizedCode}-${rec.dateKey}-${rIdx}`}>
+                                    <tr className="bg-white/[0.03] hover:bg-white/[0.05] transition-colors">
+                                      <td className="py-2.5 px-4 pl-8 font-mono text-slate-200 font-medium">
+                                        <span className="text-slate-500 mr-2">#{rec.rowNumber}</span>
+                                        <span>{rec.rawPosition}</span>
+                                        {totalPltsForDate > 0 && (
+                                          <span className="ml-2.5 inline-flex items-center rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-cyan-300 tabular-nums">
+                                            {totalPltsForDate} {totalPltsForDate === 1 ? 'PLT' : 'PLTs'}
+                                          </span>
+                                        )}
                                       </td>
-                                      <td className="py-2 px-4 font-mono text-slate-400">—</td>
-                                      <td className="py-2 px-4 font-mono font-medium text-slate-200">
-                                        {child.plt}
+                                      <td className="py-2.5 px-4 font-mono text-slate-500">—</td>
+                                      <td className="py-2.5 px-4 font-mono">
+                                        {totalPltsForDate > 0 ? (
+                                          <span className="inline-flex items-center rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-cyan-300 tabular-nums">
+                                            {totalPltsForDate} {totalPltsForDate === 1 ? 'PLT' : 'PLTs'}
+                                          </span>
+                                        ) : (
+                                          <span className="text-slate-500">—</span>
+                                        )}
                                       </td>
-                                      <td className="py-2 px-4 font-mono text-slate-400">
+                                      <td className="py-2.5 px-4 font-mono text-slate-300">
                                         {rec.normalizedCode}
                                       </td>
-                                      <td className="py-2 px-4 font-mono text-slate-400">
+                                      <td className="py-2.5 px-4 font-mono text-slate-200 font-medium">
                                         {rec.dateLabel}
                                       </td>
-                                      <td className="py-2 px-4 text-right font-mono text-slate-200 tabular-nums">
-                                        {formatPtBrNumber(child.quantity)}
+                                      <td className="py-2.5 px-4 text-right font-mono font-semibold text-white tabular-nums">
+                                        {formatPtBrNumber(rec.quantity)}
                                       </td>
                                     </tr>
-                                  ))}
-                                </React.Fragment>
-                              ))}
+                                    {visiblePltEntries.map(([pltCode, pltQty], cIdx) => (
+                                      <tr
+                                        key={`${rec.rowNumber}-${rec.normalizedCode}-${rec.dateKey}-plt-${pltCode}-${cIdx}`}
+                                        className="hover:bg-white/[0.04] transition-colors bg-white/[0.01]"
+                                      >
+                                        <td className="py-2 px-4 pl-12 font-mono text-slate-400">
+                                          <span className="text-slate-600 mr-1.5">↳</span> {pltCode}
+                                        </td>
+                                        <td className="py-2 px-4 font-mono text-slate-500">—</td>
+                                        <td className="py-2 px-4 font-mono font-medium text-slate-200">
+                                          {pltCode}
+                                        </td>
+                                        <td className="py-2 px-4 font-mono text-slate-400">
+                                          {rec.normalizedCode}
+                                        </td>
+                                        <td className="py-2 px-4 font-mono text-slate-400">
+                                          {rec.dateLabel}
+                                        </td>
+                                        <td className="py-2 px-4 text-right font-mono text-slate-200 tabular-nums">
+                                          {formatPtBrNumber(pltQty)}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </React.Fragment>
+                                );
+                              })}
                             </React.Fragment>
                           );
                         })}

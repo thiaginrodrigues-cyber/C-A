@@ -47,6 +47,7 @@ export interface TransientRecord {
   isCalendarDate: boolean;
   ilpn?: string;
   plt?: string;
+  plts?: Record<string, number>;
   rawRow: ParsedCell[];
 }
 

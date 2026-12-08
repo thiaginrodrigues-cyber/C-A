@@ -2251,7 +2251,8 @@ function AppContent() {
       const compactPayload = compactSnapshotForCloud(
         rawSnap,
         panelId,
-        ownerUid
+        ownerUid,
+        true
       );
       // Reconstitui em memória sem linhas brutas de Excel para IndexedDB e navegação leve
       const newSnap: SavedSnapshot = {
@@ -2577,7 +2578,8 @@ function AppContent() {
       const compactPayload = compactSnapshotForCloud(
         rawSnap,
         sectorPanelId,
-        ownerUid
+        ownerUid,
+        true
       );
       const newSnap: SavedSnapshot = {
         ...rehydrateCloudSnapshot(compactPayload),

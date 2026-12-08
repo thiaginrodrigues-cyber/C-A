@@ -1112,6 +1112,77 @@ export function parseFlexibleDate(cell: ParsedCell | undefined): {
   };
 }
 
+export function normalizePltCode(cell: ParsedCell | undefined): string | null {
+  if (!cell) return null;
+  const rawVal = (cell.formatted || String(cell.raw ?? '')).replace(/[\u00A0\u200B\uFEFF]/g, ' ').trim();
+  if (!rawVal) return null;
+  const upper = rawVal.toUpperCase();
+  if (
+    rawVal === '-' ||
+    rawVal === '—' ||
+    rawVal === '–' ||
+    upper === 'N/A' ||
+    upper === 'NA' ||
+    upper === 'NULL' ||
+    upper === 'UNDEFINED'
+  ) {
+    return null;
+  }
+  return rawVal;
+}
+
+export function detectIlpnAndPltColumns(sheet: ParsedSheetData): {
+  ilpnIdx: number;
+  pltIdx: number;
+} {
+  let ilpnIdx = 4; // Column E
+  let pltIdx = 15; // Column P (Parent LPN ID)
+
+  if (sheet.hasDetectedHeader && sheet.rows[0]) {
+    const headerRow = sheet.rows[0];
+    let parentLpnIdx = -1;
+    let exactPltIdx = -1;
+    let foundIlpnIdx = -1;
+
+    for (let c = 0; c < headerRow.length; c++) {
+      const hText = (headerRow[c]?.formatted || String(headerRow[c]?.raw ?? ''))
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .trim();
+      if (!hText) continue;
+
+      // Priority 1: explicit Parent LPN ID header (Column P in WMS reports)
+      if (/PARENT[\s\-_]*LPN/.test(hText)) {
+        parentLpnIdx = c;
+        continue;
+      }
+
+      // Priority 2: explicit PLT header (avoid hijacking from generic ID_PALETE on Col A when Col P exists)
+      if (/^PLT(?:[\s\-_]*ID)?$|\bPLT\b/.test(hText)) {
+        exactPltIdx = c;
+      }
+
+      // ILPN header (never match Parent LPN)
+      if (/\bILPN\b|ID[\s\-_]*ILPN/.test(hText) || (/\bLPN\b/.test(hText) && !/PARENT/.test(hText))) {
+        foundIlpnIdx = c;
+      }
+    }
+
+    if (parentLpnIdx >= 0) {
+      pltIdx = parentLpnIdx;
+    } else if (exactPltIdx >= 0) {
+      pltIdx = exactPltIdx;
+    }
+
+    if (foundIlpnIdx >= 0) {
+      ilpnIdx = foundIlpnIdx;
+    }
+  }
+
+  return { ilpnIdx, pltIdx };
+}
+
 export function extractTransientData(
   sheet: ParsedSheetData,
   criteria: CriteriaConfig
@@ -1129,19 +1200,7 @@ export function extractTransientData(
   let ignoredRowCount = 0;
   let emptyPositionRowCount = 0;
 
-  let ilpnIdx = 4; // Column E
-  let pltIdx = 15; // Column P
-  if (sheet.hasDetectedHeader && sheet.rows[0]) {
-    for (let c = 0; c < sheet.rows[0].length; c++) {
-      const hText = (sheet.rows[0][c]?.formatted || String(sheet.rows[0][c]?.raw ?? '')).toUpperCase();
-      if (/ILPN|ID[\s\-_]*ILPN|\bLPN\b/.test(hText)) {
-        ilpnIdx = c;
-      }
-      if (/PLT|PALLET|PALETE/.test(hText)) {
-        pltIdx = c;
-      }
-    }
-  }
+  const { ilpnIdx, pltIdx } = detectIlpnAndPltColumns(sheet);
 
   const minQtyVal = criteria.minQty.trim() !== '' ? parseFlexibleNumber(criteria.minQty, false) : NaN;
   const maxQtyVal = criteria.maxQty.trim() !== '' ? parseFlexibleNumber(criteria.maxQty, false) : NaN;
@@ -1161,18 +1220,18 @@ export function extractTransientData(
     const rawPos = (posCell?.formatted || String(posCell?.raw ?? '')).trim();
     const qty = parseFlexibleNumber(qtyCell?.raw ?? qtyCell?.formatted ?? 0, true);
     let ilpn = (ilpnCell?.formatted || String(ilpnCell?.raw ?? '')).trim();
-    let plt = (pltCell?.formatted || String(pltCell?.raw ?? '')).trim();
+    const finalPlt = normalizePltCode(pltCell) ?? undefined;
 
     if (!ilpn || ilpn === '-' || ilpn === '') {
-      for (const cell of row) {
-        const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
+      for (let c = 0; c < row.length; c++) {
+        if (c === pltIdx) continue;
+        const val = (row[c]?.formatted || String(row[c]?.raw ?? '')).trim();
         if (/^i?LPN/i.test(val)) {
           ilpn = val;
           break;
         }
       }
     }
-    const finalPlt = plt && plt !== '-' && plt !== '' ? plt : undefined;
 
     if (qty < 0) continue;
 
