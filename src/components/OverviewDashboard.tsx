@@ -356,12 +356,26 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         qty: number;
         rowCount: number;
         locationMap: Map<string, TierLocEntry>;
-        recordsList: Omit<TierRecordEntry, 'color' | 'sharePct'>[];
+        dateLocMap: Map<
+          string,
+          {
+            rowNumber: number;
+            rawPosition: string;
+            normalizedCode: string;
+            family: TransientFamily;
+            dateKey: string;
+            dateLabel: string;
+            dateSortValue: number;
+            quantity: number;
+            pltsMap: Map<string, number>;
+          }
+        >;
+        recordsList: any[];
       }
     > = {
-      decision_48h: { qty: 0, rowCount: 0, locationMap: new Map(), recordsList: [] },
-      critical_7d: { qty: 0, rowCount: 0, locationMap: new Map(), recordsList: [] },
-      adjustable_over_7d: { qty: 0, rowCount: 0, locationMap: new Map(), recordsList: [] },
+      decision_48h: { qty: 0, rowCount: 0, locationMap: new Map(), dateLocMap: new Map(), recordsList: [] },
+      critical_7d: { qty: 0, rowCount: 0, locationMap: new Map(), dateLocMap: new Map(), recordsList: [] },
+      adjustable_over_7d: { qty: 0, rowCount: 0, locationMap: new Map(), dateLocMap: new Map(), recordsList: [] },
     };
     let totalQty = 0;
 
@@ -379,88 +393,127 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       quantity: number;
     }> = [];
 
-    if (moduleKind === 'picking' && generalStockFiles && generalStockFiles.length > 0) {
-      for (const report of generalStockFiles) {
-        const sheet = report.workbook?.sheets[report.selectedSheetIndex ?? 0] || report.workbook?.sheets[0];
-        if (!sheet || !sheet.rows) continue;
-        const startRow = sheet.hasDetectedHeader ? 1 : 0;
-        const fallbackIso = getReportDefaultIsoDate(report) || report.detectedDate || '2026-12-07';
-        const fallbackLabel = formatIsoDatePtBr(fallbackIso);
+    if (moduleKind === 'picking') {
+      if (generalStockFiles && generalStockFiles.length > 0) {
+        const report = generalStockFiles[generalStockFiles.length - 1];
+        if (report) {
+          const sheet = report.workbook?.sheets[report.selectedSheetIndex ?? 0] || report.workbook?.sheets[0];
+          if (sheet && sheet.rows) {
+            const startRow = sheet.hasDetectedHeader ? 1 : 0;
+            const fallbackIso = getReportDefaultIsoDate(report) || report.detectedDate || '2026-12-07';
+            const fallbackLabel = formatIsoDatePtBr(fallbackIso);
 
-        for (let r = startRow; r < sheet.rows.length; r++) {
-          const row = sheet.rows[r];
-          if (!row || row.every((c: any) => (c?.formatted ?? '').trim() === '')) continue;
-          const rawPos = (row[2]?.formatted || String(row[2]?.raw ?? '')).trim(); // Column C
-          if (!rawPos) continue;
-
-          const normUpper = rawPos.toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-          if (/^C[1-5]/.test(normUpper)) continue; // exclude C1-C5 (position of stock)
-
-          const classification = classifyTransientPosition(rawPos);
-          if (!classification || !['PICSHORT', 'SUBIDA', 'RUA'].includes(classification.family)) {
-            continue;
-          }
-
-          const qty = parseFlexibleNumber(row[11]?.raw ?? row[11]?.formatted ?? 0, true); // Column L
-          if (qty < 0) continue;
-
-          let ilpn = (row[4]?.formatted || String(row[4]?.raw ?? '')).trim(); // Column E
-          let plt = (row[15]?.formatted || String(row[15]?.raw ?? '')).trim(); // Column P
-
-          if (!ilpn || ilpn === '-' || ilpn === '') {
-            for (const cell of row) {
-              const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
-              if (/^i?LPN/i.test(val)) {
-                ilpn = val;
-                break;
+            let ilpnIdx = 4; // Column E
+            let pltIdx = 15; // Column P
+            if (sheet.hasDetectedHeader && sheet.rows[0]) {
+              for (let c = 0; c < sheet.rows[0].length; c++) {
+                const hText = (sheet.rows[0][c]?.formatted || String(sheet.rows[0][c]?.raw ?? '')).toUpperCase();
+                if (/ILPN|ID[\s\-_]*ILPN|\bLPN\b/.test(hText)) {
+                  ilpnIdx = c;
+                }
+                if (/PLT|PALLET|PALETE/.test(hText)) {
+                  pltIdx = c;
+                }
               }
             }
-          }
-          if (!plt || plt === '-' || plt === '') {
-            for (const cell of row) {
-              const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
-              if (/^PLT/i.test(val) || /^PALLET/i.test(val)) {
-                plt = val;
-                break;
+
+            for (let r = startRow; r < sheet.rows.length; r++) {
+              const row = sheet.rows[r];
+              if (!row || row.every((c: any) => (c?.formatted ?? '').trim() === '')) continue;
+              const rawPos = (row[2]?.formatted || String(row[2]?.raw ?? '')).trim(); // Column C = Location ID
+              if (!rawPos) continue;
+
+              const normUpper = rawPos.toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+              if (/^C[1-5]/.test(normUpper)) continue; // exclude C1-C5
+
+              const classification = classifyTransientPosition(rawPos);
+              if (!classification || !['PICSHORT', 'SUBIDA', 'RUA'].includes(classification.family)) {
+                continue;
               }
+
+              const qty = parseFlexibleNumber(row[11]?.raw ?? row[11]?.formatted ?? 0, true); // Column L = On Hand
+              if (qty < 0) continue;
+
+              const ilpnCell = row[ilpnIdx];
+              const pltCell = row[pltIdx];
+
+              let ilpn = (ilpnCell?.formatted || String(ilpnCell?.raw ?? '')).trim();
+              let plt = (pltCell?.formatted || String(pltCell?.raw ?? '')).trim();
+
+              if (!ilpn || ilpn === '-' || ilpn === '') {
+                for (const cell of row) {
+                  const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
+                  if (/^i?LPN/i.test(val)) {
+                    ilpn = val;
+                    break;
+                  }
+                }
+              }
+              if (!plt || plt === '-' || plt === '') {
+                const col0 = (row[0]?.formatted || String(row[0]?.raw ?? '')).trim();
+                if (/^PLT/i.test(col0)) {
+                  plt = col0;
+                } else {
+                  for (const cell of row) {
+                    const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
+                    if (/^PLT/i.test(val) || /^PALLET/i.test(val)) {
+                      plt = val;
+                      break;
+                    }
+                  }
+                }
+              }
+
+              const finalIlpn = ilpn && ilpn !== '-' ? ilpn : '-';
+              const finalPlt = plt && plt !== '-' ? plt : '-';
+
+              let dateKey = fallbackIso;
+              let dateLabel = fallbackLabel;
+              let isCalendarDate = /^\d{4}-\d{2}-\d{2}$/.test(fallbackIso);
+
+              const dateCell = row[18]; // Column S
+              const parsedColS = parseFlexibleDate(dateCell);
+              if (parsedColS.isCalendarDate) {
+                dateKey = parsedColS.key;
+                dateLabel = parsedColS.label;
+                isCalendarDate = true;
+              } else {
+                for (let c = 0; c < row.length; c++) {
+                  const cell = row[c];
+                  const parsed = parseFlexibleDate(cell);
+                  if (parsed.isCalendarDate) {
+                    dateKey = parsed.key;
+                    dateLabel = parsed.label;
+                    isCalendarDate = true;
+                    break;
+                  }
+                }
+              }
+
+              const dateSortValue = Number(dateKey.replace(/-/g, '')) || 0;
+
+              sourceRecords.push({
+                rowNumber: r + 1,
+                rawPosition: rawPos,
+                normalizedCode: classification.normalizedCode,
+                family: classification.family,
+                ilpn: finalIlpn,
+                plt: finalPlt,
+                dateKey,
+                dateLabel,
+                dateSortValue,
+                isCalendarDate,
+                quantity: qty,
+              });
             }
           }
-
-          let dateKey = fallbackIso;
-          let dateLabel = fallbackLabel;
-          let isCalendarDate = /^\d{4}-\d{2}-\d{2}$/.test(fallbackIso);
-
-          for (let c = 0; c < row.length; c++) {
-            const cell = row[c];
-            const parsed = parseFlexibleDate(cell);
-            if (parsed.isCalendarDate) {
-              dateKey = parsed.key;
-              dateLabel = parsed.label;
-              isCalendarDate = true;
-              break;
-            }
-          }
-
-          const dateSortValue = Number(dateKey.replace(/-/g, '')) || 0;
-
-          sourceRecords.push({
-            rowNumber: r + 1,
-            rawPosition: rawPos,
-            normalizedCode: classification.normalizedCode,
-            family: classification.family,
-            ilpn: ilpn || '-',
-            plt: plt || '-',
-            dateKey,
-            dateLabel,
-            dateSortValue,
-            isCalendarDate,
-            quantity: qty,
-          });
         }
       }
-    }
 
-    if (sourceRecords.length === 0) {
+      if (sourceRecords.length === 0 && (!generalStockFiles || generalStockFiles.length === 0)) {
+        sourceRecords = scopedActiveRecords;
+      }
+    } else {
       sourceRecords = scopedActiveRecords;
     }
 
@@ -483,18 +536,28 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       locExisting.rowCount += 1;
       b.locationMap.set(rec.normalizedCode, locExisting);
 
-      const cleanRaw = (rec.rawPosition || '').trim() || rec.normalizedCode;
-      b.recordsList.push({
+      const dlKey = `${rec.normalizedCode}__${rec.dateKey}`;
+      const dlExisting = b.dateLocMap.get(dlKey) || {
         rowNumber: rec.rowNumber,
-        rawPosition: cleanRaw,
+        rawPosition: (rec.rawPosition || '').trim() || rec.normalizedCode,
         normalizedCode: rec.normalizedCode,
         family: rec.family,
-        ilpn: rec.ilpn || '-',
-        plt: rec.plt || '-',
+        dateKey: rec.dateKey,
         dateLabel: rec.dateLabel,
         dateSortValue: rec.dateSortValue,
-        quantity: rec.quantity,
-      });
+        quantity: 0,
+        pltsMap: new Map<string, number>(),
+      };
+      dlExisting.quantity += rec.quantity;
+      if (rec.rowNumber < dlExisting.rowNumber) {
+        dlExisting.rowNumber = rec.rowNumber;
+      }
+      const pCode = (rec.plt || '').trim();
+      if (pCode && pCode !== '-' && pCode !== '') {
+        const prevPltQty = dlExisting.pltsMap.get(pCode) || 0;
+        dlExisting.pltsMap.set(pCode, prevPltQty + rec.quantity);
+      }
+      b.dateLocMap.set(dlKey, dlExisting);
     }
 
     const toStat = (tier: ActiveTimeAlertTier) => {
@@ -508,13 +571,31 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           sharePct: tierPositive > 0 && g.qty > 0 ? (g.qty / tierPositive) * 100 : 0,
         }));
       const groupColorMap = new Map(groups.map((g) => [g.code, g.color]));
-      const recordsList = b.recordsList
-        .sort((x, y) => y.dateSortValue - x.dateSortValue || x.rowNumber - y.rowNumber)
-        .map((r) => ({
-          ...r,
-          color: groupColorMap.get(r.normalizedCode) || FAMILY_COLORS[r.family],
-          sharePct: tierPositive > 0 && r.quantity > 0 ? (r.quantity / tierPositive) * 100 : 0,
-        }));
+
+      const recordsList = Array.from(b.dateLocMap.values())
+        .map((dl) => {
+          const pltsList = Array.from(dl.pltsMap.entries())
+            .map(([plt, quantity]) => ({ plt, quantity }))
+            .sort((x, y) => y.quantity - x.quantity);
+
+          return {
+            rowNumber: dl.rowNumber,
+            rawPosition: dl.rawPosition,
+            normalizedCode: dl.normalizedCode,
+            family: dl.family,
+            ilpn: '-',
+            plt: '-',
+            dateLabel: dl.dateLabel,
+            dateSortValue: dl.dateSortValue,
+            quantity: dl.quantity,
+            pltsList,
+            pltChildren: pltsList,
+            pltCount: pltsList.length,
+            color: groupColorMap.get(dl.normalizedCode) || FAMILY_COLORS[dl.family],
+            sharePct: tierPositive > 0 && dl.quantity > 0 ? (dl.quantity / tierPositive) * 100 : 0,
+          };
+        })
+        .sort((x, y) => y.dateSortValue - x.dateSortValue || x.rowNumber - y.rowNumber);
 
       return {
         qty: b.qty,
@@ -1866,26 +1947,44 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                 </td>
                               </tr>
                               {childRecords.map((rec, rIdx) => (
-                                <tr key={`${rec.rowNumber}-${rec.normalizedCode}-${rIdx}`} className="hover:bg-white/[0.04] transition-colors">
-                                  <td className="py-2.5 px-4 pl-8 font-mono text-slate-300">
-                                    <span className="text-slate-500 mr-2">#{rec.rowNumber}</span> {rec.rawPosition}
-                                  </td>
-                                  <td className="py-2.5 px-4 font-mono text-slate-200">
-                                    {rec.ilpn?.trim() ? rec.ilpn : '-'}
-                                  </td>
-                                  <td className="py-2.5 px-4 font-mono text-slate-200">
-                                    {rec.plt?.trim() ? rec.plt : '-'}
-                                  </td>
-                                  <td className="py-2.5 px-4 font-mono text-slate-400">
-                                    {rec.normalizedCode}
-                                  </td>
-                                  <td className="py-2.5 px-4 font-mono text-slate-400">
-                                    {rec.dateLabel}
-                                  </td>
-                                  <td className="py-2.5 px-4 text-right font-mono font-medium text-white tabular-nums">
-                                    {formatPtBrNumber(rec.quantity)}
-                                  </td>
-                                </tr>
+                                <React.Fragment key={`${rec.rowNumber}-${rec.normalizedCode}-${rIdx}`}>
+                                  <tr className="hover:bg-white/[0.04] transition-colors">
+                                    <td className="py-2.5 px-4 pl-8 font-mono text-slate-300">
+                                      <span className="text-slate-500 mr-2">#{rec.rowNumber}</span> {rec.rawPosition}
+                                    </td>
+                                    <td className="py-2.5 px-4 font-mono text-slate-400">—</td>
+                                    <td className="py-2.5 px-4 font-mono text-slate-400">—</td>
+                                    <td className="py-2.5 px-4 font-mono text-slate-400">
+                                      {rec.normalizedCode}
+                                    </td>
+                                    <td className="py-2.5 px-4 font-mono text-slate-400">
+                                      {rec.dateLabel}
+                                    </td>
+                                    <td className="py-2.5 px-4 text-right font-mono font-medium text-white tabular-nums">
+                                      {formatPtBrNumber(rec.quantity)}
+                                    </td>
+                                  </tr>
+                                  {rec.pltChildren && rec.pltChildren.map((child, cIdx) => (
+                                    <tr key={`${rec.rowNumber}-${rec.normalizedCode}-${rIdx}-plt-${cIdx}`} className="hover:bg-white/[0.04] transition-colors bg-white/[0.015]">
+                                      <td className="py-2 px-4 pl-12 font-mono text-slate-400">
+                                        <span className="text-slate-600 mr-1.5">↳</span> {child.plt}
+                                      </td>
+                                      <td className="py-2 px-4 font-mono text-slate-400">—</td>
+                                      <td className="py-2 px-4 font-mono font-medium text-slate-200">
+                                        {child.plt}
+                                      </td>
+                                      <td className="py-2 px-4 font-mono text-slate-400">
+                                        {rec.normalizedCode}
+                                      </td>
+                                      <td className="py-2 px-4 font-mono text-slate-400">
+                                        {rec.dateLabel}
+                                      </td>
+                                      <td className="py-2 px-4 text-right font-mono text-slate-200 tabular-nums">
+                                        {formatPtBrNumber(child.quantity)}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </React.Fragment>
                               ))}
                             </React.Fragment>
                           );

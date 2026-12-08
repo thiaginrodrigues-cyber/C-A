@@ -29,6 +29,7 @@ export const FIRESTORE_QUOTA_UPGRADE_URL = `https://console.firebase.google.com/
 
 let quotaExceededFlag = false;
 let quotaLoggedOnce = false;
+const quotaListeners = new Set<() => void>();
 
 export function isQuotaExceededError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error ?? '');
@@ -47,11 +48,27 @@ export function isFirestoreQuotaExceeded(): boolean {
 }
 
 export function markFirestoreQuotaExceeded(): void {
-  quotaExceededFlag = true;
+  if (!quotaExceededFlag) {
+    quotaExceededFlag = true;
+    for (const listener of quotaListeners) {
+      try {
+        listener();
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 export function resetFirestoreQuotaExceeded(): void {
   quotaExceededFlag = false;
+}
+
+export function subscribeQuotaExceeded(listener: () => void): () => void {
+  quotaListeners.add(listener);
+  return () => {
+    quotaListeners.delete(listener);
+  };
 }
 
 export enum OperationType {

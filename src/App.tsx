@@ -38,6 +38,7 @@ import {
   googleProvider,
   isFirestoreQuotaExceeded,
   isQuotaExceededError,
+  subscribeQuotaExceeded,
 } from './firebase';
 import { DateMultiPicker, type AvailableDateOption } from './components/DateMultiPicker';
 import { FileDropZone } from './components/FileDropZone';
@@ -710,9 +711,16 @@ function AppContent() {
     exp: true,
   });
 
+  const [quotaExceeded, setQuotaExceeded] = useState(isFirestoreQuotaExceeded());
+  useEffect(() => {
+    return subscribeQuotaExceeded(() => setQuotaExceeded(true));
+  }, []);
+
   // Trata estouro de cota silenciosamente sem exibir banners de erro ao usuário
   const markQuotaStateIfNeeded = (err: unknown): boolean => {
-    return isQuotaExceededError(err) || isFirestoreQuotaExceeded();
+    const isExceeded = isQuotaExceededError(err) || isFirestoreQuotaExceeded();
+    if (isExceeded && !quotaExceeded) setQuotaExceeded(true);
+    return isExceeded;
   };
 
   // Isolated SORTER state (Colunas F, G, H + Alertas 48h / > 1 semana)
@@ -1868,7 +1876,7 @@ function AppContent() {
 
   // Auto-sync any locally stored or newly uploaded PICKING snapshots directly (1 doc por aba)
   useEffect(() => {
-    if (isSharedLinkMode || isFirestoreQuotaExceeded()) return;
+    if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
     if (!storageReady || !cloudBootstrapOkRef.current.picking) return;
     if (!needsCloudPublish || isSyncingCloud) return;
     const ownerUid = getEffectiveOwnerUid(cloudPanelOwnerUid);
@@ -1883,11 +1891,12 @@ function AppContent() {
     currentUser,
     needsCloudPublish,
     snapshotSyncSignature,
+    quotaExceeded,
   ]);
 
   // Auto-sync any locally stored or newly uploaded SORTER snapshots directly (1 doc por aba)
   useEffect(() => {
-    if (isSharedLinkMode || isFirestoreQuotaExceeded()) return;
+    if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
     if (!storageReady || !cloudBootstrapOkRef.current.sorter) return;
     if (!needsSorterCloudPublish || isSyncingSorterCloud) return;
     const ownerUid = getEffectiveOwnerUid(sorterCloudOwnerUid);
@@ -1902,11 +1911,12 @@ function AppContent() {
     currentUser,
     needsSorterCloudPublish,
     sorterSyncSignature,
+    quotaExceeded,
   ]);
 
   // Auto-sync any locally stored or newly uploaded ESTOQUE GERAL files/mapping directly
   useEffect(() => {
-    if (isSharedLinkMode || isFirestoreQuotaExceeded()) return;
+    if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
     if (!storageReady || !cloudBootstrapOkRef.current.general) return;
     if (!needsGeneralCloudPublish || isSyncingGeneralCloud) return;
     const ownerUid = getEffectiveOwnerUid(generalCloudOwnerUid);
@@ -1921,6 +1931,7 @@ function AppContent() {
     currentUser,
     needsGeneralCloudPublish,
     generalSyncSignature,
+    quotaExceeded,
   ]);
 
   const syncSectorSnapshotsToCloud = async (
@@ -1932,7 +1943,7 @@ function AppContent() {
   ): Promise<boolean> => {
     const realList = listToPublish.filter((s) => !isDemoId(s.id));
     if (realList.length === 0) return true;
-    if (isFirestoreQuotaExceeded()) {
+    if (isFirestoreQuotaExceeded() || quotaExceeded) {
       return false;
     }
     const setSyncing = sector === 'recebimento' ? setIsSyncingRecCloud : setIsSyncingExpCloud;
@@ -1975,7 +1986,7 @@ function AppContent() {
 
   // Auto-sync RECEBIMENTO directly
   useEffect(() => {
-    if (isSharedLinkMode || isFirestoreQuotaExceeded()) return;
+    if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
     if (!storageReady || !cloudBootstrapOkRef.current.rec) return;
     if (!needsRecCloudPublish || isSyncingRecCloud) return;
     const ownerUid = getEffectiveOwnerUid(recCloudOwnerUid);
@@ -1990,11 +2001,12 @@ function AppContent() {
     currentUser,
     needsRecCloudPublish,
     recSyncSignature,
+    quotaExceeded,
   ]);
 
   // Auto-sync EXPEDIÇÃO directly
   useEffect(() => {
-    if (isSharedLinkMode || isFirestoreQuotaExceeded()) return;
+    if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
     if (!storageReady || !cloudBootstrapOkRef.current.exp) return;
     if (!needsExpCloudPublish || isSyncingExpCloud) return;
     const ownerUid = getEffectiveOwnerUid(expCloudOwnerUid);
@@ -2009,6 +2021,7 @@ function AppContent() {
     currentUser,
     needsExpCloudPublish,
     expSyncSignature,
+    quotaExceeded,
   ]);
 
   const recDerived = useMemo(

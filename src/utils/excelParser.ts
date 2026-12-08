@@ -1172,20 +1172,7 @@ export function extractTransientData(
         }
       }
     }
-    if (!plt || plt === '-' || plt === '') {
-      const col0 = (row[0]?.formatted || String(row[0]?.raw ?? '')).trim();
-      if (/^PLT/i.test(col0)) {
-        plt = col0;
-      } else {
-        for (const cell of row) {
-          const val = (cell?.formatted || String(cell?.raw ?? '')).trim();
-          if (/^PLT/i.test(val) || /^PALLET/i.test(val)) {
-            plt = val;
-            break;
-          }
-        }
-      }
-    }
+    const finalPlt = plt && plt !== '-' && plt !== '' ? plt : undefined;
 
     if (qty < 0) continue;
 
@@ -1231,7 +1218,7 @@ export function extractTransientData(
         dateSortValue: dateInfo.sortValue,
         isCalendarDate: dateInfo.isCalendarDate,
         ilpn: ilpn || undefined,
-        plt: plt || undefined,
+        plt: finalPlt,
         rawRow: row,
       });
       continue;
@@ -1288,7 +1275,7 @@ export function extractTransientData(
         dateSortValue: dateInfo.sortValue,
         isCalendarDate: dateInfo.isCalendarDate,
         ilpn: ilpn || undefined,
-        plt: plt || undefined,
+        plt: finalPlt,
         rawRow: row,
       });
       continue;
@@ -1336,7 +1323,7 @@ export function extractTransientData(
       dateSortValue: dateInfo.sortValue,
       isCalendarDate: dateInfo.isCalendarDate,
       ilpn: ilpn || undefined,
-      plt: plt || undefined,
+      plt: finalPlt,
       rawRow: row,
     });
   }

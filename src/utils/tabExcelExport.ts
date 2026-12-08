@@ -319,7 +319,16 @@ export function exportTransientTabToExcel(params: {
     {
       label: string;
       totalQty: number;
-      positions: Map<string, { position: string; family: string; qty: number; rowCount: number }>;
+      positions: Map<
+        string,
+        {
+          position: string;
+          family: string;
+          qty: number;
+          rowCount: number;
+          records: TransientRecord[];
+        }
+      >;
     }
   > = {
     decision_48h: { label: 'Até 48h (Alerta Padrão)', totalQty: 0, positions: new Map() },
@@ -342,9 +351,11 @@ export function exportTransientTabToExcel(params: {
       family: r.family,
       qty: 0,
       rowCount: 0,
+      records: [],
     };
     cur.qty += r.quantity;
     cur.rowCount += 1;
+    cur.records.push(r);
     bucket.positions.set(pos, cur);
   }
   const alertRows: Record<string, string | number>[] = [];
@@ -352,16 +363,36 @@ export function exportTransientTabToExcel(params: {
     const bucket = tierBuckets[key];
     const sortedPos = Array.from(bucket.positions.values()).sort((a, b) => b.qty - a.qty);
     for (const p of sortedPos) {
-      const row: Record<string, string | number> = {
+      const parentRow: Record<string, string | number> = {
         'Faixa de Alerta': bucket.label,
-        Posição: p.position,
+        'Posição / Local': p.position,
+        ILPN: '—',
+        PLT: '—',
+        Local: p.position,
+        Data: '—',
       };
-      if (includePickingFamilies) row['Família'] = p.family;
-      row['Quantidade'] = p.qty;
-      row['Participação no Alerta (%)'] =
+      if (includePickingFamilies) parentRow['Família'] = p.family;
+      parentRow['Quantidade'] = p.qty;
+      parentRow['Participação no Alerta (%)'] =
         bucket.totalQty > 0 ? Number(((p.qty / bucket.totalQty) * 100).toFixed(2)) : 0;
-      row['Linhas'] = p.rowCount;
-      alertRows.push(row);
+      parentRow['Linhas'] = p.rowCount;
+      alertRows.push(parentRow);
+
+      for (const rec of p.records) {
+        const childRow: Record<string, string | number> = {
+          'Faixa de Alerta': '',
+          'Posição / Local': rec.rawPosition,
+          ILPN: rec.ilpn?.trim() ? rec.ilpn : '-',
+          PLT: rec.plt?.trim() ? rec.plt : '-',
+          Local: p.position,
+          Data: rec.dateLabel,
+        };
+        if (includePickingFamilies) childRow['Família'] = rec.family;
+        childRow['Quantidade'] = rec.quantity;
+        childRow['Participação no Alerta (%)'] = '';
+        childRow['Linhas'] = '';
+        alertRows.push(childRow);
+      }
     }
   }
   if (alertRows.length > 0) {
@@ -385,6 +416,8 @@ export function exportTransientTabToExcel(params: {
         Linha: r.rowNumber,
         Data: r.dateLabel,
         'Posição Original': r.rawPosition,
+        ILPN: r.ilpn?.trim() ? r.ilpn : '-',
+        PLT: r.plt?.trim() ? r.plt : '-',
         'Posição Normalizada': r.normalizedCode,
       };
       if (includePickingFamilies) row['Família'] = r.family;

@@ -518,7 +518,8 @@ export function computePickingSnapshotHash(s: SavedSnapshot): string {
 export function compactSnapshotForCloud(
   snapshot: SavedSnapshot,
   panelId: string,
-  ownerUid: string
+  ownerUid: string,
+  isLatest: boolean = false
 ): CloudSnapshotDoc {
   const sheet =
     snapshot.workbook.sheets[snapshot.selectedSheetIndex] ||
@@ -559,8 +560,8 @@ export function compactSnapshotForCloud(
       pl: rec.plt ? nonEmptyTrimmed(rec.plt, '', 64) : undefined,
     });
   }
-  if (records.length > 2500) {
-    // Fallback compaction: group strictly by (dateKey, family) so huge workbooks stay tiny
+  if (!isLatest && records.length > 2500) {
+    // Fallback compaction: group strictly by (dateKey, family) for older snapshots only
     const famMap = new Map<string, CloudCompactRecord>();
     for (const r of records) {
       const fk = `${r.d}__${r.f}`;
@@ -900,7 +901,8 @@ export async function publishSnapshotsToCloud(
   const orderedDateLabels: string[] = [];
   const compactItems: CloudSnapshotDoc[] = [];
 
-  for (const snap of orderedSnapshots) {
+  for (let i = 0; i < orderedSnapshots.length; i++) {
+    const snap = orderedSnapshots[i]!;
     const snapId = sanitizeFirestoreId(snap.id);
     const snapHash = computePickingSnapshotHash(snap);
     const reportDate = nonEmptyTrimmed(
@@ -912,7 +914,8 @@ export async function publishSnapshotsToCloud(
     publishedDatesMap.set(snapId, reportDate);
     publishedHashesMap.set(snapId, snapHash);
     orderedDateLabels.push(formatIsoDatePtBr(cutoffDate).slice(0, 5) || snap.label);
-    compactItems.push(compactSnapshotForCloud(snap, safePanelId, safeOwnerUid));
+    const isLatest = i === orderedSnapshots.length - 1;
+    compactItems.push(compactSnapshotForCloud(snap, safePanelId, safeOwnerUid, isLatest));
   }
 
   const bundle = fitSnapshotsBundleUnderLimit({
