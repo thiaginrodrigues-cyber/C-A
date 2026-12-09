@@ -355,7 +355,7 @@ function parseDelimitedTextToSheet(
 
   if (keepAllRows) {
     const hasHeader = detectHeaderRow(allRows);
-    return {
+    const keepAllSheet: ParsedSheetData = {
       name: sheetName,
       rowCount: allRows.length,
       colCount: Math.max(actualColCount, 1),
@@ -364,6 +364,11 @@ function parseDelimitedTextToSheet(
       isInventoryCompact: false,
       detectedMaxCalendarDate: maxCalendarDateIso,
     };
+    const c1Idx = extractC1HistoryIndexFromSheet(keepAllSheet);
+    if (c1Idx) {
+      keepAllSheet.c1HistoryIndex = c1Idx;
+    }
+    return keepAllSheet;
   }
 
   const hasHeader = detectHeaderRow(previewRows);
@@ -494,7 +499,16 @@ export function compactSheetForInventory(
   posColLetter = 'C',
   positionMatchMode: 'transient' | 'empty_col_c' | 'all_positions' = 'transient'
 ): ParsedSheetData {
-  if (sheet.isCloudCompact || sheet.isInventoryCompact || sheet.rows.length <= 1500) {
+  if (sheet.isCloudCompact || sheet.isInventoryCompact) {
+    return sheet;
+  }
+  if (sheet.rows.length <= 1500) {
+    if (!sheet.c1HistoryIndex && sheet.rows.length > 0) {
+      const c1Idx = extractC1HistoryIndexFromSheet(sheet);
+      if (c1Idx) {
+        return { ...sheet, c1HistoryIndex: c1Idx };
+      }
+    }
     return sheet;
   }
 
@@ -504,8 +518,25 @@ export function compactSheetForInventory(
   const maxAllowedIso = getMaxAllowedCalendarIso();
   const { ilpnIdx, pltIdx } = detectIlpnAndPltColumns(sheet);
 
-  const c1ByPlt: Record<string, string> = { ...(sheet.c1HistoryIndex?.byPlt || {}) };
-  const c1ByIlpn: Record<string, SheetC1IlpnEntry> = { ...(sheet.c1HistoryIndex?.byIlpn || {}) };
+  const c1ByPlt: Record<string, string> = {};
+  const c1ByIlpn: Record<string, SheetC1IlpnEntry> = {};
+  if (sheet.c1HistoryIndex?.byPlt) {
+    for (const [k, v] of Object.entries(sheet.c1HistoryIndex.byPlt)) {
+      const nk = k.trim().toUpperCase();
+      const nv = (v || '').trim();
+      if (nk && nv && !c1ByPlt[nk]) c1ByPlt[nk] = nv;
+    }
+  }
+  if (sheet.c1HistoryIndex?.byIlpn) {
+    for (const [k, v] of Object.entries(sheet.c1HistoryIndex.byIlpn)) {
+      const nk = k.trim().toUpperCase();
+      const np = (v?.p || '').trim();
+      const nplt = v?.plt ? v.plt.trim().toUpperCase() : undefined;
+      if (nk && np && !c1ByIlpn[nk]) {
+        c1ByIlpn[nk] = nplt ? { p: np, plt: nplt } : { p: np };
+      }
+    }
+  }
 
   let maxCalendarDate = sheet.detectedMaxCalendarDate ?? null;
   const keptRows: ParsedCell[][] = [];
@@ -532,11 +563,15 @@ export function compactSheetForInventory(
 
     const posCell = row[posIdx];
     const posText = (posCell?.formatted || String(posCell?.raw ?? '')).trim();
-    if (positionMatchMode !== 'empty_col_c' && isC1Position(posText)) {
+    const colCText =
+      posIdx === 2
+        ? posText
+        : (row[2]?.formatted || String(row[2]?.raw ?? '')).trim();
+    if (isC1Position(colCText)) {
       recordC1RowIntoIndex(
         c1ByPlt,
         c1ByIlpn,
-        posText,
+        colCText,
         normalizeIlpnCode(row[ilpnIdx]),
         normalizePltCode(row[pltIdx])
       );
@@ -814,7 +849,7 @@ export async function parseSpreadsheetFile(
       ) {
         allRows.pop();
       }
-      return {
+      const fullSheet: ParsedSheetData = {
         name: sheetName,
         rowCount: allRows.length,
         colCount: Math.max(actualColCount, 1),
@@ -822,6 +857,11 @@ export async function parseSpreadsheetFile(
         hasDetectedHeader: detectHeaderRow(allRows),
         detectedMaxCalendarDate: maxCalendarDateIso,
       };
+      const c1Idx = extractC1HistoryIndexFromSheet(fullSheet);
+      if (c1Idx) {
+        fullSheet.c1HistoryIndex = c1Idx;
+      }
+      return fullSheet;
     }
 
     const hasHeader = detectHeaderRow(previewRows);
@@ -1218,6 +1258,7 @@ export function parseFlexibleDate(cell: ParsedCell | undefined): {
 export function isC1Position(rawPos: string | undefined | null): boolean {
   if (!rawPos) return false;
   const normUpper = rawPos
+    .replace(/[\u00A0\u200B\uFEFF]/g, ' ')
     .toUpperCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -1251,19 +1292,22 @@ function recordC1RowIntoIndex(
   ilpnCode: string | null,
   pltCode: string | null
 ): void {
-  if (pltCode) {
-    const pltKey = pltCode.toUpperCase();
-    if (!byPlt[pltKey]) {
-      byPlt[pltKey] = rawPos;
+  const cleanPos = rawPos.replace(/[\u00A0\u200B\uFEFF]/g, ' ').trim();
+  if (!cleanPos) return;
+  const cleanPlt = pltCode ? pltCode.trim().toUpperCase() : null;
+  const cleanIlpn = ilpnCode ? ilpnCode.trim().toUpperCase() : null;
+
+  if (cleanPlt) {
+    if (!byPlt[cleanPlt]) {
+      byPlt[cleanPlt] = cleanPos;
     }
   }
-  if (ilpnCode) {
-    const ilpnKey = ilpnCode.toUpperCase();
-    const existing = byIlpn[ilpnKey];
+  if (cleanIlpn) {
+    const existing = byIlpn[cleanIlpn];
     if (!existing) {
-      byIlpn[ilpnKey] = pltCode ? { p: rawPos, plt: pltCode } : { p: rawPos };
-    } else if (!existing.plt && pltCode) {
-      existing.plt = pltCode;
+      byIlpn[cleanIlpn] = cleanPlt ? { p: cleanPos, plt: cleanPlt } : { p: cleanPos };
+    } else if (!existing.plt && cleanPlt) {
+      existing.plt = cleanPlt;
     }
   }
 }
@@ -1363,8 +1407,28 @@ export function extractC1HistoryIndexFromSheet(
 ): SheetC1HistoryIndex | undefined {
   if (!sheet) return undefined;
 
-  const byPlt: Record<string, string> = { ...(sheet.c1HistoryIndex?.byPlt || {}) };
-  const byIlpn: Record<string, SheetC1IlpnEntry> = { ...(sheet.c1HistoryIndex?.byIlpn || {}) };
+  const byPlt: Record<string, string> = {};
+  const byIlpn: Record<string, SheetC1IlpnEntry> = {};
+
+  if (sheet.c1HistoryIndex?.byPlt) {
+    for (const [pltKey, pos] of Object.entries(sheet.c1HistoryIndex.byPlt)) {
+      const cleanPlt = pltKey.trim().toUpperCase();
+      const cleanPos = (pos || '').trim();
+      if (cleanPlt && cleanPos && !byPlt[cleanPlt]) {
+        byPlt[cleanPlt] = cleanPos;
+      }
+    }
+  }
+  if (sheet.c1HistoryIndex?.byIlpn) {
+    for (const [ilpnKey, entry] of Object.entries(sheet.c1HistoryIndex.byIlpn)) {
+      const cleanIlpn = ilpnKey.trim().toUpperCase();
+      const cleanPos = (entry?.p || '').trim();
+      const cleanPlt = entry?.plt ? entry.plt.trim().toUpperCase() : undefined;
+      if (cleanIlpn && cleanPos && !byIlpn[cleanIlpn]) {
+        byIlpn[cleanIlpn] = cleanPlt ? { p: cleanPos, plt: cleanPlt } : { p: cleanPos };
+      }
+    }
+  }
 
   if (sheet.rows && sheet.rows.length > 0) {
     const startRow = sheet.hasDetectedHeader ? 1 : 0;

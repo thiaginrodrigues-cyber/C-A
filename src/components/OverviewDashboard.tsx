@@ -243,16 +243,26 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     baselineSnap,
     effectiveAfterSnap,
     postBaselineSnapshots,
-  } = useMemo(
-    () =>
-      resolveComparisonSnapshots(
-        snapshots,
-        baselineSnapshotId,
-        afterSnapshotId,
-        customAfterId
-      ),
-    [snapshots, baselineSnapshotId, afterSnapshotId, customAfterId]
-  );
+  } = useMemo(() => {
+    const resolved = resolveComparisonSnapshots(
+      snapshots,
+      baselineSnapshotId,
+      afterSnapshotId,
+      customAfterId
+    );
+    // Na aba PICKING > VISÃO GERAL, a foto operacional principal tem sempre como referência
+    // o arquivo de data mais recente disponível (quando o usuário não selecionou manualmente outra data).
+    if (moduleKind === 'picking' && !customAfterId && resolved.orderedSnapshots.length > 0) {
+      const latestSnap =
+        resolved.orderedSnapshots[resolved.orderedSnapshots.length - 1] ||
+        resolved.effectiveAfterSnap;
+      return {
+        ...resolved,
+        effectiveAfterSnap: latestSnap,
+      };
+    }
+    return resolved;
+  }, [snapshots, baselineSnapshotId, afterSnapshotId, customAfterId, moduleKind]);
 
   const cutoffDateKey = useMemo(
     () => getBaselineCutoffDateKey(baselineSnap),
@@ -354,16 +364,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     );
   }, [activeExtraction.records, compareScope, cutoffDateKey]);
 
-  const isPickingC1KardexEnabled =
-    moduleKind === 'picking' &&
-    criteria.positionMatchMode !== 'empty_col_c' &&
-    criteria.positionMatchMode !== 'all_positions';
+  const isPickingC1KardexEnabled = moduleKind === 'picking';
 
-  // Índice Histórico C1- (somente leitura para consulta no modal de PRAZOS do PICKING):
+  // Índice Histórico C1- (somente leitura para consulta nos cards de alerta e modal de PRAZOS do PICKING):
   // Varre TODOS os arquivos carregados no sistema (todos os snapshots de PICKING, todos os relatórios
   // de ESTOQUE GERAL e o índice C1- persistido no IndexedDB local), ordenados da data mais recente
   // para a mais antiga (ex: 08/12 -> 07/12 -> 06/12 -> 05/12... até o mais antigo).
-  // Mantém sempre a ocorrência de data mais recente em que cada ILPN/PLT esteve em "C1-".
+  // Armazena o histórico datado de cada ILPN/PLT em "C1-" para permitir corte exato pela data da Coluna S.
   const c1KardexData = useMemo(() => {
     interface C1PltOrigin {
       position: string;
@@ -385,8 +392,23 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       allowTransientFallback?: boolean;
     }
 
-    const byPlt = new Map<string, C1PltOrigin>();
-    const byIlpn = new Map<string, C1IlpnOrigin>();
+    const normalizeToIsoDate = (raw?: string): string => {
+      if (!raw) return '';
+      const trimmed = raw.trim();
+      const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+      const brMatch = trimmed.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})/);
+      if (brMatch) {
+        const dd = brMatch[1].padStart(2, '0');
+        const mm = brMatch[2].padStart(2, '0');
+        const yyyy = brMatch[3].length === 2 ? `20${brMatch[3]}` : brMatch[3];
+        return `${yyyy}-${mm}-${dd}`;
+      }
+      return '';
+    };
+
+    const byPlt = new Map<string, C1PltOrigin[]>();
+    const byIlpn = new Map<string, C1IlpnOrigin[]>();
     // Fallback somente leitura para exibir ILPNs caso o snapshot atual de PICKING tenha sido salvo antes da persistência de ILPNs
     const fallbackPltIlpnsByLocDate = new Map<string, Record<string, number>>();
     const fallbackPltIlpnsGlobal = new Map<string, Record<string, number>>();
@@ -396,6 +418,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       return {
         byPlt,
         byIlpn,
+        previousFileDateIso: '',
         fallbackPltIlpnsByLocDate,
         fallbackPltIlpnsGlobal,
         fallbackLocDateIlpns,
@@ -406,8 +429,9 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
     for (const report of generalStockFiles || []) {
       if (!report) continue;
-      const reportDateIso =
-        getGeneralStockReportDateKey(report) || getReportDefaultIsoDate(report) || report.detectedDate || '';
+      const reportDateIso = normalizeToIsoDate(
+        getGeneralStockReportDateKey(report) || getReportDefaultIsoDate(report) || report.detectedDate || ''
+      );
       const reportDateLabel = formatIsoDatePtBr(reportDateIso) || report.detectedDate || '—';
       const sheet =
         report.workbook?.sheets[report.selectedSheetIndex ?? 0] || report.workbook?.sheets[0];
@@ -425,7 +449,9 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
     for (const snap of snapshots || []) {
       if (!snap) continue;
-      const reportDateIso = getSnapshotReportDateKey(snap) || snap.extractedDate || '';
+      const reportDateIso = normalizeToIsoDate(
+        getSnapshotReportDateKey(snap) || snap.extractedDate || ''
+      );
       const reportDateLabel = formatIsoDatePtBr(reportDateIso) || snap.extractedDate || '—';
       const sheet =
         snap.workbook?.sheets[snap.selectedSheetIndex ?? 0] || snap.workbook?.sheets[0];
@@ -446,10 +472,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       const hasEntries =
         Object.keys(kRec.byPlt || {}).length > 0 || Object.keys(kRec.byIlpn || {}).length > 0;
       if (!hasEntries) continue;
+      const reportDateIso = normalizeToIsoDate(kRec.reportDateIso);
       sources.push({
-        reportDateIso: kRec.reportDateIso,
+        reportDateIso,
         reportDateLabel:
-          kRec.reportDateLabel || formatIsoDatePtBr(kRec.reportDateIso) || kRec.reportDateIso,
+          kRec.reportDateLabel || formatIsoDatePtBr(reportDateIso) || kRec.reportDateIso,
         uploadedAtIso: kRec.uploadedAtIso || '',
         preIndexed: { byPlt: kRec.byPlt || {}, byIlpn: kRec.byIlpn || {} },
         allowTransientFallback: false,
@@ -460,6 +487,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       return {
         byPlt,
         byIlpn,
+        previousFileDateIso: '',
         fallbackPltIlpnsByLocDate,
         fallbackPltIlpnsGlobal,
         fallbackLocDateIlpns,
@@ -473,6 +501,27 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
     });
 
+    // Data limite padrão caso a Coluna S esteja vazia ou sem data válida:
+    // utiliza a data do arquivo imediatamente anterior ao snapshot atual.
+    const uniqueReportDatesDesc: string[] = [];
+    const seenDates = new Set<string>();
+    for (const s of sources) {
+      if (s.reportDateIso && !seenDates.has(s.reportDateIso)) {
+        seenDates.add(s.reportDateIso);
+        uniqueReportDatesDesc.push(s.reportDateIso);
+      }
+    }
+    const activeSnapForDate =
+      effectiveAfterSnap || orderedSnapshots[orderedSnapshots.length - 1];
+    const activeReportDateIso = activeSnapForDate
+      ? normalizeToIsoDate(
+          getSnapshotReportDateKey(activeSnapForDate) || activeSnapForDate.extractedDate || ''
+        )
+      : '';
+    const previousFileDateIso = activeReportDateIso
+      ? uniqueReportDatesDesc.find((d) => d < activeReportDateIso) || activeReportDateIso
+      : uniqueReportDatesDesc[1] || uniqueReportDatesDesc[0] || '';
+
     const ingestPltC1 = (
       pltKeyUpper: string,
       position: string,
@@ -480,8 +529,14 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       reportDateLabel: string
     ) => {
       if (!pltKeyUpper || !position) return;
-      if (!byPlt.has(pltKeyUpper)) {
-        byPlt.set(pltKeyUpper, {
+      let list = byPlt.get(pltKeyUpper);
+      if (!list) {
+        list = [];
+        byPlt.set(pltKeyUpper, list);
+      }
+      const existingForDate = list.find((entry) => entry.reportDateIso === reportDateIso);
+      if (!existingForDate) {
+        list.push({
           position,
           reportDateIso,
           reportDateLabel,
@@ -497,16 +552,21 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       pltCode?: string
     ) => {
       if (!ilpnKeyUpper || !position) return;
-      const existing = byIlpn.get(ilpnKeyUpper);
-      if (!existing) {
-        byIlpn.set(ilpnKeyUpper, {
+      let list = byIlpn.get(ilpnKeyUpper);
+      if (!list) {
+        list = [];
+        byIlpn.set(ilpnKeyUpper, list);
+      }
+      const existingForDate = list.find((entry) => entry.reportDateIso === reportDateIso);
+      if (!existingForDate) {
+        list.push({
           position,
           reportDateIso,
           reportDateLabel,
           plt: pltCode || undefined,
         });
-      } else if (!existing.plt && pltCode && existing.reportDateIso === reportDateIso) {
-        existing.plt = pltCode;
+      } else if (!existingForDate.plt && pltCode) {
+        existingForDate.plt = pltCode;
       }
     };
 
@@ -519,19 +579,28 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       if (preIndexed) {
         if (preIndexed.byPlt) {
           for (const [pltKey, pos] of Object.entries(preIndexed.byPlt)) {
-            ingestPltC1(pltKey.toUpperCase(), pos, reportDateIso, reportDateLabel);
+            const cleanPlt = pltKey.trim().toUpperCase();
+            const cleanPos = (pos || '').trim();
+            if (cleanPlt && cleanPos) {
+              ingestPltC1(cleanPlt, cleanPos, reportDateIso, reportDateLabel);
+            }
           }
         }
         if (preIndexed.byIlpn) {
           for (const [ilpnKey, entry] of Object.entries(preIndexed.byIlpn)) {
             if (!entry || !entry.p) continue;
-            ingestIlpnC1(
-              ilpnKey.toUpperCase(),
-              entry.p,
-              reportDateIso,
-              reportDateLabel,
-              entry.plt
-            );
+            const cleanIlpn = ilpnKey.trim().toUpperCase();
+            const cleanPos = entry.p.trim();
+            const cleanPlt = entry.plt ? entry.plt.trim().toUpperCase() : undefined;
+            if (cleanIlpn && cleanPos) {
+              ingestIlpnC1(
+                cleanIlpn,
+                cleanPos,
+                reportDateIso,
+                reportDateLabel,
+                cleanPlt
+              );
+            }
           }
         }
       }
@@ -554,21 +623,23 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         if (isC1Position(rawPos)) {
           const pltCode = normalizePltCode(row[pltIdx]);
           const ilpnCode = normalizeIlpnCode(row[ilpnIdx]);
+          const cleanPlt = pltCode ? pltCode.trim().toUpperCase() : undefined;
+          const cleanIlpn = ilpnCode ? ilpnCode.trim().toUpperCase() : undefined;
 
-          if (pltCode) {
-            ingestPltC1(pltCode.toUpperCase(), rawPos, reportDateIso, reportDateLabel);
+          if (cleanPlt) {
+            ingestPltC1(cleanPlt, rawPos.trim(), reportDateIso, reportDateLabel);
           }
-          if (ilpnCode) {
+          if (cleanIlpn) {
             ingestIlpnC1(
-              ilpnCode.toUpperCase(),
-              rawPos,
+              cleanIlpn,
+              rawPos.trim(),
               reportDateIso,
               reportDateLabel,
-              pltCode ?? undefined
+              cleanPlt
             );
           }
 
-          // Continua ignorando a linha C1- para nunca afetar PICSHORT, SUBIDA ou RUA
+          // Continua ignorando a linha C1- para nunca afetar os saldos transitórios
           continue;
         }
 
@@ -579,12 +650,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           .trim();
         if (/^C[1-5]/.test(normUpper)) continue;
 
-        // Enriquecimento somente leitura de ILPNs a partir do relatório mais recente (nunca altera totais)
+        // Enriquecimento somente leitura de ILPNs para todas as posições transitórias (nunca altera totais)
         if (allowTransientFallback && !capturedLatestTransientFallback) {
           const classification = classifyTransientPosition(rawPos);
-          if (!classification || !['PICSHORT', 'SUBIDA', 'RUA'].includes(classification.family)) {
-            continue;
-          }
+          const fallbackLocCode = classification?.normalizedCode || normUpper;
+          if (!fallbackLocCode) continue;
 
           const qty = parseFlexibleNumber(row[11]?.raw ?? row[11]?.formatted ?? 0, true);
           if (qty < 0) continue;
@@ -598,7 +668,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           const parsedColS = parseFlexibleDate(row[18]);
           const dateKey = parsedColS.isCalendarDate ? parsedColS.key : reportDateIso;
 
-          const locDateKey = `${classification.normalizedCode}__${dateKey}`;
+          const locDateKey = `${fallbackLocCode}__${dateKey}`;
           let locDateEntry = fallbackLocDateIlpns.get(locDateKey);
           if (!locDateEntry) {
             locDateEntry = {};
@@ -614,7 +684,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
           if (pltCode) {
             const pltUpper = pltCode.toUpperCase();
-            const specificKey = `${classification.normalizedCode}__${dateKey}__${pltUpper}`;
+            const specificKey = `${fallbackLocCode}__${dateKey}__${pltUpper}`;
             let specMap = fallbackPltIlpnsByLocDate.get(specificKey);
             if (!specMap) {
               specMap = {};
@@ -640,11 +710,19 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     return {
       byPlt,
       byIlpn,
+      previousFileDateIso,
       fallbackPltIlpnsByLocDate,
       fallbackPltIlpnsGlobal,
       fallbackLocDateIlpns,
     };
-  }, [generalStockFiles, snapshots, c1KardexFiles, isPickingC1KardexEnabled]);
+  }, [
+    generalStockFiles,
+    snapshots,
+    c1KardexFiles,
+    isPickingC1KardexEnabled,
+    effectiveAfterSnap,
+    orderedSnapshots,
+  ]);
 
   const deadlineTiers = useMemo(() => {
     const refMs = Date.now();
@@ -662,6 +740,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       dateKey: string;
       dateLabel: string;
       dateSortValue: number;
+      isCalendarDate: boolean;
       quantity: number;
       plts: Record<string, number>;
       pltCount: number;
@@ -703,6 +782,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             dateKey: string;
             dateLabel: string;
             dateSortValue: number;
+            isCalendarDate: boolean;
             quantity: number;
             plts: Record<string, number>;
             pltIlpns: Record<string, Record<string, number>>;
@@ -752,6 +832,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           dateKey: rec.dateKey,
           dateLabel: rec.dateLabel,
           dateSortValue: rec.dateSortValue,
+          isCalendarDate: Boolean(rec.isCalendarDate),
           quantity: 0,
           plts: {},
           pltIlpns: {},
@@ -842,11 +923,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           }
 
           let rawDateIlpns = dl.ilpns;
-          if (
-            Object.keys(rawDateIlpns).length === 0 &&
-            isPickingC1KardexEnabled &&
-            dl.family === 'PICSHORT'
-          ) {
+          if (Object.keys(rawDateIlpns).length === 0 && isPickingC1KardexEnabled) {
             const fallbackMap = c1KardexData.fallbackLocDateIlpns.get(
               `${dl.normalizedCode}__${dl.dateKey}`
             );
@@ -871,6 +948,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             dateKey: dl.dateKey,
             dateLabel: dl.dateLabel,
             dateSortValue: dl.dateSortValue,
+            isCalendarDate: dl.isCalendarDate,
             quantity: dl.quantity,
             plts: sortedPlts,
             pltCount: sortedEntries.length,
@@ -1827,99 +1905,183 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       )}
 
       {/* Raw Excel Rows Audit Modal/Drawer */}
-      {auditLocation && (
-        <div
-          className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[2px]"
-          onClick={() => setAuditLocation(null)}
-        >
-          <div
-            className="flex h-full w-full max-w-2xl flex-col border-l border-white/10 bg-[#101217] text-slate-100 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-4 border-b border-white/10 px-6 py-4">
-              <div>
-                <p className="text-xs text-slate-400">
-                  Registros Originais · Grupo {auditLocation.family}
-                </p>
-                <h3 className="mt-0.5 flex items-center gap-2 font-mono text-lg font-semibold text-white">
-                  <span
-                    className="inline-block h-2.5 w-2.5 rounded-full"
-                    style={{ backgroundColor: auditLocation.color }}
-                  />
-                  {auditLocation.code}
-                </h3>
-              </div>
+      {auditLocation &&
+        (() => {
+          const NO_C1_HISTORY_LABEL = 'Sem histórico C1-';
+          const resolveAuditCutoffIso = (dateKey?: string, isCalendarDate?: boolean): string => {
+            if (isCalendarDate && dateKey) {
+              const isoMatch = dateKey.trim().match(/^(\d{4}-\d{2}-\d{2})/);
+              if (isoMatch) return isoMatch[1];
+            }
+            return c1KardexData.previousFileDateIso;
+          };
+          const findLatestAuditOrigin = <T extends { reportDateIso: string }>(
+            entries: T[] | undefined,
+            cutoffIso: string
+          ): T | undefined => {
+            if (!entries || entries.length === 0) return undefined;
+            if (!cutoffIso) return entries[0];
+            return entries.find(
+              (entry) => Boolean(entry.reportDateIso) && entry.reportDateIso <= cutoffIso
+            );
+          };
+          const resolveAuditRecordKardex = (rec: TransientRecord) => {
+            const cutoffIso = resolveAuditCutoffIso(rec.dateKey, rec.isCalendarDate);
+            const cleanIlpn = rec.ilpn ? rec.ilpn.trim().toUpperCase() : '';
+            const cleanPlt = rec.plt ? rec.plt.trim().toUpperCase() : '';
+            const ilpnHist = cleanIlpn
+              ? findLatestAuditOrigin(c1KardexData.byIlpn.get(cleanIlpn), cutoffIso)
+              : undefined;
+            const resolvedPlt = cleanPlt || ilpnHist?.plt || '';
+            const pltHist = resolvedPlt
+              ? findLatestAuditOrigin(c1KardexData.byPlt.get(resolvedPlt.trim().toUpperCase()), cutoffIso)
+              : undefined;
+            return {
+              ilpn: rec.ilpn?.trim() || '',
+              plt: resolvedPlt,
+              origin: ilpnHist || pltHist,
+            };
+          };
 
-              <div className="flex items-center gap-2.5">
-                <DateMultiPicker
-                  mode="single"
-                  align="right"
-                  allLabel={`Todas (${days.length})`}
-                  availableDays={days}
-                  selectedDateKeys={auditDateFilter === 'ALL' ? [] : [auditDateFilter]}
-                  onChange={(keys) => setAuditDateFilter(keys[0] || 'ALL')}
-                  accentHex={accentHex}
-                />
-                <button
-                  type="button"
-                  onClick={() => setAuditLocation(null)}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 text-slate-400 hover:bg-white/10 hover:text-white"
-                >
-                  <X className="h-4 w-4" />
-                </button>
+          return (
+            <div
+              className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[2px]"
+              onClick={() => setAuditLocation(null)}
+            >
+              <div
+                className={`flex h-full w-full flex-col border-l border-white/10 bg-[#101217] text-slate-100 shadow-2xl ${
+                  isPickingC1KardexEnabled ? 'max-w-4xl' : 'max-w-2xl'
+                }`}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between gap-4 border-b border-white/10 px-6 py-4">
+                  <div>
+                    <p className="text-xs text-slate-400">
+                      Registros Originais · Grupo {auditLocation.family}
+                    </p>
+                    <h3 className="mt-0.5 flex items-center gap-2 font-mono text-lg font-semibold text-white">
+                      <span
+                        className="inline-block h-2.5 w-2.5 rounded-full"
+                        style={{ backgroundColor: auditLocation.color }}
+                      />
+                      {auditLocation.code}
+                    </h3>
+                  </div>
+
+                  <div className="flex items-center gap-2.5">
+                    <DateMultiPicker
+                      mode="single"
+                      align="right"
+                      allLabel={`Todas (${days.length})`}
+                      availableDays={days}
+                      selectedDateKeys={auditDateFilter === 'ALL' ? [] : [auditDateFilter]}
+                      onChange={(keys) => setAuditDateFilter(keys[0] || 'ALL')}
+                      accentHex={accentHex}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setAuditLocation(null)}
+                      className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 text-slate-400 hover:bg-white/10 hover:text-white"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-auto p-6">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-white/10 text-slate-400">
+                        <th className="py-2 pr-3 font-medium">Linha</th>
+                        <th className="py-2 px-3 font-medium">Posição</th>
+                        {isPickingC1KardexEnabled && (
+                          <>
+                            <th className="py-2 px-3 font-medium">ILPN</th>
+                            <th className="py-2 px-3 font-medium">PLT</th>
+                            <th className="py-2 px-3 font-medium">Origem C1-</th>
+                          </>
+                        )}
+                        <th className="py-2 px-3 font-medium">Dia</th>
+                        <th className="py-2 px-3 text-right font-medium">Qtd</th>
+                        {!isPickingC1KardexEnabled &&
+                          columns.slice(0, 3).map((col) => (
+                            <th key={col.letter} className="py-2 pl-3 font-medium">
+                              {col.header || col.letter}
+                            </th>
+                          ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/[0.06]">
+                      {filteredAuditRecords.slice(0, 300).map((rec, idx) => {
+                        const kardex = isPickingC1KardexEnabled
+                          ? resolveAuditRecordKardex(rec)
+                          : null;
+                        return (
+                          <tr key={`${rec.rowNumber}-${idx}`} className="hover:bg-white/[0.04]">
+                            <td className="py-2 pr-3 font-mono text-slate-500 tabular-nums">
+                              #{rec.rowNumber}
+                            </td>
+                            <td className="py-2 px-3 font-mono font-medium text-white">
+                              {rec.rawPosition}
+                            </td>
+                            {isPickingC1KardexEnabled && kardex && (
+                              <>
+                                <td className="py-2 px-3 font-mono text-sky-200">
+                                  {kardex.ilpn || <span className="text-slate-500">—</span>}
+                                </td>
+                                <td className="py-2 px-3 font-mono text-cyan-200">
+                                  {kardex.plt || <span className="text-slate-500">—</span>}
+                                </td>
+                                <td className="py-2 px-3 font-mono text-[11px]">
+                                  {kardex.origin ? (
+                                    <span className="inline-flex flex-wrap items-center gap-1.5">
+                                      <span className="font-medium text-emerald-300">
+                                        {kardex.origin.position}
+                                      </span>
+                                      {kardex.origin.reportDateLabel &&
+                                        kardex.origin.reportDateLabel !== '—' && (
+                                          <span className="rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200/90 tabular-nums">
+                                            {kardex.origin.reportDateLabel}
+                                          </span>
+                                        )}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500 italic">
+                                      {NO_C1_HISTORY_LABEL}
+                                    </span>
+                                  )}
+                                </td>
+                              </>
+                            )}
+                            <td className="py-2 px-3 font-mono text-slate-300">{rec.dateLabel}</td>
+                            <td className="py-2 px-3 text-right font-mono font-semibold text-white tabular-nums">
+                              {formatPtBrNumber(rec.quantity)}
+                            </td>
+                            {!isPickingC1KardexEnabled &&
+                              columns.slice(0, 3).map((col) => (
+                                <td
+                                  key={col.letter}
+                                  className="max-w-[140px] truncate py-2 pl-3 text-slate-400"
+                                  title={rec.rawRow[col.index]?.formatted || ''}
+                                >
+                                  {rec.rawRow[col.index]?.formatted || '—'}
+                                </td>
+                              ))}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                  {filteredAuditRecords.length > 300 && (
+                    <p className="mt-4 text-center font-mono text-xs text-slate-500">
+                      Exibindo as primeiras 300 linhas de {formatPtBrNumber(filteredAuditRecords.length)}. Filtre por uma data acima para refinar.
+                    </p>
+                  )}
+                </div>
               </div>
             </div>
-
-            <div className="flex-1 overflow-auto p-6">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-white/10 text-slate-400">
-                    <th className="py-2 pr-3 font-medium">Linha</th>
-                    <th className="py-2 px-3 font-medium">Posição</th>
-                    <th className="py-2 px-3 font-medium">Dia</th>
-                    <th className="py-2 px-3 text-right font-medium">Qtd</th>
-                    {columns.slice(0, 3).map((col) => (
-                      <th key={col.letter} className="py-2 pl-3 font-medium">
-                        {col.header || col.letter}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-white/[0.06]">
-                  {filteredAuditRecords.slice(0, 300).map((rec, idx) => (
-                    <tr key={`${rec.rowNumber}-${idx}`} className="hover:bg-white/[0.04]">
-                      <td className="py-2 pr-3 font-mono text-slate-500 tabular-nums">
-                        #{rec.rowNumber}
-                      </td>
-                      <td className="py-2 px-3 font-mono font-medium text-white">
-                        {rec.rawPosition}
-                      </td>
-                      <td className="py-2 px-3 font-mono text-slate-300">{rec.dateLabel}</td>
-                      <td className="py-2 px-3 text-right font-mono font-semibold text-white tabular-nums">
-                        {formatPtBrNumber(rec.quantity)}
-                      </td>
-                      {columns.slice(0, 3).map((col) => (
-                        <td
-                          key={col.letter}
-                          className="max-w-[140px] truncate py-2 pl-3 text-slate-400"
-                          title={rec.rawRow[col.index]?.formatted || ''}
-                        >
-                          {rec.rawRow[col.index]?.formatted || '—'}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {filteredAuditRecords.length > 300 && (
-                <p className="mt-4 text-center font-mono text-xs text-slate-500">
-                  Exibindo as primeiras 300 linhas de {formatPtBrNumber(filteredAuditRecords.length)}. Filtre por uma data acima para refinar.
-                </p>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+          );
+        })()}
       {/* Full-Screen Breakdown Modal when Clicking Any Alert Tier */}
       {modalTierKey &&
         typeof document !== 'undefined' &&
@@ -1942,25 +2104,64 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           const tierRecords = tierStats.recordsList;
           const NO_C1_HISTORY_LABEL = 'Sem histórico C1-';
 
+          const resolveCutoffIso = (dateKey?: string, isCalendarDate?: boolean): string => {
+            if (isCalendarDate && dateKey) {
+              const isoMatch = dateKey.trim().match(/^(\d{4}-\d{2}-\d{2})/);
+              if (isoMatch) return isoMatch[1];
+            }
+            return c1KardexData.previousFileDateIso;
+          };
+
+          const findLatestOriginUpToCutoff = <T extends { reportDateIso: string }>(
+            entries: T[] | undefined,
+            cutoffIso: string
+          ): T | undefined => {
+            if (!entries || entries.length === 0) return undefined;
+            if (!cutoffIso) return entries[0];
+            return entries.find(
+              (entry) => Boolean(entry.reportDateIso) && entry.reportDateIso <= cutoffIso
+            );
+          };
+
           const resolvePltOrigin = (
             pltCode: string,
-            childIlpns?: Record<string, number>
+            childIlpns?: Record<string, number>,
+            cutoffIso?: string
           ): { position: string; reportDateLabel: string } | undefined => {
             if (!isPickingC1KardexEnabled) return undefined;
-            const direct = c1KardexData.byPlt.get(pltCode.toUpperCase());
+            const effectiveCutoff = cutoffIso ?? c1KardexData.previousFileDateIso;
+            const cleanPlt = pltCode.trim().toUpperCase();
+            const direct = cleanPlt
+              ? findLatestOriginUpToCutoff(c1KardexData.byPlt.get(cleanPlt), effectiveCutoff)
+              : undefined;
             if (direct) return direct;
             if (childIlpns) {
+              let bestViaIlpn:
+                | { position: string; reportDateIso: string; reportDateLabel: string }
+                | undefined;
               for (const ilpnCode of Object.keys(childIlpns)) {
-                const viaIlpn = c1KardexData.byIlpn.get(ilpnCode.toUpperCase());
-                if (viaIlpn) return viaIlpn;
+                const cleanIlpn = ilpnCode.trim().toUpperCase();
+                if (!cleanIlpn) continue;
+                const viaIlpn = findLatestOriginUpToCutoff(
+                  c1KardexData.byIlpn.get(cleanIlpn),
+                  effectiveCutoff
+                );
+                if (
+                  viaIlpn &&
+                  (!bestViaIlpn || viaIlpn.reportDateIso > bestViaIlpn.reportDateIso)
+                ) {
+                  bestViaIlpn = viaIlpn;
+                }
               }
+              if (bestViaIlpn) return bestViaIlpn;
             }
             return undefined;
           };
 
           const resolveIlpnKardex = (
             ilpnCode: string,
-            knownPlt?: string
+            knownPlt?: string,
+            cutoffIso?: string
           ): {
             plt: string;
             origin?: { position: string; reportDateLabel: string };
@@ -1968,11 +2169,20 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             if (!isPickingC1KardexEnabled) {
               return { plt: knownPlt || '' };
             }
-            const ilpnHist = c1KardexData.byIlpn.get(ilpnCode.toUpperCase());
-            const resolvedPlt = knownPlt || ilpnHist?.plt || '';
+            const effectiveCutoff = cutoffIso ?? c1KardexData.previousFileDateIso;
+            const cleanIlpn = ilpnCode.trim().toUpperCase();
+            const ilpnHist = cleanIlpn
+              ? findLatestOriginUpToCutoff(c1KardexData.byIlpn.get(cleanIlpn), effectiveCutoff)
+              : undefined;
+            const resolvedPlt = (knownPlt ? knownPlt.trim().toUpperCase() : '') || ilpnHist?.plt || '';
             const origin =
               ilpnHist ||
-              (resolvedPlt ? c1KardexData.byPlt.get(resolvedPlt.toUpperCase()) : undefined);
+              (resolvedPlt
+                ? findLatestOriginUpToCutoff(
+                    c1KardexData.byPlt.get(resolvedPlt.trim().toUpperCase()),
+                    effectiveCutoff
+                  )
+                : undefined);
             return { plt: resolvedPlt, origin };
           };
 
@@ -2013,19 +2223,20 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             ) {
               return true;
             }
+            const recCutoffIso = resolveCutoffIso(rec.dateKey, rec.isCalendarDate);
             if (
               Object.keys(rec.plts).some((pltCode) => {
                 if (pltCode.toLowerCase().includes(q)) return true;
                 const childIlpns = rec.pltIlpns[pltCode];
                 if (isPickingC1KardexEnabled) {
-                  const pltOrigin = resolvePltOrigin(pltCode, childIlpns);
+                  const pltOrigin = resolvePltOrigin(pltCode, childIlpns, recCutoffIso);
                   if (formatC1OriginText(pltOrigin).toLowerCase().includes(q)) return true;
                 }
                 if (childIlpns) {
                   return Object.keys(childIlpns).some((ilpnCode) => {
                     if (ilpnCode.toLowerCase().includes(q)) return true;
                     if (isPickingC1KardexEnabled) {
-                      const ilpnRes = resolveIlpnKardex(ilpnCode, pltCode);
+                      const ilpnRes = resolveIlpnKardex(ilpnCode, pltCode, recCutoffIso);
                       if (formatC1OriginText(ilpnRes.origin).toLowerCase().includes(q)) return true;
                     }
                     return false;
@@ -2038,7 +2249,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             }
             return Object.entries(rec.ilpns).some(([ilpnCode, info]) => {
               if (ilpnCode.toLowerCase().includes(q)) return true;
-              const resolved = resolveIlpnKardex(ilpnCode, info.plt);
+              const resolved = resolveIlpnKardex(ilpnCode, info.plt, recCutoffIso);
               if (resolved.plt && resolved.plt.toLowerCase().includes(q)) return true;
               if (
                 isPickingC1KardexEnabled &&
@@ -2163,18 +2374,22 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                           tierRecords
                             .filter((r) => r.normalizedCode === grp.code)
                             .forEach((rec) => {
+                              const recCutoffIso = resolveCutoffIso(
+                                rec.dateKey,
+                                rec.isCalendarDate
+                              );
                               const pltEntries = Object.entries(rec.plts);
                               const ilpnEntries = Object.entries(rec.ilpns);
-                              const isPicshortIlpnMode =
+                              const isDirectIlpnMode =
                                 isPickingC1KardexEnabled &&
-                                rec.family === 'PICSHORT' &&
-                                ilpnEntries.length > 0;
+                                ilpnEntries.length > 0 &&
+                                (rec.family === 'PICSHORT' || pltEntries.length === 0);
 
                               exportRows.push(
                                 buildRow({
                                   pos: `#${rec.rowNumber} ${rec.rawPosition}`,
                                   ilpn:
-                                    isPicshortIlpnMode
+                                    isDirectIlpnMode
                                       ? `${ilpnEntries.length} ${ilpnEntries.length === 1 ? 'ILPN' : 'ILPNs'}`
                                       : '—',
                                   plt:
@@ -2189,9 +2404,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                 })
                               );
 
-                              if (isPicshortIlpnMode) {
+                              if (isDirectIlpnMode) {
                                 ilpnEntries.forEach(([ilpnCode, info]) => {
-                                  const resolved = resolveIlpnKardex(ilpnCode, info.plt);
+                                  const resolved = resolveIlpnKardex(
+                                    ilpnCode,
+                                    info.plt,
+                                    recCutoffIso
+                                  );
                                   exportRows.push(
                                     buildRow({
                                       pos: `↳ ${ilpnCode}`,
@@ -2209,7 +2428,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                 pltEntries.forEach(([pltCode, pltQty]) => {
                                   const childIlpnMap = rec.pltIlpns[pltCode] || {};
                                   const childIlpnEntries = Object.entries(childIlpnMap);
-                                  const pltOrigin = resolvePltOrigin(pltCode, childIlpnMap);
+                                  const pltOrigin = resolvePltOrigin(
+                                    pltCode,
+                                    childIlpnMap,
+                                    recCutoffIso
+                                  );
 
                                   exportRows.push(
                                     buildRow({
@@ -2229,13 +2452,19 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
                                   if (isPickingC1KardexEnabled && childIlpnEntries.length > 0) {
                                     childIlpnEntries.forEach(([ilpnCode, ilpnQty]) => {
-                                      const ilpnResolved = resolveIlpnKardex(ilpnCode, pltCode);
+                                      const ilpnResolved = resolveIlpnKardex(
+                                        ilpnCode,
+                                        pltCode,
+                                        recCutoffIso
+                                      );
                                       exportRows.push(
                                         buildRow({
                                           pos: `    ↳ ${ilpnCode}`,
                                           ilpn: ilpnCode,
                                           plt: pltCode,
-                                          originC1: formatC1OriginText(ilpnResolved.origin || pltOrigin),
+                                          originC1: formatC1OriginText(
+                                            ilpnResolved.origin || pltOrigin
+                                          ),
                                           loc: rec.normalizedCode,
                                           date: rec.dateLabel,
                                           qty: ilpnQty,
@@ -2245,6 +2474,31 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                     });
                                   }
                                 });
+
+                                if (isPickingC1KardexEnabled) {
+                                  const orphanIlpnEntries = ilpnEntries.filter(
+                                    ([, info]) => !info.plt
+                                  );
+                                  orphanIlpnEntries.forEach(([ilpnCode, info]) => {
+                                    const resolved = resolveIlpnKardex(
+                                      ilpnCode,
+                                      info.plt,
+                                      recCutoffIso
+                                    );
+                                    exportRows.push(
+                                      buildRow({
+                                        pos: `↳ ${ilpnCode}`,
+                                        ilpn: ilpnCode,
+                                        plt: resolved.plt || '—',
+                                        originC1: formatC1OriginText(resolved.origin),
+                                        loc: rec.normalizedCode,
+                                        date: rec.dateLabel,
+                                        qty: info.qty,
+                                        share: '',
+                                      })
+                                    );
+                                  });
+                                }
                               }
                             });
                         });
@@ -2446,18 +2700,20 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                       style={{ backgroundColor: grp.color }}
                                     />
                                     <span>{grp.code}</span>
-                                    <span className="text-xs text-slate-400 font-normal">
+                                      <span className="text-xs text-slate-400 font-normal">
                                       ({locRecords.length} {locRecords.length === 1 ? 'data' : 'datas'}
                                       {groupPltCount > 0
                                         ? ` · ${groupPltCount} ${groupPltCount === 1 ? 'PLT' : 'PLTs'}`
-                                        : isPickingC1KardexEnabled && grp.family === 'PICSHORT' && groupIlpnCount > 0
+                                        : isPickingC1KardexEnabled && groupIlpnCount > 0
                                           ? ` · ${groupIlpnCount} ${groupIlpnCount === 1 ? 'ILPN' : 'ILPNs'}`
                                           : ''})
                                     </span>
                                   </span>
                                 </td>
                                 <td className="py-3 px-4 text-slate-400">
-                                  {isPickingC1KardexEnabled && grp.family === 'PICSHORT' && groupIlpnCount > 0 ? (
+                                  {isPickingC1KardexEnabled &&
+                                  groupIlpnCount > 0 &&
+                                  (grp.family === 'PICSHORT' || groupPltCount === 0) ? (
                                     <span className="inline-flex items-center rounded border border-cyan-500/25 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-cyan-200 tabular-nums">
                                       {groupIlpnCount} {groupIlpnCount === 1 ? 'ILPN' : 'ILPNs'}
                                     </span>
@@ -2487,37 +2743,51 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                 </td>
                               </tr>
                               {childRecords.map((rec, rIdx) => {
+                                const recCutoffIso = resolveCutoffIso(
+                                  rec.dateKey,
+                                  rec.isCalendarDate
+                                );
                                 const allPltEntries = Object.entries(rec.plts);
                                 const allIlpnEntries = Object.entries(rec.ilpns);
-                                const isPicshortIlpnMode =
+                                const isDirectIlpnMode =
                                   isPickingC1KardexEnabled &&
-                                  rec.family === 'PICSHORT' &&
-                                  allIlpnEntries.length > 0;
+                                  allIlpnEntries.length > 0 &&
+                                  (rec.family === 'PICSHORT' || allPltEntries.length === 0);
                                 const dateRowMatchesDirectly =
                                   !q ||
                                   rec.rawPosition.toLowerCase().includes(q) ||
                                   rec.normalizedCode.toLowerCase().includes(q) ||
                                   rec.dateLabel.toLowerCase().includes(q);
 
-                                const visibleIlpnEntries = isPicshortIlpnMode
+                                const visibleIlpnEntries = isDirectIlpnMode
                                   ? dateRowMatchesDirectly
                                     ? allIlpnEntries
                                     : allIlpnEntries.filter(([ilpnCode, info]) => {
                                         if (ilpnCode.toLowerCase().includes(q)) return true;
-                                        const res = resolveIlpnKardex(ilpnCode, info.plt);
+                                        const res = resolveIlpnKardex(
+                                          ilpnCode,
+                                          info.plt,
+                                          recCutoffIso
+                                        );
                                         if (res.plt && res.plt.toLowerCase().includes(q)) return true;
-                                        return formatC1OriginText(res.origin).toLowerCase().includes(q);
+                                        return formatC1OriginText(res.origin)
+                                          .toLowerCase()
+                                          .includes(q);
                                       })
                                   : [];
 
-                                const visiblePltEntries = !isPicshortIlpnMode
+                                const visiblePltEntries = !isDirectIlpnMode
                                   ? dateRowMatchesDirectly
                                     ? allPltEntries
                                     : allPltEntries.filter(([pltCode]) => {
                                         if (pltCode.toLowerCase().includes(q)) return true;
                                         const childIlpns = rec.pltIlpns[pltCode];
                                         if (isPickingC1KardexEnabled) {
-                                          const pltOrigin = resolvePltOrigin(pltCode, childIlpns);
+                                          const pltOrigin = resolvePltOrigin(
+                                            pltCode,
+                                            childIlpns,
+                                            recCutoffIso
+                                          );
                                           if (formatC1OriginText(pltOrigin).toLowerCase().includes(q)) {
                                             return true;
                                           }
@@ -2526,7 +2796,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                           return Object.keys(childIlpns).some((ilpnCode) => {
                                             if (ilpnCode.toLowerCase().includes(q)) return true;
                                             if (isPickingC1KardexEnabled) {
-                                              const ilpnRes = resolveIlpnKardex(ilpnCode, pltCode);
+                                              const ilpnRes = resolveIlpnKardex(
+                                                ilpnCode,
+                                                pltCode,
+                                                recCutoffIso
+                                              );
                                               if (
                                                 formatC1OriginText(ilpnRes.origin)
                                                   .toLowerCase()
@@ -2542,6 +2816,27 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                       })
                                   : [];
 
+                                const visibleOrphanIlpnEntries =
+                                  !isDirectIlpnMode && isPickingC1KardexEnabled
+                                    ? allIlpnEntries
+                                        .filter(([, info]) => !info.plt)
+                                        .filter(([ilpnCode, info]) => {
+                                          if (dateRowMatchesDirectly) return true;
+                                          if (ilpnCode.toLowerCase().includes(q)) return true;
+                                          const res = resolveIlpnKardex(
+                                            ilpnCode,
+                                            info.plt,
+                                            recCutoffIso
+                                          );
+                                          if (res.plt && res.plt.toLowerCase().includes(q)) {
+                                            return true;
+                                          }
+                                          return formatC1OriginText(res.origin)
+                                            .toLowerCase()
+                                            .includes(q);
+                                        })
+                                    : [];
+
                                 const totalPltsForDate = allPltEntries.length;
                                 const totalIlpnsForDate = allIlpnEntries.length;
 
@@ -2556,14 +2851,14 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                             {totalPltsForDate} {totalPltsForDate === 1 ? 'PLT' : 'PLTs'}
                                           </span>
                                         )}
-                                        {isPicshortIlpnMode && (
+                                        {isDirectIlpnMode && (
                                           <span className="ml-2 inline-flex items-center rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-sky-300 tabular-nums">
                                             {totalIlpnsForDate} {totalIlpnsForDate === 1 ? 'ILPN' : 'ILPNs'}
                                           </span>
                                         )}
                                       </td>
                                       <td className="py-2.5 px-4 font-mono">
-                                        {isPicshortIlpnMode ? (
+                                        {isDirectIlpnMode ? (
                                           <span className="inline-flex items-center rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-300 tabular-nums">
                                             {totalIlpnsForDate} {totalIlpnsForDate === 1 ? 'ILPN' : 'ILPNs'}
                                           </span>
@@ -2594,10 +2889,14 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                       </td>
                                     </tr>
 
-                                    {/* PICSHORT: lista ILPNs abaixo da data com PLT e Origem C1- preenchidos via Kardex */}
-                                    {isPicshortIlpnMode &&
+                                    {/* PICSHORT e posições transitórias sem PLT: lista ILPNs abaixo da data com PLT e Origem C1- (corte pela Coluna S) */}
+                                    {isDirectIlpnMode &&
                                       visibleIlpnEntries.map(([ilpnCode, info], iIdx) => {
-                                        const resolved = resolveIlpnKardex(ilpnCode, info.plt);
+                                        const resolved = resolveIlpnKardex(
+                                          ilpnCode,
+                                          info.plt,
+                                          recCutoffIso
+                                        );
                                         return (
                                           <tr
                                             key={`${rec.rowNumber}-${rec.normalizedCode}-${rec.dateKey}-ilpn-${ilpnCode}-${iIdx}`}
@@ -2634,13 +2933,17 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                         );
                                       })}
 
-                                    {/* SUBIDA / RUA (e demais locais): lista todos os PLTs com Origem C1- e expansão de ILPNs */}
-                                    {!isPicshortIlpnMode &&
+                                    {/* SUBIDA / RUA e demais posições transitórias com PLT: lista todos os PLTs com Origem C1- (corte pela Coluna S) e expansão de ILPNs */}
+                                    {!isDirectIlpnMode &&
                                       visiblePltEntries.map(([pltCode, pltQty], cIdx) => {
                                         const pltRowKey = `${rec.normalizedCode}__${rec.dateKey}__${pltCode}`;
                                         const childIlpnMap = rec.pltIlpns[pltCode] || {};
                                         const allChildIlpns = Object.entries(childIlpnMap);
-                                        const pltOrigin = resolvePltOrigin(pltCode, childIlpnMap);
+                                        const pltOrigin = resolvePltOrigin(
+                                          pltCode,
+                                          childIlpnMap,
+                                          recCutoffIso
+                                        );
                                         const hasChildIlpns =
                                           isPickingC1KardexEnabled && allChildIlpns.length > 0;
 
@@ -2663,7 +2966,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                             ? allChildIlpns
                                             : allChildIlpns.filter(([ilpnCode]) => {
                                                 if (ilpnCode.toLowerCase().includes(q)) return true;
-                                                const ilpnRes = resolveIlpnKardex(ilpnCode, pltCode);
+                                                const ilpnRes = resolveIlpnKardex(
+                                                  ilpnCode,
+                                                  pltCode,
+                                                  recCutoffIso
+                                                );
                                                 return formatC1OriginText(ilpnRes.origin)
                                                   .toLowerCase()
                                                   .includes(q);
@@ -2747,7 +3054,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
                                             {isExpanded &&
                                               visibleChildIlpns.map(([ilpnCode, ilpnQty], ciIdx) => {
-                                                const ilpnRes = resolveIlpnKardex(ilpnCode, pltCode);
+                                                const ilpnRes = resolveIlpnKardex(
+                                                  ilpnCode,
+                                                  pltCode,
+                                                  recCutoffIso
+                                                );
                                                 return (
                                                   <tr
                                                     key={`${pltRowKey}-ilpn-${ilpnCode}-${ciIdx}`}
@@ -2783,6 +3094,49 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                                 );
                                               })}
                                           </React.Fragment>
+                                        );
+                                      })}
+
+                                    {!isDirectIlpnMode &&
+                                      visibleOrphanIlpnEntries.map(([ilpnCode, info], oIdx) => {
+                                        const resolved = resolveIlpnKardex(
+                                          ilpnCode,
+                                          info.plt,
+                                          recCutoffIso
+                                        );
+                                        return (
+                                          <tr
+                                            key={`${rec.rowNumber}-${rec.normalizedCode}-${rec.dateKey}-orphan-ilpn-${ilpnCode}-${oIdx}`}
+                                            className="hover:bg-white/[0.04] transition-colors bg-white/[0.01]"
+                                          >
+                                            <td className="py-2 px-4 pl-12 font-mono text-slate-400">
+                                              <span className="text-slate-600 mr-1.5">↳</span> {ilpnCode}
+                                            </td>
+                                            <td className="py-2 px-4 font-mono font-medium text-sky-200">
+                                              {ilpnCode}
+                                            </td>
+                                            <td className="py-2 px-4 font-mono text-slate-200">
+                                              {resolved.plt ? (
+                                                <span className="font-medium text-cyan-200">
+                                                  {resolved.plt}
+                                                </span>
+                                              ) : (
+                                                <span className="text-slate-500">—</span>
+                                              )}
+                                            </td>
+                                            <td className="py-2 px-4 font-mono text-xs">
+                                              {renderC1OriginCell(resolved.origin)}
+                                            </td>
+                                            <td className="py-2 px-4 font-mono text-slate-400">
+                                              {rec.normalizedCode}
+                                            </td>
+                                            <td className="py-2 px-4 font-mono text-slate-400">
+                                              {rec.dateLabel}
+                                            </td>
+                                            <td className="py-2 px-4 text-right font-mono text-slate-200 tabular-nums">
+                                              {formatPtBrNumber(info.qty)}
+                                            </td>
+                                          </tr>
                                         );
                                       })}
                                   </React.Fragment>

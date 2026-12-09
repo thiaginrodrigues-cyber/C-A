@@ -693,15 +693,15 @@ function AppContent() {
   const [isRefreshingShared, setIsRefreshingShared] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [activeSnapshotId, setActiveSnapshotId] = useState<string>(() => {
-    const list = initialCache.picking?.snapshots || [];
+    const list = sortSnapshotsChronologically(initialCache.picking?.snapshots || []);
     return list[list.length - 1]?.id || '';
   });
   const [beforeSnapshotId, setBeforeSnapshotId] = useState<string>(() => {
-    const list = initialCache.picking?.snapshots || [];
+    const list = sortSnapshotsChronologically(initialCache.picking?.snapshots || []);
     return (findBaselineSnapshot(list) || list[0])?.id || '';
   });
   const [afterSnapshotId, setAfterSnapshotId] = useState<string>(() => {
-    const list = initialCache.picking?.snapshots || [];
+    const list = sortSnapshotsChronologically(initialCache.picking?.snapshots || []);
     return list[list.length - 1]?.id || '';
   });
   const lastAutoSyncKeyRef = useRef<string>('');
@@ -1002,6 +1002,51 @@ function AppContent() {
             setGeneralStockFiles(reprocessed);
             const latest = reprocessed[reprocessed.length - 1];
             if (latest) setActiveGeneralStockId(latest.id);
+
+            const pulledKardex: C1KardexFileRecord[] = [];
+            for (const gr of reprocessed) {
+              if (!gr || isDemoId(gr.id)) continue;
+              const sh = gr.workbook?.sheets[gr.selectedSheetIndex ?? 0] || gr.workbook?.sheets[0];
+              const c1Idx = gr.c1HistoryIndex || extractC1HistoryIndexFromSheet(sh);
+              if (
+                c1Idx &&
+                (Object.keys(c1Idx.byPlt).length > 0 || Object.keys(c1Idx.byIlpn).length > 0)
+              ) {
+                const reportDateIso = getGeneralStockReportDateKey(gr);
+                pulledKardex.push({
+                  id: `estoque_geral__${reportDateIso}`,
+                  source: 'estoque_geral',
+                  reportDateIso,
+                  reportDateLabel: formatIsoDatePtBr(reportDateIso) || reportDateIso,
+                  fileName: gr.workbook?.fileName || gr.label || `estoque_geral__${reportDateIso}`,
+                  uploadedAtIso: gr.uploadedAtIso || new Date().toISOString(),
+                  byPlt: c1Idx.byPlt,
+                  byIlpn: c1Idx.byIlpn,
+                });
+              }
+            }
+            if (pulledKardex.length > 0) {
+              setC1KardexFiles((prev) => {
+                const kMap = new Map(prev.map((x) => [x.id, x]));
+                for (const rec of pulledKardex) {
+                  const prevRec = kMap.get(rec.id);
+                  const prevCount = prevRec
+                    ? Object.keys(prevRec.byPlt || {}).length + Object.keys(prevRec.byIlpn || {}).length
+                    : 0;
+                  const nextCount =
+                    Object.keys(rec.byPlt || {}).length + Object.keys(rec.byIlpn || {}).length;
+                  if (nextCount > prevCount) {
+                    kMap.set(rec.id, rec);
+                    if (!isSharedLinkMode) void saveC1KardexFile(rec);
+                  }
+                }
+                return Array.from(kMap.values()).sort((a, b) => {
+                  const d = b.reportDateIso.localeCompare(a.reportDateIso);
+                  if (d !== 0) return d;
+                  return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
+                });
+              });
+            }
           }
         } catch (e) {
           console.warn('Erro ao auto-puxar estoque geral:', e);
@@ -1014,7 +1059,7 @@ function AppContent() {
     cloudResult: Awaited<ReturnType<typeof loadCloudPanelSnapshots>> | null
   ) => {
     const syncedHashes = new Map<string, string>();
-    const list = cloudResult?.snapshots || [];
+    const list = deduplicateSnapshotsByReportDate(cloudResult?.snapshots || []);
     for (const cs of list) {
       syncedHashes.set(sanitizeFirestoreId(cs.id), computePickingSnapshotHash(cs));
     }
@@ -1028,9 +1073,10 @@ function AppContent() {
       const latest = list[list.length - 1];
       const baseline = findBaselineSnapshot(list) || list[0];
       if (latest && baseline) {
-        setActiveSnapshotId((prev) => (list.some((s) => s.id === prev) ? prev : latest.id));
-        setBeforeSnapshotId((prev) => (list.some((s) => s.id === prev) ? prev : baseline.id));
-        setAfterSnapshotId((prev) => (list.some((s) => s.id === prev) ? prev : latest.id));
+        // Referência principal sempre ancorada no arquivo de data mais recente disponível
+        setActiveSnapshotId(latest.id);
+        setBeforeSnapshotId(baseline.id);
+        setAfterSnapshotId(latest.id);
       }
     } else {
       setActiveSnapshotId('');
@@ -1287,7 +1333,7 @@ function AppContent() {
 
       if (cancelled) return;
 
-      // Monta e sincroniza no IndexedDB local o índice C1- de todos os arquivos já carregados localmente
+      // Monta e reconstrói automaticamente no IndexedDB local o índice C1- de todos os arquivos já carregados
       if (!isSharedLinkMode) {
         const kardexById = new Map<string, C1KardexFileRecord>();
         for (const kRec of localC1KardexLoaded) {
@@ -1304,11 +1350,18 @@ function AppContent() {
           const existingCount = existing
             ? Object.keys(existing.byPlt || {}).length + Object.keys(existing.byIlpn || {}).length
             : 0;
-          if (existingCount > 0) continue;
 
           const sh = gr.workbook?.sheets[gr.selectedSheetIndex ?? 0] || gr.workbook?.sheets[0];
-          const c1Idx = gr.c1HistoryIndex || extractC1HistoryIndexFromSheet(sh);
-          if (c1Idx && (Object.keys(c1Idx.byPlt).length > 0 || Object.keys(c1Idx.byIlpn).length > 0)) {
+          const extractedFromSheet =
+            sh && ((sh.rows && sh.rows.length > 0) || sh.c1HistoryIndex)
+              ? extractC1HistoryIndexFromSheet(sh)
+              : undefined;
+          const c1Idx = extractedFromSheet || gr.c1HistoryIndex;
+          const nextCount = c1Idx
+            ? Object.keys(c1Idx.byPlt).length + Object.keys(c1Idx.byIlpn).length
+            : 0;
+
+          if (c1Idx && nextCount > existingCount) {
             const kRec: C1KardexFileRecord = {
               id: kId,
               source: 'estoque_geral',
@@ -1332,11 +1385,18 @@ function AppContent() {
           const existingCount = existing
             ? Object.keys(existing.byPlt || {}).length + Object.keys(existing.byIlpn || {}).length
             : 0;
-          if (existingCount > 0) continue;
 
           const sh = ps.workbook?.sheets[ps.selectedSheetIndex ?? 0] || ps.workbook?.sheets[0];
-          const c1Idx = ps.c1HistoryIndex || extractC1HistoryIndexFromSheet(sh);
-          if (c1Idx && (Object.keys(c1Idx.byPlt).length > 0 || Object.keys(c1Idx.byIlpn).length > 0)) {
+          const extractedFromSheet =
+            sh && ((sh.rows && sh.rows.length > 0) || sh.c1HistoryIndex)
+              ? extractC1HistoryIndexFromSheet(sh)
+              : undefined;
+          const c1Idx = extractedFromSheet || ps.c1HistoryIndex;
+          const nextCount = c1Idx
+            ? Object.keys(c1Idx.byPlt).length + Object.keys(c1Idx.byIlpn).length
+            : 0;
+
+          if (c1Idx && nextCount > existingCount) {
             const kRec: C1KardexFileRecord = {
               id: kId,
               source: 'picking',
@@ -2138,31 +2198,45 @@ function AppContent() {
     [expSnapshots, expActiveId, expBeforeId, expAfterId, expSection, expFilter]
   );
 
-  // PICKING derived views
-  const baselineSnapshot = useMemo(
-    () => findBaselineSnapshot(snapshots),
+  // PICKING derived views (referência principal sempre ancorada na data mais recente disponível)
+  const orderedPickingSnapshots = useMemo(
+    () => sortSnapshotsChronologically(snapshots),
     [snapshots]
+  );
+
+  const baselineSnapshot = useMemo(
+    () => findBaselineSnapshot(orderedPickingSnapshots),
+    [orderedPickingSnapshots]
+  );
+
+  const latestPickingSnapshot = useMemo(
+    () => orderedPickingSnapshots[orderedPickingSnapshots.length - 1] || null,
+    [orderedPickingSnapshots]
   );
 
   const activeSnapshot = useMemo(
     () =>
-      snapshots.find((s) => s.id === activeSnapshotId) ||
-      snapshots[snapshots.length - 1] ||
+      latestPickingSnapshot ||
+      orderedPickingSnapshots.find((s) => s.id === activeSnapshotId) ||
       null,
-    [snapshots, activeSnapshotId]
+    [latestPickingSnapshot, orderedPickingSnapshots, activeSnapshotId]
   );
 
   const beforeSnap = useMemo(
-    () => snapshots.find((s) => s.id === beforeSnapshotId) || baselineSnapshot || snapshots[0] || null,
-    [snapshots, beforeSnapshotId, baselineSnapshot]
+    () =>
+      orderedPickingSnapshots.find((s) => s.id === beforeSnapshotId) ||
+      baselineSnapshot ||
+      orderedPickingSnapshots[0] ||
+      null,
+    [orderedPickingSnapshots, beforeSnapshotId, baselineSnapshot]
   );
 
   const afterSnap = useMemo(
     () =>
-      snapshots.find((s) => s.id === afterSnapshotId) ||
-      snapshots[snapshots.length - 1] ||
+      latestPickingSnapshot ||
+      orderedPickingSnapshots.find((s) => s.id === afterSnapshotId) ||
       null,
-    [snapshots, afterSnapshotId]
+    [latestPickingSnapshot, orderedPickingSnapshots, afterSnapshotId]
   );
 
   const workbook = activeSnapshot?.workbook || null;
@@ -3214,9 +3288,7 @@ function AppContent() {
     if (baseline && latest) {
       setBeforeSnapshotId(baseline.id);
       setAfterSnapshotId(latest.id);
-      setActiveSnapshotId((prev) =>
-        nextList.some((s) => s.id === prev) ? prev : latest.id
-      );
+      setActiveSnapshotId(latest.id);
     }
 
     const ok = await syncSnapshotsToCloud(nextList, ownerUid);
@@ -5752,13 +5824,13 @@ function AppContent() {
 
                 {mainSection === 'overview' && (
                   <OverviewDashboard
-                    key={`picking_${baselineSnapshot?.id || 'none'}_${activeSnapshot.id}`}
+                    key={`picking_${baselineSnapshot?.id || 'none'}_${latestPickingSnapshot?.id || activeSnapshot.id}`}
                     extraction={filteredExtraction}
                     criteria={criteria}
                     columns={columns}
-                    snapshots={snapshots}
+                    snapshots={orderedPickingSnapshots}
                     baselineSnapshotId={baselineSnapshot?.id || ''}
-                    afterSnapshotId={afterSnap?.id || ''}
+                    afterSnapshotId={latestPickingSnapshot?.id || afterSnap?.id || ''}
                     globalFilter={globalFilter}
                     readOnly={!canManageFiles}
                     onRequestUpload={() => fileInputRef.current?.click()}

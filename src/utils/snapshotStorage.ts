@@ -52,6 +52,7 @@ function openDb(namespace: SnapshotNamespace = 'picking'): Promise<IDBDatabase> 
 
 function compactLegacySnapshot(snap: SavedSnapshot): { compacted: SavedSnapshot; changed: boolean } {
   let changed = false;
+  let rebuiltC1 = snap.c1HistoryIndex;
   const sheets = snap.workbook.sheets.map((s, idx) => {
     if (idx !== snap.selectedSheetIndex && s.rows.length > 50) {
       changed = true;
@@ -59,20 +60,39 @@ function compactLegacySnapshot(snap: SavedSnapshot): { compacted: SavedSnapshot;
     }
     if (!s.isCloudCompact && !s.isInventoryCompact && s.rows.length > 1500) {
       changed = true;
-      return compactSheetForInventory(
+      const compactedSheet = compactSheetForInventory(
         s,
         snap.criteria?.dateColLetter || 'S',
         snap.criteria?.positionColLetter || 'C',
         snap.criteria?.positionMatchMode || 'transient'
       );
+      if (idx === snap.selectedSheetIndex && compactedSheet.c1HistoryIndex) {
+        rebuiltC1 = compactedSheet.c1HistoryIndex;
+      }
+      return compactedSheet;
+    }
+    if (idx === snap.selectedSheetIndex && s.rows.length > 0 && (!rebuiltC1 || !s.c1HistoryIndex)) {
+      const extracted = extractC1HistoryIndexFromSheet(s);
+      if (extracted) {
+        rebuiltC1 = extracted;
+        if (!s.c1HistoryIndex) {
+          changed = true;
+          return { ...s, c1HistoryIndex: extracted };
+        }
+      }
     }
     return s;
   });
+
+  if (rebuiltC1 && !snap.c1HistoryIndex) {
+    changed = true;
+  }
 
   if (!changed) return { compacted: snap, changed: false };
   return {
     compacted: {
       ...snap,
+      ...(rebuiltC1 ? { c1HistoryIndex: rebuiltC1 } : {}),
       workbook: {
         ...snap.workbook,
         sheets,
@@ -862,6 +882,7 @@ export async function loadAllGeneralStockFiles(): Promise<GeneralStockFileRecord
   try {
     const db = await openGeneralStockDb();
     const items: GeneralStockFileRecord[] = [];
+    const toUpdate: GeneralStockFileRecord[] = [];
 
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
@@ -876,6 +897,25 @@ export async function loadAllGeneralStockFiles(): Promise<GeneralStockFileRecord
         try {
           const item = cursor.value as GeneralStockFileRecord;
           if (item && item.id && item.workbook) {
+            const targetSheet =
+              item.workbook.sheets[item.selectedSheetIndex ?? 0] || item.workbook.sheets[0];
+            if (
+              !item.c1HistoryIndex &&
+              targetSheet &&
+              ((targetSheet.rows && targetSheet.rows.length > 0) || targetSheet.c1HistoryIndex)
+            ) {
+              const extracted = extractC1HistoryIndexFromSheet(targetSheet);
+              if (extracted) {
+                const updated: GeneralStockFileRecord = {
+                  ...item,
+                  c1HistoryIndex: extracted,
+                };
+                items.push(updated);
+                toUpdate.push(updated);
+                cursor.continue();
+                return;
+              }
+            }
             items.push(item);
           }
         } catch {
@@ -886,6 +926,12 @@ export async function loadAllGeneralStockFiles(): Promise<GeneralStockFileRecord
       };
       req.onerror = () => reject(req.error);
     });
+
+    if (toUpdate.length > 0) {
+      for (const updated of toUpdate) {
+        void saveGeneralStockFile(updated);
+      }
+    }
 
     return sortGeneralStockFilesChronologically(items);
   } catch {
@@ -1106,6 +1152,37 @@ function openC1KardexDb(): Promise<IDBDatabase> {
   });
 }
 
+function normalizeC1KardexRecord(record: C1KardexFileRecord): C1KardexFileRecord {
+  const byPlt: Record<string, string> = {};
+  const byIlpn: Record<string, { p: string; plt?: string }> = {};
+
+  if (record.byPlt) {
+    for (const [k, pos] of Object.entries(record.byPlt)) {
+      const cleanPlt = k.trim().toUpperCase();
+      const cleanPos = (pos || '').trim();
+      if (cleanPlt && cleanPos && !byPlt[cleanPlt]) {
+        byPlt[cleanPlt] = cleanPos;
+      }
+    }
+  }
+  if (record.byIlpn) {
+    for (const [k, entry] of Object.entries(record.byIlpn)) {
+      const cleanIlpn = k.trim().toUpperCase();
+      const cleanPos = (entry?.p || '').trim();
+      const cleanPlt = entry?.plt ? entry.plt.trim().toUpperCase() : undefined;
+      if (cleanIlpn && cleanPos && !byIlpn[cleanIlpn]) {
+        byIlpn[cleanIlpn] = cleanPlt ? { p: cleanPos, plt: cleanPlt } : { p: cleanPos };
+      }
+    }
+  }
+
+  return {
+    ...record,
+    byPlt,
+    byIlpn,
+  };
+}
+
 export async function loadAllC1KardexFiles(): Promise<C1KardexFileRecord[]> {
   try {
     const db = await openC1KardexDb();
@@ -1123,7 +1200,7 @@ export async function loadAllC1KardexFiles(): Promise<C1KardexFileRecord[]> {
         try {
           const item = cursor.value as C1KardexFileRecord;
           if (item && item.id && item.reportDateIso) {
-            items.push(item);
+            items.push(normalizeC1KardexRecord(item));
           }
         } catch {
           cursor.continue();
@@ -1145,11 +1222,12 @@ export async function loadAllC1KardexFiles(): Promise<C1KardexFileRecord[]> {
 
 export async function saveC1KardexFile(record: C1KardexFileRecord): Promise<void> {
   try {
+    const normalized = normalizeC1KardexRecord(record);
     const db = await openC1KardexDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
-      const req = store.put(record);
+      const req = store.put(normalized);
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
     });
