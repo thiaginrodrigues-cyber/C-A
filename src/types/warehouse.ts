@@ -15,6 +15,27 @@ export interface SheetColumnInfo {
   sampleValues: string[];
 }
 
+export interface SheetC1IlpnEntry {
+  p: string;
+  plt?: string;
+}
+
+export interface SheetC1HistoryIndex {
+  byPlt: Record<string, string>;
+  byIlpn: Record<string, SheetC1IlpnEntry>;
+}
+
+export interface C1KardexFileRecord {
+  id: string;
+  source: 'picking' | 'estoque_geral';
+  reportDateIso: string;
+  reportDateLabel: string;
+  fileName: string;
+  uploadedAtIso: string;
+  byPlt: Record<string, string>;
+  byIlpn: Record<string, SheetC1IlpnEntry>;
+}
+
 export interface ParsedSheetData {
   name: string;
   rowCount: number;
@@ -24,6 +45,7 @@ export interface ParsedSheetData {
   isCloudCompact?: boolean;
   isInventoryCompact?: boolean;
   detectedMaxCalendarDate?: string | null;
+  c1HistoryIndex?: SheetC1HistoryIndex;
 }
 
 export interface ParsedWorkbookData {
@@ -108,6 +130,7 @@ export interface SavedSnapshot {
   selectedSheetIndex: number;
   criteria: CriteriaConfig;
   isBaseline?: boolean;
+  c1HistoryIndex?: SheetC1HistoryIndex;
 }
 
 export interface GlobalFilterState {
@@ -277,6 +300,7 @@ export interface GeneralStockFileRecord {
     colN: string;
   };
   isCloudCompact?: boolean;
+  c1HistoryIndex?: SheetC1HistoryIndex;
 }
 
 export interface GeneralStockRowRecord {

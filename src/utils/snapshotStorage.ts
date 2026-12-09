@@ -1,4 +1,5 @@
 import type {
+  C1KardexFileRecord,
   CriteriaConfig,
   GeneralStockFileRecord,
   GeneralStockMappingConfig,
@@ -9,6 +10,7 @@ import type {
 import {
   colLetterToIndex,
   compactSheetForInventory,
+  extractC1HistoryIndexFromSheet,
   extractTransientData,
   parseFlexibleDate,
 } from './excelParser';
@@ -578,15 +580,42 @@ export function deduplicateSnapshotsByReportDate(list: SavedSnapshot[]): SavedSn
     }
     const reportKey = getSnapshotReportDateKey(snap);
     const existing = byReportDateKey.get(reportKey);
-    if (!existing || snap.extractedAtIso.localeCompare(existing.extractedAtIso) >= 0) {
+    if (!existing) {
       byReportDateKey.set(reportKey, snap);
+    } else if (snap.extractedAtIso.localeCompare(existing.extractedAtIso) >= 0) {
+      const inheritedC1 =
+        snap.c1HistoryIndex ||
+        snap.workbook?.sheets[snap.selectedSheetIndex]?.c1HistoryIndex ||
+        existing.c1HistoryIndex ||
+        existing.workbook?.sheets[existing.selectedSheetIndex]?.c1HistoryIndex;
+      byReportDateKey.set(
+        reportKey,
+        inheritedC1 && !snap.c1HistoryIndex ? { ...snap, c1HistoryIndex: inheritedC1 } : snap
+      );
+    } else if (!existing.c1HistoryIndex) {
+      const donorC1 =
+        snap.c1HistoryIndex || snap.workbook?.sheets[snap.selectedSheetIndex]?.c1HistoryIndex;
+      if (donorC1) {
+        byReportDateKey.set(reportKey, { ...existing, c1HistoryIndex: donorC1 });
+      }
     }
   }
 
-  const chosenBaseline =
+  const chosenBaselineRaw =
     baselineCandidates.find((s) => s.isBaseline) ||
     baselineCandidates.sort((a, b) => b.extractedAtIso.localeCompare(a.extractedAtIso))[0] ||
     null;
+  const baselineC1 =
+    chosenBaselineRaw?.c1HistoryIndex ||
+    baselineCandidates.find(
+      (s) => s.c1HistoryIndex || s.workbook?.sheets[s.selectedSheetIndex]?.c1HistoryIndex
+    )?.c1HistoryIndex ||
+    baselineCandidates.find((s) => s.workbook?.sheets[s.selectedSheetIndex]?.c1HistoryIndex)
+      ?.workbook?.sheets[0]?.c1HistoryIndex;
+  const chosenBaseline =
+    chosenBaselineRaw && baselineC1 && !chosenBaselineRaw.c1HistoryIndex
+      ? { ...chosenBaselineRaw, c1HistoryIndex: baselineC1 }
+      : chosenBaselineRaw;
 
   const uniquePost = Array.from(byReportDateKey.values());
   const combined = chosenBaseline ? [chosenBaseline, ...uniquePost] : uniquePost;
@@ -649,11 +678,42 @@ export function deduplicateGeneralStockFilesByReportDate(
   list: GeneralStockFileRecord[]
 ): GeneralStockFileRecord[] {
   const byReportDate = new Map<string, GeneralStockFileRecord>();
+  const resolveC1 = (rec: GeneralStockFileRecord) => {
+    if (rec.c1HistoryIndex) return rec.c1HistoryIndex;
+    const sheet = rec.workbook?.sheets[rec.selectedSheetIndex ?? 0] || rec.workbook?.sheets[0];
+    if (sheet?.c1HistoryIndex) return sheet.c1HistoryIndex;
+    if (sheet && sheet.rows && sheet.rows.length > 1) {
+      return extractC1HistoryIndexFromSheet(sheet);
+    }
+    return undefined;
+  };
+
   for (const rec of list) {
     const key = getGeneralStockReportDateKey(rec);
     const existing = byReportDate.get(key);
-    if (!existing || (rec.uploadedAtIso || '').localeCompare(existing.uploadedAtIso || '') >= 0) {
+    if (!existing) {
       byReportDate.set(key, rec);
+    } else if ((rec.uploadedAtIso || '').localeCompare(existing.uploadedAtIso || '') >= 0) {
+      const winnerSheet = rec.workbook?.sheets[rec.selectedSheetIndex ?? 0] || rec.workbook?.sheets[0];
+      const winnerHasRows = Boolean(winnerSheet && winnerSheet.rows && winnerSheet.rows.length > 1);
+      if (!winnerHasRows && !rec.c1HistoryIndex) {
+        const donorC1 = resolveC1(existing);
+        byReportDate.set(key, donorC1 ? { ...rec, c1HistoryIndex: donorC1 } : rec);
+      } else {
+        byReportDate.set(key, rec);
+      }
+    } else {
+      const existingSheet =
+        existing.workbook?.sheets[existing.selectedSheetIndex ?? 0] || existing.workbook?.sheets[0];
+      const existingHasRows = Boolean(
+        existingSheet && existingSheet.rows && existingSheet.rows.length > 1
+      );
+      if (!existingHasRows && !existing.c1HistoryIndex) {
+        const donorC1 = resolveC1(rec);
+        if (donorC1) {
+          byReportDate.set(key, { ...existing, c1HistoryIndex: donorC1 });
+        }
+      }
     }
   }
   return sortGeneralStockFilesChronologically(Array.from(byReportDate.values()));
@@ -1023,6 +1083,108 @@ export async function clearGeneralStockMapping(): Promise<void> {
     } catch {
       // ignore
     }
+  }
+}
+
+const C1_KARDEX_DB_NAME = 'transitolog_c1_kardex_db';
+
+function openC1KardexDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB indisponível neste navegador.'));
+      return;
+    }
+    const req = indexedDB.open(C1_KARDEX_DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Erro ao abrir banco local do Kardex C1-.'));
+  });
+}
+
+export async function loadAllC1KardexFiles(): Promise<C1KardexFileRecord[]> {
+  try {
+    const db = await openC1KardexDb();
+    const items: C1KardexFileRecord[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        try {
+          const item = cursor.value as C1KardexFileRecord;
+          if (item && item.id && item.reportDateIso) {
+            items.push(item);
+          }
+        } catch {
+          cursor.continue();
+          return;
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
+    return items.sort((a, b) => {
+      const d = b.reportDateIso.localeCompare(a.reportDateIso);
+      if (d !== 0) return d;
+      return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function saveC1KardexFile(record: C1KardexFileRecord): Promise<void> {
+  try {
+    const db = await openC1KardexDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.put(record);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return;
+  }
+}
+
+export async function deleteC1KardexFileById(id: string): Promise<void> {
+  try {
+    const db = await openC1KardexDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.delete(id);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return;
+  }
+}
+
+export async function clearAllC1KardexFiles(): Promise<void> {
+  try {
+    const db = await openC1KardexDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.clear();
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return;
   }
 }
 

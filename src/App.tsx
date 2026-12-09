@@ -47,6 +47,7 @@ import { OverviewDashboard } from './components/OverviewDashboard';
 import { SnapshotCompareView } from './components/SnapshotCompareView';
 import { SorterDashboard, type SorterSubTab } from './components/SorterDashboard';
 import type {
+  C1KardexFileRecord,
   CriteriaConfig,
   GeneralStockFileRecord,
   GeneralStockMappingConfig,
@@ -64,6 +65,7 @@ import {
 import {
   compactSheetForInventory,
   detectDefaultSectorCriteria,
+  extractC1HistoryIndexFromSheet,
   extractTransientData,
   filterExtractionResult,
   findBestInventorySheetIndex,
@@ -159,10 +161,12 @@ import {
   isBaseline1311Snapshot,
   isNovember13Text,
   isPicking1311Baseline,
+  loadAllC1KardexFiles,
   loadAllGeneralStockFiles,
   loadAllSnapshots,
   loadAllSorterSnapshots,
   loadGeneralStockMapping,
+  saveC1KardexFile,
   saveGeneralStockFile,
   saveGeneralStockMapping,
   saveSnapshot,
@@ -853,6 +857,7 @@ function AppContent() {
   });
   const [confirmClearExp, setConfirmClearExp] = useState(false);
   const lastAutoExpSyncKeyRef = useRef<string>('');
+  const [c1KardexFiles, setC1KardexFiles] = useState<C1KardexFileRecord[]>([]);
 
   const [activeModuleTab, setActiveModuleTab] = useState<ModuleTab>('estoque_geral');
   const [generalExpanded, setGeneralExpanded] = useState(false);
@@ -1255,6 +1260,7 @@ function AppContent() {
         localGeneralMapping,
         localRecLoaded,
         localExpLoaded,
+        localC1KardexLoaded,
         generalCloudResult,
         cloudResult,
         sorterCloudResult,
@@ -1270,6 +1276,7 @@ function AppContent() {
         isSharedLinkMode ? Promise.resolve(null) : loadGeneralStockMapping(),
         isSharedLinkMode ? Promise.resolve([] as SavedSnapshot[]) : loadAllSnapshots('recebimento'),
         isSharedLinkMode ? Promise.resolve([] as SavedSnapshot[]) : loadAllSnapshots('expedicao'),
+        isSharedLinkMode ? Promise.resolve([] as C1KardexFileRecord[]) : loadAllC1KardexFiles(),
         loadCloudGeneralStock('estoque_geral', isSharedLinkMode).catch(handleBootstrapErr('Estoque Geral')),
         loadCloudPanelSnapshots('picking', isSharedLinkMode).catch(handleBootstrapErr('Picking')),
         loadCloudSorterSnapshots('sorter', isSharedLinkMode).catch(handleBootstrapErr('Sorter')),
@@ -1279,6 +1286,85 @@ function AppContent() {
       ]);
 
       if (cancelled) return;
+
+      // Monta e sincroniza no IndexedDB local o índice C1- de todos os arquivos já carregados localmente
+      if (!isSharedLinkMode) {
+        const kardexById = new Map<string, C1KardexFileRecord>();
+        for (const kRec of localC1KardexLoaded) {
+          if (kRec && kRec.id) kardexById.set(kRec.id, kRec);
+        }
+
+        const newlyIndexed: C1KardexFileRecord[] = [];
+
+        for (const gr of localGeneralLoaded) {
+          if (!gr || isDemoId(gr.id)) continue;
+          const reportDateIso = getGeneralStockReportDateKey(gr);
+          const kId = `estoque_geral__${reportDateIso}`;
+          const existing = kardexById.get(kId);
+          const existingCount = existing
+            ? Object.keys(existing.byPlt || {}).length + Object.keys(existing.byIlpn || {}).length
+            : 0;
+          if (existingCount > 0) continue;
+
+          const sh = gr.workbook?.sheets[gr.selectedSheetIndex ?? 0] || gr.workbook?.sheets[0];
+          const c1Idx = gr.c1HistoryIndex || extractC1HistoryIndexFromSheet(sh);
+          if (c1Idx && (Object.keys(c1Idx.byPlt).length > 0 || Object.keys(c1Idx.byIlpn).length > 0)) {
+            const kRec: C1KardexFileRecord = {
+              id: kId,
+              source: 'estoque_geral',
+              reportDateIso,
+              reportDateLabel: formatIsoDatePtBr(reportDateIso) || reportDateIso,
+              fileName: gr.workbook?.fileName || gr.label || kId,
+              uploadedAtIso: gr.uploadedAtIso || new Date().toISOString(),
+              byPlt: c1Idx.byPlt,
+              byIlpn: c1Idx.byIlpn,
+            };
+            kardexById.set(kId, kRec);
+            newlyIndexed.push(kRec);
+          }
+        }
+
+        for (const ps of localLoaded) {
+          if (!ps || isDemoId(ps.id)) continue;
+          const reportDateIso = getSnapshotReportDateKey(ps);
+          const kId = `picking__${reportDateIso}`;
+          const existing = kardexById.get(kId);
+          const existingCount = existing
+            ? Object.keys(existing.byPlt || {}).length + Object.keys(existing.byIlpn || {}).length
+            : 0;
+          if (existingCount > 0) continue;
+
+          const sh = ps.workbook?.sheets[ps.selectedSheetIndex ?? 0] || ps.workbook?.sheets[0];
+          const c1Idx = ps.c1HistoryIndex || extractC1HistoryIndexFromSheet(sh);
+          if (c1Idx && (Object.keys(c1Idx.byPlt).length > 0 || Object.keys(c1Idx.byIlpn).length > 0)) {
+            const kRec: C1KardexFileRecord = {
+              id: kId,
+              source: 'picking',
+              reportDateIso,
+              reportDateLabel: formatIsoDatePtBr(reportDateIso) || reportDateIso,
+              fileName: ps.workbook?.fileName || ps.label || kId,
+              uploadedAtIso: ps.extractedAtIso || new Date().toISOString(),
+              byPlt: c1Idx.byPlt,
+              byIlpn: c1Idx.byIlpn,
+            };
+            kardexById.set(kId, kRec);
+            newlyIndexed.push(kRec);
+          }
+        }
+
+        const sortedKardex = Array.from(kardexById.values()).sort((a, b) => {
+          const d = b.reportDateIso.localeCompare(a.reportDateIso);
+          if (d !== 0) return d;
+          return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
+        });
+        setC1KardexFiles(sortedKardex);
+
+        if (newlyIndexed.length > 0) {
+          for (const recToSave of newlyIndexed) {
+            void saveC1KardexFile(recToSave);
+          }
+        }
+      }
 
       if (deparaResult) {
         setGeneralStockMapping(deparaResult);
@@ -2254,15 +2340,46 @@ function AppContent() {
         ownerUid,
         true
       );
+      // Preserva índice histórico C1- (ILPN -> C1-, PLT e PLT -> C1-) no IndexedDB local
+      const extractedC1Index = sheet?.c1HistoryIndex || extractC1HistoryIndexFromSheet(sheet);
+
       // Reconstitui em memória sem linhas brutas de Excel para IndexedDB e navegação leve
       const newSnap: SavedSnapshot = {
         ...rehydrateCloudSnapshot(compactPayload),
         extractedDate: detectedDate,
         isBaseline: is1311 ? true : undefined,
+        ...(extractedC1Index ? { c1HistoryIndex: extractedC1Index } : {}),
       };
 
       await saveSnapshot(newSnap, 'picking');
       createdSnapshots.push(newSnap);
+
+      if (
+        extractedC1Index &&
+        (Object.keys(extractedC1Index.byPlt).length > 0 ||
+          Object.keys(extractedC1Index.byIlpn).length > 0)
+      ) {
+        const kRec: C1KardexFileRecord = {
+          id: `picking__${detectedDate}`,
+          source: 'picking',
+          reportDateIso: detectedDate,
+          reportDateLabel: formatIsoDatePtBr(detectedDate) || detectedDate,
+          fileName: wb.fileName,
+          uploadedAtIso: rawSnap.extractedAtIso,
+          byPlt: extractedC1Index.byPlt,
+          byIlpn: extractedC1Index.byIlpn,
+        };
+        await saveC1KardexFile(kRec);
+        setC1KardexFiles((prev) => {
+          const map = new Map(prev.map((x) => [x.id, x]));
+          map.set(kRec.id, kRec);
+          return Array.from(map.values()).sort((a, b) => {
+            const d = b.reportDateIso.localeCompare(a.reportDateIso);
+            if (d !== 0) return d;
+            return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
+          });
+        });
+      }
     }
 
     const nextList = deduplicateSnapshotsByReportDate([
@@ -2443,6 +2560,7 @@ function AppContent() {
         getTodayIsoDate();
       // Chave determinística pela Data do Relatório (ex: 05.12 -> geral_2026-12-05)
       const id = buildReportDateSnapshotId('geral', detectedDate);
+      const extractedC1Index = extractC1HistoryIndexFromSheet(targetSheet);
       const record: GeneralStockFileRecord = {
         id,
         label: baseName,
@@ -2450,9 +2568,37 @@ function AppContent() {
         detectedDate,
         workbook: wb,
         selectedSheetIndex: sheetIdx,
+        ...(extractedC1Index ? { c1HistoryIndex: extractedC1Index } : {}),
       };
       await saveGeneralStockFile(record);
       createdRecords.push(record);
+
+      if (
+        extractedC1Index &&
+        (Object.keys(extractedC1Index.byPlt).length > 0 ||
+          Object.keys(extractedC1Index.byIlpn).length > 0)
+      ) {
+        const kRec: C1KardexFileRecord = {
+          id: `estoque_geral__${detectedDate}`,
+          source: 'estoque_geral',
+          reportDateIso: detectedDate,
+          reportDateLabel: formatIsoDatePtBr(detectedDate) || detectedDate,
+          fileName: wb.fileName,
+          uploadedAtIso: record.uploadedAtIso,
+          byPlt: extractedC1Index.byPlt,
+          byIlpn: extractedC1Index.byIlpn,
+        };
+        await saveC1KardexFile(kRec);
+        setC1KardexFiles((prev) => {
+          const map = new Map(prev.map((x) => [x.id, x]));
+          map.set(kRec.id, kRec);
+          return Array.from(map.values()).sort((a, b) => {
+            const d = b.reportDateIso.localeCompare(a.reportDateIso);
+            if (d !== 0) return d;
+            return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
+          });
+        });
+      }
     }
 
     const existingNonDemo = generalStockFiles.filter((r) => !isDemoId(r.id));
@@ -5619,6 +5765,8 @@ function AppContent() {
                     onOpenDetailedHistory={() => setMainSection('recovered')}
                     accentHex={monthlyTheme.accentHex}
                     accentSoftHex={monthlyTheme.accentSoftHex}
+                    generalStockFiles={generalStockFiles}
+                    c1KardexFiles={c1KardexFiles}
                   />
                 )}
 

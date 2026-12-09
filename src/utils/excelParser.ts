@@ -8,6 +8,8 @@ import type {
   ParsedSheetData,
   ParsedWorkbookData,
   PickingFamily,
+  SheetC1HistoryIndex,
+  SheetC1IlpnEntry,
   SheetColumnInfo,
   TransientExtractionResult,
   TransientRecord,
@@ -192,6 +194,11 @@ function parseDelimitedTextToSheet(
   const previewRows: ParsedCell[][] = [];
   const transientRows: ParsedCell[][] = [];
   const allRows: ParsedCell[][] = [];
+  const c1ByPlt: Record<string, string> = {};
+  const c1ByIlpn: Record<string, SheetC1IlpnEntry> = {};
+  let c1IlpnIdx = 4;
+  let c1PltIdx = 15;
+  let c1HeaderChecked = false;
   let maxCalendarDateIso: string | null = null;
   let actualColCount = 1;
   let totalParsedRows = 0;
@@ -293,11 +300,25 @@ function parseDelimitedTextToSheet(
     if (previewRows.length < 2) {
       const cells = buildCells();
       previewRows.push(cells);
+      if (!c1HeaderChecked && previewRows.length === 1 && !emptyColCOnly) {
+        c1HeaderChecked = true;
+        const detectedCols = detectIlpnAndPltColumnsFromHeaderRow(previewRows[0]);
+        c1IlpnIdx = detectedCols.ilpnIdx;
+        c1PltIdx = detectedCols.pltIdx;
+      }
       const cText = (rawFields[2] ?? '').trim();
       if (emptyColCOnly) {
         if (cText === '' && cells.some((cell) => (cell?.formatted ?? '').trim() !== '')) {
           transientRows.push(cells);
         }
+      } else if (isC1Position(cText)) {
+        recordC1RowIntoIndex(
+          c1ByPlt,
+          c1ByIlpn,
+          cText,
+          normalizeCodeText(rawFields[c1IlpnIdx]),
+          normalizeCodeText(rawFields[c1PltIdx])
+        );
       } else if (cText && classifyTransientPosition(cText)) {
         transientRows.push(cells);
       }
@@ -311,6 +332,17 @@ function parseDelimitedTextToSheet(
       if (cells.some((cell) => (cell?.formatted ?? '').trim() !== '')) {
         transientRows.push(cells);
       }
+      continue;
+    }
+
+    if (isC1Position(cText)) {
+      recordC1RowIntoIndex(
+        c1ByPlt,
+        c1ByIlpn,
+        cText,
+        normalizeCodeText(rawFields[c1IlpnIdx]),
+        normalizeCodeText(rawFields[c1PltIdx])
+      );
       continue;
     }
 
@@ -345,6 +377,11 @@ function parseDelimitedTextToSheet(
     finalRows.push(...transientRows);
   }
 
+  const c1HistoryIndex =
+    Object.keys(c1ByPlt).length > 0 || Object.keys(c1ByIlpn).length > 0
+      ? { byPlt: c1ByPlt, byIlpn: c1ByIlpn }
+      : undefined;
+
   return {
     name: sheetName,
     rowCount: finalRows.length,
@@ -353,6 +390,7 @@ function parseDelimitedTextToSheet(
     hasDetectedHeader: hasHeader,
     isInventoryCompact: totalParsedRows > 1500,
     detectedMaxCalendarDate: maxCalendarDateIso,
+    c1HistoryIndex,
   };
 }
 
@@ -464,6 +502,10 @@ export function compactSheetForInventory(
   const posIdx = colLetterToIndex(posColLetter);
   const startRow = sheet.hasDetectedHeader ? 1 : 0;
   const maxAllowedIso = getMaxAllowedCalendarIso();
+  const { ilpnIdx, pltIdx } = detectIlpnAndPltColumns(sheet);
+
+  const c1ByPlt: Record<string, string> = { ...(sheet.c1HistoryIndex?.byPlt || {}) };
+  const c1ByIlpn: Record<string, SheetC1IlpnEntry> = { ...(sheet.c1HistoryIndex?.byIlpn || {}) };
 
   let maxCalendarDate = sheet.detectedMaxCalendarDate ?? null;
   const keptRows: ParsedCell[][] = [];
@@ -490,6 +532,16 @@ export function compactSheetForInventory(
 
     const posCell = row[posIdx];
     const posText = (posCell?.formatted || String(posCell?.raw ?? '')).trim();
+    if (positionMatchMode !== 'empty_col_c' && isC1Position(posText)) {
+      recordC1RowIntoIndex(
+        c1ByPlt,
+        c1ByIlpn,
+        posText,
+        normalizeIlpnCode(row[ilpnIdx]),
+        normalizePltCode(row[pltIdx])
+      );
+    }
+
     if (positionMatchMode === 'empty_col_c') {
       if (posText === '' && row.some((c) => (c?.formatted ?? '').trim() !== '')) {
         keptRows.push(row);
@@ -503,12 +555,18 @@ export function compactSheetForInventory(
     }
   }
 
+  const c1HistoryIndex =
+    Object.keys(c1ByPlt).length > 0 || Object.keys(c1ByIlpn).length > 0
+      ? { byPlt: c1ByPlt, byIlpn: c1ByIlpn }
+      : sheet.c1HistoryIndex;
+
   return {
     ...sheet,
     rowCount: keptRows.length,
     rows: keptRows,
     isInventoryCompact: true,
     detectedMaxCalendarDate: maxCalendarDate,
+    c1HistoryIndex,
   };
 }
 
@@ -614,6 +672,11 @@ export async function parseSpreadsheetFile(
     const previewRows: ParsedCell[][] = [];
     const transientRows: ParsedCell[][] = [];
     const allRows: ParsedCell[][] = [];
+    const c1ByPlt: Record<string, string> = {};
+    const c1ByIlpn: Record<string, SheetC1IlpnEntry> = {};
+    let c1IlpnIdx = 4;
+    let c1PltIdx = 15;
+    let c1HeaderChecked = false;
     let maxCalendarDateIso: string | null = null;
     let actualColCount = 1;
     let hasSeenHeaderOrContent = false;
@@ -650,12 +713,19 @@ export async function parseSpreadsheetFile(
       }
 
       // Compact streaming mode for large workbooks (>1500 rows):
-      // Only materialize header/sample rows and rows matching PICKING (PICSHORT/SUBIDA/RUA) or SORTER (empty Col C)
+      // Only materialize header/sample rows and rows matching PICKING (PICSHORT/SUBIDA/RUA) or SORTER (empty Col C),
+      // while indexing all C1- rows (Col E = ILPN, Col P = Parent LPN ID) in a lightweight map before discarding them.
       if (previewRows.length < 2) {
         const { cells, hasContent } = buildRowCells(r);
         if (hasContent) {
           hasSeenHeaderOrContent = true;
           previewRows.push(cells);
+          if (!c1HeaderChecked && previewRows.length === 1 && !emptyColCOnly) {
+            c1HeaderChecked = true;
+            const detectedCols = detectIlpnAndPltColumnsFromHeaderRow(previewRows[0]);
+            c1IlpnIdx = detectedCols.ilpnIdx;
+            c1PltIdx = detectedCols.pltIdx;
+          }
           for (let c = cells.length - 1; c >= 0; c--) {
             if ((cells[c]?.formatted || '').trim() !== '') {
               if (c + 1 > actualColCount) actualColCount = c + 1;
@@ -667,6 +737,14 @@ export async function parseSpreadsheetFile(
             if (cVal === '') {
               transientRows.push(cells);
             }
+          } else if (isC1Position(cVal)) {
+            recordC1RowIntoIndex(
+              c1ByPlt,
+              c1ByIlpn,
+              cVal,
+              normalizeIlpnCode(cells[c1IlpnIdx]),
+              normalizePltCode(cells[c1PltIdx])
+            );
           } else if (classifyTransientPosition(cVal)) {
             transientRows.push(cells);
           }
@@ -692,6 +770,25 @@ export async function parseSpreadsheetFile(
             break;
           }
         }
+        continue;
+      }
+
+      if (isC1Position(cText)) {
+        const rawIlpnCell = sheet[XLSX.utils.encode_cell({ r, c: c1IlpnIdx })];
+        const rawPltCell = sheet[XLSX.utils.encode_cell({ r, c: c1PltIdx })];
+        const ilpnText =
+          !rawIlpnCell || (rawIlpnCell.v === undefined && rawIlpnCell.w === undefined)
+            ? null
+            : normalizeCodeText(
+                rawIlpnCell.w !== undefined ? String(rawIlpnCell.w) : String(rawIlpnCell.v ?? '')
+              );
+        const pltText =
+          !rawPltCell || (rawPltCell.v === undefined && rawPltCell.w === undefined)
+            ? null
+            : normalizeCodeText(
+                rawPltCell.w !== undefined ? String(rawPltCell.w) : String(rawPltCell.v ?? '')
+              );
+        recordC1RowIntoIndex(c1ByPlt, c1ByIlpn, cText, ilpnText, pltText);
         continue;
       }
 
@@ -738,6 +835,11 @@ export async function parseSpreadsheetFile(
       finalRows.push(...transientRows);
     }
 
+    const c1HistoryIndex =
+      Object.keys(c1ByPlt).length > 0 || Object.keys(c1ByIlpn).length > 0
+        ? { byPlt: c1ByPlt, byIlpn: c1ByIlpn }
+        : undefined;
+
     return {
       name: sheetName,
       rowCount: finalRows.length,
@@ -746,6 +848,7 @@ export async function parseSpreadsheetFile(
       hasDetectedHeader: hasHeader,
       isInventoryCompact: true,
       detectedMaxCalendarDate: maxCalendarDateIso,
+      c1HistoryIndex,
     };
   });
 
@@ -1112,15 +1215,25 @@ export function parseFlexibleDate(cell: ParsedCell | undefined): {
   };
 }
 
-export function normalizePltCode(cell: ParsedCell | undefined): string | null {
-  if (!cell) return null;
-  const rawVal = (cell.formatted || String(cell.raw ?? '')).replace(/[\u00A0\u200B\uFEFF]/g, ' ').trim();
-  if (!rawVal) return null;
-  const upper = rawVal.toUpperCase();
+export function isC1Position(rawPos: string | undefined | null): boolean {
+  if (!rawPos) return false;
+  const normUpper = rawPos
+    .toUpperCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  return normUpper.startsWith('C1-') || /^C1\s*-/.test(normUpper);
+}
+
+function normalizeCodeText(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/[\u00A0\u200B\uFEFF]/g, ' ').trim();
+  if (!cleaned) return null;
+  const upper = cleaned.toUpperCase();
   if (
-    rawVal === '-' ||
-    rawVal === '—' ||
-    rawVal === '–' ||
+    cleaned === '-' ||
+    cleaned === '—' ||
+    cleaned === '–' ||
     upper === 'N/A' ||
     upper === 'NA' ||
     upper === 'NULL' ||
@@ -1128,59 +1241,154 @@ export function normalizePltCode(cell: ParsedCell | undefined): string | null {
   ) {
     return null;
   }
-  return rawVal;
+  return cleaned;
 }
 
-export function detectIlpnAndPltColumns(sheet: ParsedSheetData): {
+function recordC1RowIntoIndex(
+  byPlt: Record<string, string>,
+  byIlpn: Record<string, SheetC1IlpnEntry>,
+  rawPos: string,
+  ilpnCode: string | null,
+  pltCode: string | null
+): void {
+  if (pltCode) {
+    const pltKey = pltCode.toUpperCase();
+    if (!byPlt[pltKey]) {
+      byPlt[pltKey] = rawPos;
+    }
+  }
+  if (ilpnCode) {
+    const ilpnKey = ilpnCode.toUpperCase();
+    const existing = byIlpn[ilpnKey];
+    if (!existing) {
+      byIlpn[ilpnKey] = pltCode ? { p: rawPos, plt: pltCode } : { p: rawPos };
+    } else if (!existing.plt && pltCode) {
+      existing.plt = pltCode;
+    }
+  }
+}
+
+export function normalizeIlpnCode(cell: ParsedCell | undefined): string | null {
+  if (!cell) return null;
+  return normalizeCodeText(cell.formatted || String(cell.raw ?? ''));
+}
+
+export function normalizePltCode(cell: ParsedCell | undefined): string | null {
+  return normalizeIlpnCode(cell);
+}
+
+export function detectIlpnAndPltColumnsFromHeaderRow(headerRow: ParsedCell[] | undefined): {
   ilpnIdx: number;
   pltIdx: number;
 } {
-  let ilpnIdx = 4; // Column E
+  let ilpnIdx = 4; // Column E (ILPN ID)
   let pltIdx = 15; // Column P (Parent LPN ID)
 
-  if (sheet.hasDetectedHeader && sheet.rows[0]) {
-    const headerRow = sheet.rows[0];
-    let parentLpnIdx = -1;
+  if (headerRow && headerRow.length > 0) {
+    let exactParentLpnIdx = -1;
+    let broadParentLpnIdx = -1;
     let exactPltIdx = -1;
-    let foundIlpnIdx = -1;
+    let exactIlpnIdx = -1;
+    let broadIlpnIdx = -1;
+
+    const nonIdSuffixPattern = /\b(?:STATUS|TIPO|TYPE|QTD|QTY|QUANT|DATA|DATE|TIME|LOCK|OBS|DESC|SIZE|WEIGHT|PESO|VOL|COUNT|FACILITY)\b/;
 
     for (let c = 0; c < headerRow.length; c++) {
       const hText = (headerRow[c]?.formatted || String(headerRow[c]?.raw ?? ''))
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
         .toUpperCase()
+        .replace(/\s+/g, ' ')
         .trim();
       if (!hText) continue;
 
-      // Priority 1: explicit Parent LPN ID header (Column P in WMS reports)
-      if (/PARENT[\s\-_]*LPN/.test(hText)) {
-        parentLpnIdx = c;
+      // Priority 1 for PLT: exact Parent LPN ID header (Column P in WMS reports)
+      if (/^PARENT[\s\-_]*LPN(?:[\s\-_]*ID)?$/.test(hText)) {
+        if (exactParentLpnIdx < 0) exactParentLpnIdx = c;
+        continue;
+      }
+      if (/PARENT[\s\-_]*LPN/.test(hText) && !nonIdSuffixPattern.test(hText)) {
+        if (broadParentLpnIdx < 0) broadParentLpnIdx = c;
         continue;
       }
 
-      // Priority 2: explicit PLT header (avoid hijacking from generic ID_PALETE on Col A when Col P exists)
-      if (/^PLT(?:[\s\-_]*ID)?$|\bPLT\b/.test(hText)) {
-        exactPltIdx = c;
+      // Priority 2 for PLT: explicit PLT header (avoid hijacking from generic ID_PALETE on Col A)
+      if (/^PLT(?:[\s\-_]*ID)?$/.test(hText) || (/\bPLT\b/.test(hText) && !nonIdSuffixPattern.test(hText))) {
+        if (exactPltIdx < 0) exactPltIdx = c;
       }
 
-      // ILPN header (never match Parent LPN)
-      if (/\bILPN\b|ID[\s\-_]*ILPN/.test(hText) || (/\bLPN\b/.test(hText) && !/PARENT/.test(hText))) {
-        foundIlpnIdx = c;
+      // Priority 1 for ILPN: exact ILPN / LPN ID header (Column E, never Parent LPN, never Status/Type)
+      if (/^(?:ID[\s\-_]*)?I?LPN(?:[\s\-_]*ID)?$/.test(hText)) {
+        if (exactIlpnIdx < 0) exactIlpnIdx = c;
+        continue;
+      }
+      if (
+        (/\bILPN\b|ID[\s\-_]*ILPN/.test(hText) || (/\bLPN\b/.test(hText) && !/PARENT/.test(hText))) &&
+        !nonIdSuffixPattern.test(hText)
+      ) {
+        if (broadIlpnIdx < 0) broadIlpnIdx = c;
       }
     }
 
-    if (parentLpnIdx >= 0) {
-      pltIdx = parentLpnIdx;
+    if (exactParentLpnIdx >= 0) {
+      pltIdx = exactParentLpnIdx;
+    } else if (broadParentLpnIdx >= 0) {
+      pltIdx = broadParentLpnIdx;
     } else if (exactPltIdx >= 0) {
       pltIdx = exactPltIdx;
     }
 
-    if (foundIlpnIdx >= 0) {
-      ilpnIdx = foundIlpnIdx;
+    if (exactIlpnIdx >= 0) {
+      ilpnIdx = exactIlpnIdx;
+    } else if (broadIlpnIdx >= 0) {
+      ilpnIdx = broadIlpnIdx;
     }
   }
 
   return { ilpnIdx, pltIdx };
+}
+
+export function detectIlpnAndPltColumns(sheet: ParsedSheetData): {
+  ilpnIdx: number;
+  pltIdx: number;
+} {
+  if (sheet.hasDetectedHeader && sheet.rows[0]) {
+    return detectIlpnAndPltColumnsFromHeaderRow(sheet.rows[0]);
+  }
+  return { ilpnIdx: 4, pltIdx: 15 };
+}
+
+export function extractC1HistoryIndexFromSheet(
+  sheet: ParsedSheetData | undefined
+): SheetC1HistoryIndex | undefined {
+  if (!sheet) return undefined;
+
+  const byPlt: Record<string, string> = { ...(sheet.c1HistoryIndex?.byPlt || {}) };
+  const byIlpn: Record<string, SheetC1IlpnEntry> = { ...(sheet.c1HistoryIndex?.byIlpn || {}) };
+
+  if (sheet.rows && sheet.rows.length > 0) {
+    const startRow = sheet.hasDetectedHeader ? 1 : 0;
+    const { ilpnIdx, pltIdx } = detectIlpnAndPltColumns(sheet);
+
+    for (let r = startRow; r < sheet.rows.length; r++) {
+      const row = sheet.rows[r];
+      if (!row) continue;
+      const rawPos = (row[2]?.formatted || String(row[2]?.raw ?? '')).trim();
+      if (!isC1Position(rawPos)) continue;
+      recordC1RowIntoIndex(
+        byPlt,
+        byIlpn,
+        rawPos,
+        normalizeIlpnCode(row[ilpnIdx]),
+        normalizePltCode(row[pltIdx])
+      );
+    }
+  }
+
+  if (Object.keys(byPlt).length === 0 && Object.keys(byIlpn).length === 0) {
+    return undefined;
+  }
+  return { byPlt, byIlpn };
 }
 
 export function extractTransientData(
@@ -1219,10 +1427,10 @@ export function extractTransientData(
 
     const rawPos = (posCell?.formatted || String(posCell?.raw ?? '')).trim();
     const qty = parseFlexibleNumber(qtyCell?.raw ?? qtyCell?.formatted ?? 0, true);
-    let ilpn = (ilpnCell?.formatted || String(ilpnCell?.raw ?? '')).trim();
+    let ilpn = normalizeIlpnCode(ilpnCell) ?? '';
     const finalPlt = normalizePltCode(pltCell) ?? undefined;
 
-    if (!ilpn || ilpn === '-' || ilpn === '') {
+    if (!ilpn) {
       for (let c = 0; c < row.length; c++) {
         if (c === pltIdx) continue;
         const val = (row[c]?.formatted || String(row[c]?.raw ?? '')).trim();
