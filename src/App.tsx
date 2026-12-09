@@ -81,11 +81,13 @@ import {
 import { getRealWorldMonthlyTheme, type MonthlyVisualTheme } from './utils/monthlyTheme';
 import {
   buildShareUrl,
+  C1_KARDEX_DOC_ID,
   clearCloudGeneralStockReports,
   clearCloudPanelSnapshots,
   clearCloudSorterSnapshots,
   clearSessionReadCache,
   compactSnapshotForCloud,
+  computeC1KardexSyncSignature,
   computeGeneralStockMappingHash,
   computeGeneralStockReportHash,
   computePickingSnapshotHash,
@@ -96,17 +98,21 @@ import {
   getTabDocIdForGeneralStock,
   getTabDocIdForSnapshots,
   getTabDocIdForSorter,
+  hydrateC1KardexBundle,
   hydrateGeneralBundle,
   hydrateSnapshotsBundle,
   hydrateSorterBundle,
   isReadOnlyQueryParam,
+  loadCloudC1Kardex,
   loadCloudGeneralStock,
   loadCloudDeParaMapping,
   loadCloudPanelSnapshots,
   loadCloudSorterSnapshots,
+  publishC1KardexToCloud,
   publishGeneralStockToCloud,
   publishSnapshotsToCloud,
   publishSorterSnapshotsToCloud,
+  readCachedCloudC1Kardex,
   readCachedCloudGeneralStock,
   readCachedCloudPanelSnapshots,
   readCachedCloudSorterSnapshots,
@@ -115,6 +121,7 @@ import {
   rehydrateCloudSnapshot,
   rehydrateDeParaDoc,
   sanitizeFirestoreId,
+  SNAPSHOT_BUNDLE_FORMAT_VERSION,
 } from './utils/cloudSync';
 import {
   detectDefaultSorterCriteria,
@@ -636,6 +643,7 @@ function AppContent() {
     const general = readCachedCloudGeneralStock(panelId);
     const rec = readCachedCloudPanelSnapshots(getSectorCloudPanelId(panelId, 'recebimento'));
     const exp = readCachedCloudPanelSnapshots(getSectorCloudPanelId(panelId, 'expedicao'));
+    const c1Kardex = readCachedCloudC1Kardex();
     const mapping = general?.mapping || readCachedDeParaMapping() || getDefaultGeneralStockMapping();
     const rawGenReports = general?.reports && general.reports.length > 0 ? general.reports : [];
     const generalReports =
@@ -667,6 +675,7 @@ function AppContent() {
       mapping,
       rec,
       exp,
+      c1Kardex,
       hasAnyCache,
     };
   }, [panelId]);
@@ -677,8 +686,10 @@ function AppContent() {
   );
   const [cloudSnapshotHashes, setCloudSnapshotHashes] = useState<Map<string, string>>(() => {
     const map = new Map<string, string>();
-    for (const s of initialCache.picking?.snapshots || []) {
-      map.set(sanitizeFirestoreId(s.id), computePickingSnapshotHash(s));
+    if (initialCache.picking?.formatVersion === SNAPSHOT_BUNDLE_FORMAT_VERSION) {
+      for (const s of initialCache.picking?.snapshots || []) {
+        map.set(sanitizeFirestoreId(s.id), computePickingSnapshotHash(s));
+      }
     }
     return map;
   });
@@ -689,6 +700,7 @@ function AppContent() {
     () => initialCache.picking?.ownerUid || null
   );
   const [storageReady, setStorageReady] = useState(true);
+  const [bootstrapDone, setBootstrapDone] = useState(false);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
   const [isRefreshingShared, setIsRefreshingShared] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
@@ -713,6 +725,7 @@ function AppContent() {
     general: true,
     rec: true,
     exp: true,
+    c1Kardex: true,
   });
 
   const [quotaExceeded, setQuotaExceeded] = useState(isFirestoreQuotaExceeded());
@@ -857,7 +870,14 @@ function AppContent() {
   });
   const [confirmClearExp, setConfirmClearExp] = useState(false);
   const lastAutoExpSyncKeyRef = useRef<string>('');
-  const [c1KardexFiles, setC1KardexFiles] = useState<C1KardexFileRecord[]>([]);
+  const [c1KardexFiles, setC1KardexFiles] = useState<C1KardexFileRecord[]>(
+    () => initialCache.c1Kardex.files
+  );
+  const [cloudC1KardexSig, setCloudC1KardexSig] = useState<string>(
+    () => initialCache.c1Kardex.sig
+  );
+  const [isSyncingC1Kardex, setIsSyncingC1Kardex] = useState(false);
+  const lastAutoC1SyncKeyRef = useRef<string>('');
 
   const [activeModuleTab, setActiveModuleTab] = useState<ModuleTab>('estoque_geral');
   const [generalExpanded, setGeneralExpanded] = useState(false);
@@ -907,60 +927,106 @@ function AppContent() {
     const recDocId = getTabDocIdForSnapshots(getSectorCloudPanelId(panelId, 'recebimento')).docId;
     const expDocId = getTabDocIdForSnapshots(getSectorCloudPanelId(panelId, 'expedicao')).docId;
 
+    const onListenError = (err: unknown) => {
+      markQuotaStateIfNeeded(err);
+    };
+
     const unsubs = [
-      onSnapshot(doc(db, 'panels', pickingDocId), (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as any;
-          applyCloudPickingResult(hydrateSnapshotsBundle(data));
-          setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
-        }
-      }),
-      onSnapshot(doc(db, 'panels', sorterDocId), (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as any;
-          applyCloudSorterResult(hydrateSorterBundle(data));
-          setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
-        }
-      }),
-      onSnapshot(doc(db, 'panels', generalDocId), async (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as any;
-          const cloudMap = await loadCloudDeParaMapping(true);
-          applyCloudGeneralResult({
-            exists: true,
-            isPublished: true,
-            ownerUid: data.ownerUid || null,
-            reports: (data.reports || []).map(rehydrateCloudGeneralStockReport),
-            mapping: cloudMap,
-          });
-          setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
-        }
-      }),
-      onSnapshot(doc(db, 'panels', DEPARA_DOC_ID), (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as any;
-          const mapped = rehydrateDeParaDoc(data);
-          if (mapped) {
-            setGeneralStockMapping(mapped);
-            generalStockMappingRef.current = mapped;
+      onSnapshot(
+        doc(db, 'panels', pickingDocId),
+        (snap) => {
+          if (snap.exists()) {
+            const data = snap.data() as any;
+            clearSessionReadCache();
+            applyCloudPickingResult(hydrateSnapshotsBundle(data));
+            setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
           }
-          setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
-        }
-      }),
-      onSnapshot(doc(db, 'panels', recDocId), (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as any;
-          applyCloudSectorResult('recebimento', hydrateSnapshotsBundle(data));
-          setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
-        }
-      }),
-      onSnapshot(doc(db, 'panels', expDocId), (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as any;
-          applyCloudSectorResult('expedicao', hydrateSnapshotsBundle(data));
-          setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
-        }
-      }),
+        },
+        onListenError
+      ),
+      onSnapshot(
+        doc(db, 'panels', C1_KARDEX_DOC_ID),
+        (snap) => {
+          if (snap.exists()) {
+            const data = snap.data() as any;
+            const hydrated = hydrateC1KardexBundle(data);
+            setC1KardexFiles(hydrated);
+            setCloudC1KardexSig(data.sig || '');
+            setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
+          }
+        },
+        onListenError
+      ),
+      onSnapshot(
+        doc(db, 'panels', sorterDocId),
+        (snap) => {
+          if (snap.exists()) {
+            const data = snap.data() as any;
+            clearSessionReadCache();
+            applyCloudSorterResult(hydrateSorterBundle(data));
+            setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
+          }
+        },
+        onListenError
+      ),
+      onSnapshot(
+        doc(db, 'panels', generalDocId),
+        async (snap) => {
+          if (snap.exists()) {
+            const data = snap.data() as any;
+            clearSessionReadCache();
+            const cloudMap = await loadCloudDeParaMapping(true);
+            applyCloudGeneralResult({
+              exists: true,
+              isPublished: true,
+              ownerUid: data.ownerUid || null,
+              reports: (data.reports || []).map(rehydrateCloudGeneralStockReport),
+              mapping: cloudMap,
+            });
+            setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
+          }
+        },
+        onListenError
+      ),
+      onSnapshot(
+        doc(db, 'panels', DEPARA_DOC_ID),
+        (snap) => {
+          if (snap.exists()) {
+            const data = snap.data() as any;
+            const mapped = rehydrateDeParaDoc(data);
+            if (mapped) {
+              setGeneralStockMapping(mapped);
+              generalStockMappingRef.current = mapped;
+            }
+            setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
+          }
+        },
+        onListenError
+      ),
+      onSnapshot(
+        doc(db, 'panels', recDocId),
+        (snap) => {
+          if (snap.exists()) {
+            const data = snap.data() as any;
+            clearSessionReadCache();
+            applyCloudSectorResult('recebimento', hydrateSnapshotsBundle(data));
+            setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
+          }
+        },
+        onListenError
+      ),
+      onSnapshot(
+        doc(db, 'panels', expDocId),
+        (snap) => {
+          if (snap.exists()) {
+            const data = snap.data() as any;
+            clearSessionReadCache();
+            applyCloudSectorResult('expedicao', hydrateSnapshotsBundle(data));
+            setLastCloudUpdate(new Date().toLocaleTimeString('pt-BR'));
+          }
+        },
+        onListenError
+      ),
     ];
 
     return () => {
@@ -1136,8 +1202,13 @@ function AppContent() {
   ) => {
     const syncedHashes = new Map<string, string>();
     const cloudReports = generalCloudResult?.reports || [];
-    const cachedGenReports = readCachedCloudGeneralStock(panelId)?.reports || [];
-    const mergedList = deduplicateGeneralStockFilesByReportDate([...cloudReports, ...cachedGenReports]);
+    const mergedList =
+      isSharedLinkMode && generalCloudResult?.exists
+        ? deduplicateGeneralStockFilesByReportDate(cloudReports)
+        : deduplicateGeneralStockFilesByReportDate([
+            ...cloudReports,
+            ...(readCachedCloudGeneralStock(panelId)?.reports || []),
+          ]);
     const list = mergedList.length > 0 ? mergedList : generalStockFiles;
 
     const cloudMapping =
@@ -1239,10 +1310,11 @@ function AppContent() {
         markQuotaStateIfNeeded(err);
         return null;
       };
-      // Carrega simultaneamente (Promise.all) os 6 documentos (estoque_geral, picking, sorter, recebimento, expedicao, depara_mapa) direto do servidor
+      // Carrega simultaneamente (Promise.all) os 7 documentos (estoque_geral, picking, c1_kardex, sorter, recebimento, expedicao, depara_mapa) direto do servidor
       const [
         generalCloudResult,
         cloudResult,
+        c1KardexCloudResult,
         sorterCloudResult,
         recCloudResult,
         expCloudResult,
@@ -1250,6 +1322,7 @@ function AppContent() {
       ] = await Promise.all([
         loadCloudGeneralStock('estoque_geral', forceServer).catch(handleRefreshErr),
         loadCloudPanelSnapshots('picking', forceServer).catch(handleRefreshErr),
+        loadCloudC1Kardex(forceServer).catch(handleRefreshErr),
         loadCloudSorterSnapshots('sorter', forceServer).catch(handleRefreshErr),
         loadCloudPanelSnapshots('recebimento', forceServer).catch(handleRefreshErr),
         loadCloudPanelSnapshots('expedicao', forceServer).catch(handleRefreshErr),
@@ -1258,6 +1331,13 @@ function AppContent() {
       if (cloudResult) {
         cloudBootstrapOkRef.current.picking = true;
         applyCloudPickingResult(cloudResult);
+      }
+      if (c1KardexCloudResult) {
+        cloudBootstrapOkRef.current.c1Kardex = true;
+        if (c1KardexCloudResult.exists || isSharedLinkMode) {
+          setC1KardexFiles(c1KardexCloudResult.files);
+          setCloudC1KardexSig(c1KardexCloudResult.sig);
+        }
       }
       if (sorterCloudResult) {
         cloudBootstrapOkRef.current.sorter = true;
@@ -1309,6 +1389,7 @@ function AppContent() {
         localC1KardexLoaded,
         generalCloudResult,
         cloudResult,
+        c1KardexCloudResult,
         sorterCloudResult,
         recCloudResult,
         expCloudResult,
@@ -1325,6 +1406,7 @@ function AppContent() {
         isSharedLinkMode ? Promise.resolve([] as C1KardexFileRecord[]) : loadAllC1KardexFiles(),
         loadCloudGeneralStock('estoque_geral', isSharedLinkMode).catch(handleBootstrapErr('Estoque Geral')),
         loadCloudPanelSnapshots('picking', isSharedLinkMode).catch(handleBootstrapErr('Picking')),
+        loadCloudC1Kardex(isSharedLinkMode).catch(handleBootstrapErr('Kardex C1-')),
         loadCloudSorterSnapshots('sorter', isSharedLinkMode).catch(handleBootstrapErr('Sorter')),
         loadCloudPanelSnapshots('recebimento', isSharedLinkMode).catch(handleBootstrapErr('Recebimento')),
         loadCloudPanelSnapshots('expedicao', isSharedLinkMode).catch(handleBootstrapErr('Expedição')),
@@ -1417,13 +1499,21 @@ function AppContent() {
           if (d !== 0) return d;
           return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
         });
-        setC1KardexFiles(sortedKardex);
+        if (sortedKardex.length === 0 && c1KardexCloudResult?.files?.length) {
+          setC1KardexFiles(c1KardexCloudResult.files);
+        } else {
+          setC1KardexFiles(sortedKardex);
+        }
+        setCloudC1KardexSig(c1KardexCloudResult?.sig || '');
 
         if (newlyIndexed.length > 0) {
           for (const recToSave of newlyIndexed) {
             void saveC1KardexFile(recToSave);
           }
         }
+      } else {
+        setC1KardexFiles(c1KardexCloudResult?.files || initialCache.c1Kardex.files || []);
+        setCloudC1KardexSig(c1KardexCloudResult?.sig || '');
       }
 
       if (deparaResult) {
@@ -1437,17 +1527,22 @@ function AppContent() {
         general: generalCloudResult !== null,
         rec: recCloudResult !== null,
         exp: expCloudResult !== null,
+        c1Kardex: c1KardexCloudResult !== null,
       };
 
       // PICKING merge (indexado por Data do Relatório)
       const mergedMap = new Map<string, SavedSnapshot>();
       const syncedHashes = new Map<string, string>();
+      const isPickingCloudPackedV4 =
+        cloudResult?.formatVersion === SNAPSHOT_BUNDLE_FORMAT_VERSION;
 
       if (cloudResult?.snapshots) {
         for (const cs of cloudResult.snapshots) {
           const sid = sanitizeFirestoreId(cs.id);
           mergedMap.set(sid, cs);
-          syncedHashes.set(sid, computePickingSnapshotHash(cs));
+          if (isPickingCloudPackedV4 || isSharedLinkMode) {
+            syncedHashes.set(sid, computePickingSnapshotHash(cs));
+          }
         }
       }
 
@@ -1614,11 +1709,15 @@ function AppContent() {
       // RECEBIMENTO merge
       const mergedRecMap = new Map<string, SavedSnapshot>();
       const syncedRecHashes = new Map<string, string>();
+      const isRecCloudPackedV4 =
+        recCloudResult?.formatVersion === SNAPSHOT_BUNDLE_FORMAT_VERSION;
       if (recCloudResult?.snapshots) {
         for (const cs of recCloudResult.snapshots) {
           const sid = sanitizeFirestoreId(cs.id);
           mergedRecMap.set(sid, cs);
-          syncedRecHashes.set(sid, computePickingSnapshotHash(cs));
+          if (isRecCloudPackedV4 || isSharedLinkMode) {
+            syncedRecHashes.set(sid, computePickingSnapshotHash(cs));
+          }
         }
       }
       if (!isSharedLinkMode) {
@@ -1644,11 +1743,15 @@ function AppContent() {
       // EXPEDIÇÃO merge
       const mergedExpMap = new Map<string, SavedSnapshot>();
       const syncedExpHashes = new Map<string, string>();
+      const isExpCloudPackedV4 =
+        expCloudResult?.formatVersion === SNAPSHOT_BUNDLE_FORMAT_VERSION;
       if (expCloudResult?.snapshots) {
         for (const cs of expCloudResult.snapshots) {
           const sid = sanitizeFirestoreId(cs.id);
           mergedExpMap.set(sid, cs);
-          syncedExpHashes.set(sid, computePickingSnapshotHash(cs));
+          if (isExpCloudPackedV4 || isSharedLinkMode) {
+            syncedExpHashes.set(sid, computePickingSnapshotHash(cs));
+          }
         }
       }
       if (!isSharedLinkMode) {
@@ -1776,6 +1879,7 @@ function AppContent() {
 
       setMainSection('overview');
       setStorageReady(true);
+      setBootstrapDone(true);
     }
 
     void bootstrap();
@@ -1785,14 +1889,14 @@ function AppContent() {
     };
   }, [panelId, isSharedLinkMode]);
 
-  // Re-fetch automatically when a shared viewer returns after >= 10 minutes (quota-safe)
+  // Re-fetch automatically when a shared viewer returns after >= 60 seconds (quota-safe)
   useEffect(() => {
     if (!isSharedLinkMode) return;
     const onVisibility = () => {
       if (document.visibilityState !== 'visible') return;
       if (isFirestoreQuotaExceeded()) return;
       const now = Date.now();
-      if (now - lastVisibilityRefreshMsRef.current < 10 * 60 * 1000) return;
+      if (now - lastVisibilityRefreshMsRef.current < 60 * 1000) return;
       lastVisibilityRefreshMsRef.current = now;
       void refreshSharedFromServer(true);
     };
@@ -1871,6 +1975,17 @@ function AppContent() {
       return cloudHash !== computePickingSnapshotHash(s);
     });
   }, [expSnapshots, expCloudHashes]);
+
+  const c1KardexSyncSignature = useMemo(
+    () => computeC1KardexSyncSignature(snapshots, c1KardexFiles),
+    [snapshots, c1KardexFiles]
+  );
+
+  const needsC1KardexPublish = useMemo(() => {
+    const hasRealPicking = snapshots.some((s) => !isDemoId(s.id));
+    if (!hasRealPicking || c1KardexFiles.length === 0) return false;
+    return cloudC1KardexSig !== c1KardexSyncSignature;
+  }, [snapshots, c1KardexFiles, cloudC1KardexSig, c1KardexSyncSignature]);
 
   // Sem listeners onSnapshot contínuos para garantir no máximo 1 leitura por aba na nuvem.
 
@@ -2020,10 +2135,42 @@ function AppContent() {
     }
   };
 
+  const syncC1KardexToCloud = async (
+    snapshotsToUse: SavedSnapshot[] = snapshots,
+    kardexToUse: C1KardexFileRecord[] = c1KardexFiles,
+    generalToUse: GeneralStockFileRecord[] = generalStockFiles,
+    ownerUid: string = getEffectiveOwnerUid(cloudPanelOwnerUid)
+  ): Promise<boolean> => {
+    const realPicking = snapshotsToUse.filter((s) => !isDemoId(s.id));
+    if (realPicking.length === 0 || kardexToUse.length === 0) return true;
+    if (isFirestoreQuotaExceeded()) {
+      return false;
+    }
+    setIsSyncingC1Kardex(true);
+    try {
+      const res = await publishC1KardexToCloud(
+        panelId,
+        realPicking,
+        kardexToUse,
+        generalToUse,
+        ownerUid
+      );
+      cloudBootstrapOkRef.current.c1Kardex = true;
+      setCloudC1KardexSig(res.sig);
+      return res.ok;
+    } catch (err) {
+      if (markQuotaStateIfNeeded(err)) return false;
+      console.warn('Não foi possível sincronizar o histórico C1- na nuvem agora:', err);
+      return false;
+    } finally {
+      setIsSyncingC1Kardex(false);
+    }
+  };
+
   // Auto-sync any locally stored or newly uploaded PICKING snapshots directly (1 doc por aba)
   useEffect(() => {
     if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
-    if (!storageReady || !cloudBootstrapOkRef.current.picking) return;
+    if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.picking) return;
     if (!needsCloudPublish || isSyncingCloud) return;
     const ownerUid = getEffectiveOwnerUid(cloudPanelOwnerUid);
     const attemptKey = `${ownerUid}::${snapshotSyncSignature}`;
@@ -2033,6 +2180,7 @@ function AppContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isSharedLinkMode,
+    bootstrapDone,
     storageReady,
     currentUser,
     needsCloudPublish,
@@ -2040,10 +2188,31 @@ function AppContent() {
     quotaExceeded,
   ]);
 
+  // Auto-sync compact C1- Kardex history so shared read-only links display Origem C1- and PLT
+  useEffect(() => {
+    if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
+    if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.c1Kardex) return;
+    if (!needsC1KardexPublish || isSyncingC1Kardex) return;
+    const ownerUid = getEffectiveOwnerUid(cloudPanelOwnerUid);
+    const attemptKey = `${ownerUid}::${c1KardexSyncSignature}`;
+    if (lastAutoC1SyncKeyRef.current === attemptKey) return;
+    lastAutoC1SyncKeyRef.current = attemptKey;
+    void syncC1KardexToCloud(snapshots, c1KardexFiles, generalStockFiles, ownerUid);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isSharedLinkMode,
+    bootstrapDone,
+    storageReady,
+    currentUser,
+    needsC1KardexPublish,
+    c1KardexSyncSignature,
+    quotaExceeded,
+  ]);
+
   // Auto-sync any locally stored or newly uploaded SORTER snapshots directly (1 doc por aba)
   useEffect(() => {
     if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
-    if (!storageReady || !cloudBootstrapOkRef.current.sorter) return;
+    if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.sorter) return;
     if (!needsSorterCloudPublish || isSyncingSorterCloud) return;
     const ownerUid = getEffectiveOwnerUid(sorterCloudOwnerUid);
     const attemptKey = `${ownerUid}::${sorterSyncSignature}`;
@@ -2053,6 +2222,7 @@ function AppContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isSharedLinkMode,
+    bootstrapDone,
     storageReady,
     currentUser,
     needsSorterCloudPublish,
@@ -2063,7 +2233,7 @@ function AppContent() {
   // Auto-sync any locally stored or newly uploaded ESTOQUE GERAL files/mapping directly
   useEffect(() => {
     if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
-    if (!storageReady || !cloudBootstrapOkRef.current.general) return;
+    if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.general) return;
     if (!needsGeneralCloudPublish || isSyncingGeneralCloud) return;
     const ownerUid = getEffectiveOwnerUid(generalCloudOwnerUid);
     const attemptKey = `${ownerUid}::${generalSyncSignature}`;
@@ -2073,6 +2243,7 @@ function AppContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isSharedLinkMode,
+    bootstrapDone,
     storageReady,
     currentUser,
     needsGeneralCloudPublish,
@@ -2133,7 +2304,7 @@ function AppContent() {
   // Auto-sync RECEBIMENTO directly
   useEffect(() => {
     if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
-    if (!storageReady || !cloudBootstrapOkRef.current.rec) return;
+    if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.rec) return;
     if (!needsRecCloudPublish || isSyncingRecCloud) return;
     const ownerUid = getEffectiveOwnerUid(recCloudOwnerUid);
     const attemptKey = `${ownerUid}::${recSyncSignature}`;
@@ -2143,6 +2314,7 @@ function AppContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isSharedLinkMode,
+    bootstrapDone,
     storageReady,
     currentUser,
     needsRecCloudPublish,
@@ -2153,7 +2325,7 @@ function AppContent() {
   // Auto-sync EXPEDIÇÃO directly
   useEffect(() => {
     if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
-    if (!storageReady || !cloudBootstrapOkRef.current.exp) return;
+    if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.exp) return;
     if (!needsExpCloudPublish || isSyncingExpCloud) return;
     const ownerUid = getEffectiveOwnerUid(expCloudOwnerUid);
     const attemptKey = `${ownerUid}::${expSyncSignature}`;
@@ -2163,6 +2335,7 @@ function AppContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isSharedLinkMode,
+    bootstrapDone,
     storageReady,
     currentUser,
     needsExpCloudPublish,
@@ -2366,6 +2539,7 @@ function AppContent() {
     if (items.length === 0) return;
 
     const createdSnapshots: SavedSnapshot[] = [];
+    const createdKardexRecords: C1KardexFileRecord[] = [];
     let hasExistingBaseline = snapshots.some((s) => Boolean(s.isBaseline));
     const baseTimestamp = Date.now();
 
@@ -2444,16 +2618,22 @@ function AppContent() {
           byIlpn: extractedC1Index.byIlpn,
         };
         await saveC1KardexFile(kRec);
-        setC1KardexFiles((prev) => {
-          const map = new Map(prev.map((x) => [x.id, x]));
-          map.set(kRec.id, kRec);
-          return Array.from(map.values()).sort((a, b) => {
-            const d = b.reportDateIso.localeCompare(a.reportDateIso);
-            if (d !== 0) return d;
-            return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
-          });
-        });
+        createdKardexRecords.push(kRec);
       }
+    }
+
+    let nextKardexList = c1KardexFiles;
+    if (createdKardexRecords.length > 0) {
+      const kMap = new Map(c1KardexFiles.map((x) => [x.id, x]));
+      for (const rec of createdKardexRecords) {
+        kMap.set(rec.id, rec);
+      }
+      nextKardexList = Array.from(kMap.values()).sort((a, b) => {
+        const d = b.reportDateIso.localeCompare(a.reportDateIso);
+        if (d !== 0) return d;
+        return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
+      });
+      setC1KardexFiles(nextKardexList);
     }
 
     const nextList = deduplicateSnapshotsByReportDate([
@@ -2502,10 +2682,20 @@ function AppContent() {
           )} · Corte D-1: até ${formatIsoDatePtBr(getSnapshotCutoffDateKey(firstCreated))})`
         : `${createdSnapshots.length} arquivos lidos em PICKING (Datas do Relatório: ${uniqueDates})`;
 
-    // Salva todo o estado consolidado da aba PICKING em 1 único documento na nuvem
-    const ok = await syncSnapshotsToCloud(nextList, ownerUid);
+    // Salva todo o estado consolidado da aba PICKING + histórico C1- na nuvem
+    const [ok, okC1] = await Promise.all([
+      syncSnapshotsToCloud(nextList, ownerUid),
+      nextKardexList.length > 0
+        ? syncC1KardexToCloud(nextList, nextKardexList, generalStockFiles, ownerUid)
+        : Promise.resolve(true),
+    ]);
     if (!ok) {
       lastAutoSyncKeyRef.current = '';
+    }
+    if (!okC1) {
+      lastAutoC1SyncKeyRef.current = '';
+    } else if (nextKardexList.length > 0) {
+      lastAutoC1SyncKeyRef.current = `${ownerUid}::${computeC1KardexSyncSignature(nextList, nextKardexList)}`;
     }
     setUploadNotice(
       ok
@@ -2617,6 +2807,7 @@ function AppContent() {
       mappingOverride ?? generalStockMappingRef.current ?? generalStockMapping;
     const ownerUid = getEffectiveOwnerUid(generalCloudOwnerUid);
     const createdRecords: GeneralStockFileRecord[] = [];
+    const createdKardexRecords: C1KardexFileRecord[] = [];
     const baseTimestamp = Date.now();
 
     for (let i = 0; i < items.length; i++) {
@@ -2663,16 +2854,22 @@ function AppContent() {
           byIlpn: extractedC1Index.byIlpn,
         };
         await saveC1KardexFile(kRec);
-        setC1KardexFiles((prev) => {
-          const map = new Map(prev.map((x) => [x.id, x]));
-          map.set(kRec.id, kRec);
-          return Array.from(map.values()).sort((a, b) => {
-            const d = b.reportDateIso.localeCompare(a.reportDateIso);
-            if (d !== 0) return d;
-            return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
-          });
-        });
+        createdKardexRecords.push(kRec);
       }
+    }
+
+    let nextKardexList = c1KardexFiles;
+    if (createdKardexRecords.length > 0) {
+      const kMap = new Map(c1KardexFiles.map((x) => [x.id, x]));
+      for (const rec of createdKardexRecords) {
+        kMap.set(rec.id, rec);
+      }
+      nextKardexList = Array.from(kMap.values()).sort((a, b) => {
+        const d = b.reportDateIso.localeCompare(a.reportDateIso);
+        if (d !== 0) return d;
+        return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
+      });
+      setC1KardexFiles(nextKardexList);
     }
 
     const existingNonDemo = generalStockFiles.filter((r) => !isDemoId(r.id));
@@ -2724,9 +2921,19 @@ function AppContent() {
         : `${createdRecords.length} relatórios processados em ESTOQUE GERAL.`;
     const baseNotice = mappingNoticePrefix ? `${mappingNoticePrefix} · ${reportMsg}` : reportMsg;
 
-    const ok = await syncGeneralStockToCloud(nextList, effectiveMapping, ownerUid);
+    const [ok, okC1] = await Promise.all([
+      syncGeneralStockToCloud(nextList, effectiveMapping, ownerUid),
+      createdKardexRecords.length > 0 && snapshots.some((s) => !isDemoId(s.id))
+        ? syncC1KardexToCloud(snapshots, nextKardexList, nextList, ownerUid)
+        : Promise.resolve(true),
+    ]);
     if (!ok) {
       lastAutoGeneralSyncKeyRef.current = '';
+    }
+    if (!okC1) {
+      lastAutoC1SyncKeyRef.current = '';
+    } else if (createdKardexRecords.length > 0 && snapshots.some((s) => !isDemoId(s.id))) {
+      lastAutoC1SyncKeyRef.current = `${ownerUid}::${computeC1KardexSyncSignature(snapshots, nextKardexList)}`;
     }
     setUploadNotice(
       ok
@@ -3764,6 +3971,7 @@ function AppContent() {
     lastAutoGeneralSyncKeyRef.current = '';
     lastAutoRecSyncKeyRef.current = '';
     lastAutoExpSyncKeyRef.current = '';
+    lastAutoC1SyncKeyRef.current = '';
 
     let publishedNow = false;
     const generalNeedsSync =
@@ -3783,6 +3991,9 @@ function AppContent() {
     const expNeedsSync =
       needsExpCloudPublish ||
       (expSnapshots.some((s) => !isDemoId(s.id)) && expCloudHashes.size === 0);
+    const c1NeedsSync =
+      needsC1KardexPublish ||
+      (c1KardexFiles.length > 0 && snapshots.some((s) => !isDemoId(s.id)) && !cloudC1KardexSig);
 
     if (!isFirestoreQuotaExceeded()) {
       if (generalNeedsSync && (generalStockFiles.some((f) => !isDemoId(f.id)) || generalStockMapping)) {
@@ -3800,6 +4011,15 @@ function AppContent() {
           getEffectiveOwnerUid(cloudPanelOwnerUid)
         );
         if (!okPicking) return;
+        publishedNow = true;
+      }
+      if (c1NeedsSync && c1KardexFiles.length > 0 && snapshots.some((s) => !isDemoId(s.id))) {
+        await syncC1KardexToCloud(
+          snapshots,
+          c1KardexFiles,
+          generalStockFiles,
+          getEffectiveOwnerUid(cloudPanelOwnerUid)
+        );
         publishedNow = true;
       }
       if (sorterNeedsSync && sorterSnapshots.some((s) => !isDemoId(s.id))) {
@@ -3858,7 +4078,11 @@ function AppContent() {
       setTimeout(() => setShareCopied(false), 2600);
     }
 
-    setUploadNotice('Link de leitura copiado!');
+    setUploadNotice(
+      publishedNow
+        ? 'Dados atualizados na nuvem e link de leitura copiado!'
+        : 'Link de leitura copiado!'
+    );
     setTimeout(() => setUploadNotice(null), 3000);
   };
 
@@ -3866,13 +4090,22 @@ function AppContent() {
     if (isFirestoreQuotaExceeded()) return;
     setIsSyncingAll(true);
     setCloudError(null);
+    lastAutoSyncKeyRef.current = '';
+    lastAutoSorterSyncKeyRef.current = '';
+    lastAutoGeneralSyncKeyRef.current = '';
+    lastAutoRecSyncKeyRef.current = '';
+    lastAutoExpSyncKeyRef.current = '';
+    lastAutoC1SyncKeyRef.current = '';
     try {
-      await Promise.all([
+      const results = await Promise.all([
         generalStockFiles.length > 0 || generalStockMapping
           ? syncGeneralStockToCloud(generalStockFiles, generalStockMapping, getEffectiveOwnerUid(generalCloudOwnerUid))
           : Promise.resolve(true),
         snapshots.length > 0
           ? syncSnapshotsToCloud(snapshots, getEffectiveOwnerUid(cloudPanelOwnerUid))
+          : Promise.resolve(true),
+        c1KardexFiles.length > 0 && snapshots.some((s) => !isDemoId(s.id))
+          ? syncC1KardexToCloud(snapshots, c1KardexFiles, generalStockFiles, getEffectiveOwnerUid(cloudPanelOwnerUid))
           : Promise.resolve(true),
         sorterSnapshots.length > 0
           ? syncSorterSnapshotsToCloud(sorterSnapshots, getEffectiveOwnerUid(sorterCloudOwnerUid))
@@ -3884,11 +4117,15 @@ function AppContent() {
           ? syncSectorSnapshotsToCloud('expedicao', expSnapshots, getEffectiveOwnerUid(expCloudOwnerUid))
           : Promise.resolve(true),
       ]);
-      setSyncAllSuccess(true);
-      setUploadNotice('Sincronização concluída: todas as 5 abas foram enviadas para a nuvem com sucesso!');
-      setTimeout(() => setSyncAllSuccess(false), 3000);
-      setTimeout(() => setUploadNotice(null), 3500);
-    } catch (err) {
+      if (results.every(Boolean)) {
+        setSyncAllSuccess(true);
+        setUploadNotice('Sincronização concluída: todas as abas e o histórico C1- foram enviados para o link compartilhado!');
+        setTimeout(() => setSyncAllSuccess(false), 3000);
+        setTimeout(() => setUploadNotice(null), 3500);
+      } else {
+        setCloudError('Algumas abas não puderam ser sincronizadas agora. Tente novamente.');
+      }
+    } catch {
       setCloudError('Não foi possível sincronizar todas as abas na nuvem.');
     } finally {
       setIsSyncingAll(false);

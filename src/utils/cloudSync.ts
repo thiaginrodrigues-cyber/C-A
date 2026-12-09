@@ -15,6 +15,7 @@ import {
   markFirestoreQuotaExceeded,
 } from '../firebase';
 import type {
+  C1KardexFileRecord,
   CriteriaConfig,
   GeneralStockCloudBucket,
   GeneralStockFileRecord,
@@ -23,12 +24,17 @@ import type {
   ParsedCell,
   ParsedSheetData,
   SavedSnapshot,
+  SheetC1IlpnEntry,
   SorterCloudBucket,
   SorterCriteriaConfig,
   SorterSavedSnapshot,
   TransientFamily,
 } from '../types/warehouse';
-import { colLetterToIndex, extractTransientData } from './excelParser';
+import {
+  colLetterToIndex,
+  extractC1HistoryIndexFromSheet,
+  extractTransientData,
+} from './excelParser';
 import {
   buildGeneralStockCloudPayloadData,
   getReportDefaultIsoDate,
@@ -55,16 +61,39 @@ import {
 
 export const DEFAULT_PANEL_ID = 'principal';
 export const DEPARA_DOC_ID = 'depara_mapa';
+export const C1_KARDEX_DOC_ID = 'c1_kardex';
 
-const MAX_DOC_BYTES = 860_000;
+const MAX_DOC_BYTES = 720_000;
+const FALLBACK_MAX_DOC_BYTES = 460_000;
 const LOCAL_CACHE_PREFIX = 'transitolog_tab_cache_v3_';
 const DEPARA_LOCAL_CACHE_KEY = 'transitolog_depara_cloud_cache_v3';
+const C1_KARDEX_LOCAL_CACHE_KEY = 'transitolog_c1_kardex_cloud_cache_v1';
 
 // Guarantees at most 1 Firestore network read per document per session unless forceServer=true
 const sessionReadCache = new Map<string, unknown>();
 
 export function clearSessionReadCache(): void {
   sessionReadCache.clear();
+}
+
+function getUtf8ByteLength(text: string): number {
+  try {
+    if (typeof TextEncoder !== 'undefined') {
+      return new TextEncoder().encode(text).length;
+    }
+  } catch {
+    // fallback below
+  }
+  return text.length * 2;
+}
+
+function fitsWithinByteLimit(payload: unknown, limitBytes: number = MAX_DOC_BYTES): boolean {
+  try {
+    const serialized = JSON.stringify(payload);
+    return getUtf8ByteLength(serialized) <= limitBytes;
+  } catch {
+    return false;
+  }
 }
 
 export interface CloudCompactRecord {
@@ -79,9 +108,12 @@ export interface CloudCompactRecord {
   r?: number; // first 1-based Excel row number
   il?: string; // legacy ILPN
   pl?: string; // legacy single PLT
-  plts?: Record<string, number>; // ALL distinct PLTs (Coluna P / Parent LPN ID) -> summed quantity
-  ilpns?: Record<string, number>; // ALL distinct ILPNs (Coluna E) without PLT (e.g. PICSHORT) -> summed quantity
-  pltIlpns?: Record<string, Record<string, number>>; // PLT -> { ILPN (Coluna E) -> summed quantity }
+  plts?: Record<string, number>; // legacy map: ALL distinct PLTs -> summed quantity
+  ilpns?: Record<string, number>; // legacy map: ALL distinct ILPNs without PLT -> summed quantity
+  pltIlpns?: Record<string, Record<string, number>>; // legacy nested map: PLT -> { ILPN -> qty }
+  pltsP?: string; // packed "PLT\tQTY\n..." (zero dynamic Firestore map keys / index entries)
+  ilpnsP?: string; // packed "ILPN\tQTY\n..."
+  pltIlpnsP?: string; // packed "PLT\tILPN\tQTY\n..."
 }
 
 export interface CloudSnapshotDoc {
@@ -104,12 +136,15 @@ export interface CloudSnapshotDoc {
   records: CloudCompactRecord[];
 }
 
+export const SNAPSHOT_BUNDLE_FORMAT_VERSION = 'packed_v4';
+
 export interface CloudTabSnapshotsBundleDoc {
   id: string;
   panelId: string;
   tab: 'picking' | 'recebimento' | 'expedicao';
   ownerUid: string;
   isPublished: boolean;
+  formatVersion?: string;
   baselineSnapshotId: string;
   latestSnapshotId: string;
   snapshots: CloudSnapshotDoc[];
@@ -119,6 +154,7 @@ export interface CloudPanelLoadResult {
   exists: boolean;
   isPublished: boolean;
   ownerUid: string | null;
+  formatVersion?: string;
   baselineSnapshotId: string;
   latestSnapshotId: string;
   snapshots: SavedSnapshot[];
@@ -454,12 +490,31 @@ function sanitizeFirestorePayload<T>(obj: T): T {
   return obj;
 }
 
-async function writeSingleDocQuietly(
+interface WriteDocResult {
+  ok: boolean;
+  quotaExceeded?: boolean;
+  isSizeOrInvalidArg?: boolean;
+  error?: unknown;
+}
+
+function isFirestoreSizeOrInvalidArgError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code ?? '')
+      : '';
+  return (
+    code === 'invalid-argument' ||
+    /exceeds the maximum allowed size|too many index entries|invalid-argument/i.test(msg)
+  );
+}
+
+async function writeSingleDocWithStatus(
   ref: DocumentReference,
   payload: Record<string, unknown>
-): Promise<boolean> {
+): Promise<WriteDocResult> {
   if (isFirestoreQuotaExceeded()) {
-    return false;
+    return { ok: false, quotaExceeded: true };
   }
   try {
     const sanitized = sanitizeFirestorePayload(payload) as Record<string, unknown>;
@@ -467,15 +522,27 @@ async function writeSingleDocQuietly(
       ...sanitized,
       updatedAt: serverTimestamp(),
     });
-    return true;
+    return { ok: true };
   } catch (err) {
     if (isQuotaExceededError(err)) {
       markFirestoreQuotaExceeded();
-      return false;
+      return { ok: false, quotaExceeded: true, error: err };
     }
     console.warn('Falha ao salvar documento consolidado no Firestore:', err);
-    return false;
+    return {
+      ok: false,
+      isSizeOrInvalidArg: isFirestoreSizeOrInvalidArgError(err),
+      error: err,
+    };
   }
+}
+
+async function writeSingleDocQuietly(
+  ref: DocumentReference,
+  payload: Record<string, unknown>
+): Promise<boolean> {
+  const res = await writeSingleDocWithStatus(ref, payload);
+  return res.ok;
 }
 
 export function isInvalidLegacyGeneralDemoReport(report: GeneralStockFileRecord): boolean {
@@ -507,7 +574,7 @@ export function computePickingSnapshotHash(s: SavedSnapshot): string {
     s.workbook.sheets[0];
   const sheetName = sheet?.name || '';
   return [
-    'plts_ilpns_v3',
+    'plts_ilpns_packed_v4',
     sanitizeFirestoreId(s.id),
     getSnapshotReportDateKey(s),
     sheetName,
@@ -535,6 +602,106 @@ function isValidPltKey(val: string | undefined | null): val is string {
     upper !== 'NULL' &&
     upper !== 'UNDEFINED'
   );
+}
+
+function sanitizePackedToken(val: string, maxLen = 64): string {
+  return String(val ?? '')
+    .replace(/[\t\r\n]+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function packQtyMap(map: Record<string, number>): string {
+  const lines: string[] = [];
+  for (const [rawKey, rawQty] of Object.entries(map)) {
+    if (!isValidPltKey(rawKey)) continue;
+    const key = sanitizePackedToken(rawKey, 64);
+    if (!key) continue;
+    const qty = Number.isFinite(rawQty) ? Number(rawQty.toFixed(6)) : 0;
+    lines.push(`${key}\t${qty}`);
+  }
+  return lines.join('\n');
+}
+
+function unpackQtyMap(
+  packed?: string,
+  legacy?: Record<string, number>
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (typeof packed === 'string' && packed.trim() !== '' && packed.trim() !== '-') {
+    const lines = packed.split('\n');
+    for (const line of lines) {
+      if (!line) continue;
+      const tabIdx = line.indexOf('\t');
+      if (tabIdx <= 0) continue;
+      const code = line.slice(0, tabIdx).trim();
+      const qty = Number(line.slice(tabIdx + 1));
+      if (!isValidPltKey(code)) continue;
+      out[code] = (out[code] || 0) + (Number.isFinite(qty) ? qty : 0);
+    }
+    return out;
+  }
+  if (legacy && typeof legacy === 'object') {
+    for (const [code, qty] of Object.entries(legacy)) {
+      if (!isValidPltKey(code)) continue;
+      const clean = code.trim();
+      out[clean] = (out[clean] || 0) + (Number.isFinite(qty) ? qty : 0);
+    }
+  }
+  return out;
+}
+
+function packPltIlpnsMap(map: Record<string, Record<string, number>>): string {
+  const lines: string[] = [];
+  for (const [rawPlt, ilpnMap] of Object.entries(map)) {
+    if (!isValidPltKey(rawPlt) || !ilpnMap || typeof ilpnMap !== 'object') continue;
+    const plt = sanitizePackedToken(rawPlt, 64);
+    if (!plt) continue;
+    for (const [rawIlpn, rawQty] of Object.entries(ilpnMap)) {
+      if (!isValidPltKey(rawIlpn)) continue;
+      const ilpn = sanitizePackedToken(rawIlpn, 64);
+      if (!ilpn) continue;
+      const qty = Number.isFinite(rawQty) ? Number(rawQty.toFixed(6)) : 0;
+      lines.push(`${plt}\t${ilpn}\t${qty}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function unpackPltIlpnsMap(
+  packed?: string,
+  legacy?: Record<string, Record<string, number>>
+): Record<string, Record<string, number>> {
+  const out: Record<string, Record<string, number>> = {};
+  if (typeof packed === 'string' && packed.trim() !== '' && packed.trim() !== '-') {
+    const lines = packed.split('\n');
+    for (const line of lines) {
+      if (!line) continue;
+      const parts = line.split('\t');
+      if (parts.length < 3) continue;
+      const plt = parts[0]?.trim() || '';
+      const ilpn = parts[1]?.trim() || '';
+      const qty = Number(parts[2]);
+      if (!isValidPltKey(plt) || !isValidPltKey(ilpn)) continue;
+      if (!out[plt]) out[plt] = {};
+      out[plt]![ilpn] = (out[plt]![ilpn] || 0) + (Number.isFinite(qty) ? qty : 0);
+    }
+    return out;
+  }
+  if (legacy && typeof legacy === 'object') {
+    for (const [plt, childMap] of Object.entries(legacy)) {
+      if (!isValidPltKey(plt) || !childMap || typeof childMap !== 'object') continue;
+      const cleanPlt = plt.trim();
+      for (const [ilpn, qty] of Object.entries(childMap)) {
+        if (!isValidPltKey(ilpn)) continue;
+        const cleanIlpn = ilpn.trim();
+        if (!out[cleanPlt]) out[cleanPlt] = {};
+        out[cleanPlt]![cleanIlpn] =
+          (out[cleanPlt]![cleanIlpn] || 0) + (Number.isFinite(qty) ? qty : 0);
+      }
+    }
+  }
+  return out;
 }
 
 export function compactSnapshotForCloud(
@@ -653,14 +820,17 @@ export function compactSnapshotForCloud(
       n: entry.n,
       r: entry.r,
     };
-    if (Object.keys(entry.plts).length > 0) {
-      compactRec.plts = entry.plts;
+    const packedPlts = packQtyMap(entry.plts);
+    if (packedPlts) {
+      compactRec.pltsP = packedPlts;
     }
-    if (Object.keys(entry.ilpns).length > 0) {
-      compactRec.ilpns = entry.ilpns;
+    const packedIlpns = packQtyMap(entry.ilpns);
+    if (packedIlpns) {
+      compactRec.ilpnsP = packedIlpns;
     }
-    if (Object.keys(entry.pltIlpns).length > 0) {
-      compactRec.pltIlpns = entry.pltIlpns;
+    const packedPltIlpns = packPltIlpnsMap(entry.pltIlpns);
+    if (packedPltIlpns) {
+      compactRec.pltIlpnsP = packedPltIlpns;
     }
     return compactRec;
   });
@@ -756,14 +926,12 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     const totalQty = Number.isFinite(rec.q) ? rec.q : 0;
     if (totalQty < 0) continue;
 
-    const pltEntries =
-      rec.plts && typeof rec.plts === 'object'
-        ? Object.entries(rec.plts).filter(([code]) => isValidPltKey(code))
-        : [];
-    const directIlpnEntries =
-      rec.ilpns && typeof rec.ilpns === 'object'
-        ? Object.entries(rec.ilpns).filter(([code]) => isValidPltKey(code))
-        : [];
+    const decodedPlts = unpackQtyMap(rec.pltsP, rec.plts);
+    const decodedIlpns = unpackQtyMap(rec.ilpnsP, rec.ilpns);
+    const decodedPltIlpns = unpackPltIlpnsMap(rec.pltIlpnsP, rec.pltIlpns);
+
+    const pltEntries = Object.entries(decodedPlts);
+    const directIlpnEntries = Object.entries(decodedIlpns);
 
     if (pltEntries.length > 0 || directIlpnEntries.length > 0) {
       let emittedSum = 0;
@@ -772,7 +940,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
         const pltQty = Number.isFinite(pltQtyRaw) ? pltQtyRaw : 0;
         if (pltQty < 0) continue;
         const cleanPlt = pltCode.trim();
-        const childIlpnMap = rec.pltIlpns?.[pltCode] || rec.pltIlpns?.[cleanPlt];
+        const childIlpnMap = decodedPltIlpns[pltCode] || decodedPltIlpns[cleanPlt];
         const childEntries =
           childIlpnMap && typeof childIlpnMap === 'object'
             ? Object.entries(childIlpnMap).filter(([code]) => isValidPltKey(code))
@@ -911,6 +1079,7 @@ export function hydrateSnapshotsBundle(bundle: CloudTabSnapshotsBundleDoc | null
     exists: true,
     isPublished: Boolean(bundle.isPublished ?? true),
     ownerUid: bundle.ownerUid || null,
+    formatVersion: bundle.formatVersion,
     baselineSnapshotId: bundle.baselineSnapshotId || '',
     latestSnapshotId: bundle.latestSnapshotId || '',
     snapshots: sortSnapshotsChronologically(deduped),
@@ -920,7 +1089,16 @@ export function hydrateSnapshotsBundle(bundle: CloudTabSnapshotsBundleDoc | null
 function stripIlpnsFromSnapshot(snap: CloudSnapshotDoc): CloudSnapshotDoc {
   return {
     ...snap,
-    records: snap.records.map(({ ilpns: _ilpns, pltIlpns: _pltIlpns, il: _il, ...rest }) => rest),
+    records: snap.records.map(
+      ({
+        ilpns: _ilpns,
+        pltIlpns: _pltIlpns,
+        ilpnsP: _ilpnsP,
+        pltIlpnsP: _pltIlpnsP,
+        il: _il,
+        ...rest
+      }) => rest
+    ),
   };
 }
 
@@ -928,7 +1106,17 @@ function stripPltsFromSnapshot(snap: CloudSnapshotDoc): CloudSnapshotDoc {
   return {
     ...snap,
     records: snap.records.map(
-      ({ plts: _plts, ilpns: _ilpns, pltIlpns: _pltIlpns, pl: _pl, il: _il, ...rest }) => rest
+      ({
+        plts: _plts,
+        ilpns: _ilpns,
+        pltIlpns: _pltIlpns,
+        pltsP: _pltsP,
+        ilpnsP: _ilpnsP,
+        pltIlpnsP: _pltIlpnsP,
+        pl: _pl,
+        il: _il,
+        ...rest
+      }) => rest
     ),
   };
 }
@@ -937,57 +1125,58 @@ function compactSnapshotByFamily(
   snap: CloudSnapshotDoc,
   preservePlts: boolean
 ): CloudSnapshotDoc {
-  const famMap = new Map<string, CloudCompactRecord>();
+  const famMap = new Map<string, { rec: CloudCompactRecord; pltsAcc: Record<string, number> }>();
   for (const r of snap.records) {
     const k = `${r.d}__${r.f}`;
     const ex = famMap.get(k);
+    const rowPlts = preservePlts ? unpackQtyMap(r.pltsP, r.plts) : {};
+    if (preservePlts && Object.keys(rowPlts).length === 0 && isValidPltKey(r.pl)) {
+      rowPlts[r.pl.trim()] = r.q;
+    }
+
     if (ex) {
-      ex.q += r.q;
-      ex.n += r.n;
+      ex.rec.q += r.q;
+      ex.rec.n += r.n;
       if (preservePlts) {
-        if (!ex.plts) ex.plts = {};
-        if (r.plts) {
-          for (const [code, pQty] of Object.entries(r.plts)) {
-            if (!isValidPltKey(code)) continue;
-            ex.plts[code] = (ex.plts[code] || 0) + pQty;
-          }
-        } else if (isValidPltKey(r.pl)) {
-          ex.plts[r.pl] = (ex.plts[r.pl] || 0) + r.q;
+        for (const [code, pQty] of Object.entries(rowPlts)) {
+          ex.pltsAcc[code] = (ex.pltsAcc[code] || 0) + pQty;
         }
       }
     } else {
-      const { plts, pl, il: _il, ilpns: _ilpns, pltIlpns: _pltIlpns, ...base } = r;
-      const nextRec: CloudCompactRecord = { ...base, p: r.f };
-      if (preservePlts) {
-        const mergedPlts: Record<string, number> = {};
-        if (plts) {
-          for (const [code, pQty] of Object.entries(plts)) {
-            if (!isValidPltKey(code)) continue;
-            mergedPlts[code] = (mergedPlts[code] || 0) + pQty;
-          }
-        } else if (isValidPltKey(pl)) {
-          mergedPlts[pl] = r.q;
-        }
-        if (Object.keys(mergedPlts).length > 0) {
-          nextRec.plts = mergedPlts;
-        }
-      }
-      famMap.set(k, nextRec);
+      const {
+        plts: _plts,
+        pltsP: _pltsP,
+        pl: _pl,
+        il: _il,
+        ilpns: _ilpns,
+        ilpnsP: _ilpnsP,
+        pltIlpns: _pltIlpns,
+        pltIlpnsP: _pltIlpnsP,
+        ...base
+      } = r;
+      famMap.set(k, {
+        rec: { ...base, p: r.f },
+        pltsAcc: preservePlts ? { ...rowPlts } : {},
+      });
     }
   }
-  return { ...snap, records: Array.from(famMap.values()) };
+  const records: CloudCompactRecord[] = [];
+  for (const { rec, pltsAcc } of famMap.values()) {
+    if (preservePlts) {
+      const packed = packQtyMap(pltsAcc);
+      if (packed) rec.pltsP = packed;
+    }
+    records.push(rec);
+  }
+  return { ...snap, records };
 }
 
 function fitSnapshotsBundleUnderLimit(
-  bundle: CloudTabSnapshotsBundleDoc
+  bundle: CloudTabSnapshotsBundleDoc,
+  limitBytes: number = MAX_DOC_BYTES
 ): CloudTabSnapshotsBundleDoc {
-  const fits = (candidate: CloudTabSnapshotsBundleDoc) => {
-    try {
-      return JSON.stringify(candidate).length <= MAX_DOC_BYTES;
-    } catch {
-      return false;
-    }
-  };
+  const fits = (candidate: CloudTabSnapshotsBundleDoc) =>
+    fitsWithinByteLimit(candidate, limitBytes);
   if (fits(bundle)) return bundle;
 
   // Step 0.5: Drop ILPN detail ONLY from non-latest snapshots (keep latest 100% intact with PLTs + ILPNs)
@@ -1034,12 +1223,14 @@ function fitSnapshotsBundleUnderLimit(
   };
   if (fits(trimmedBundle)) return trimmedBundle;
 
-  // Step 3.5: If latest snapshot alone still exceeds 860 KB, drop pltIlpns on latest while keeping ALL PLTs and direct PICSHORT ILPNs
+  // Step 3.5: If latest snapshot alone still exceeds limit, drop pltIlpns on latest while keeping ALL PLTs and direct PICSHORT ILPNs
   const latestWithoutPltIlpns = trimmedBundle.snapshots.map((snap, idx) => {
     if (idx !== trimmedBundle.snapshots.length - 1) return snap;
     return {
       ...snap,
-      records: snap.records.map(({ pltIlpns: _pltIlpns, ...rest }) => rest),
+      records: snap.records.map(
+        ({ pltIlpns: _pltIlpns, pltIlpnsP: _pltIlpnsP, ...rest }) => rest
+      ),
     };
   });
   const step35Bundle: CloudTabSnapshotsBundleDoc = { ...bundle, snapshots: latestWithoutPltIlpns };
@@ -1149,24 +1340,33 @@ export async function publishSnapshotsToCloud(
     compactItems.push(compactSnapshotForCloud(snap, safePanelId, safeOwnerUid, isLatest));
   }
 
-  const bundle = fitSnapshotsBundleUnderLimit({
+  const rawBundle: CloudTabSnapshotsBundleDoc = {
     id: docId,
     panelId: safePanelId,
     tab,
     ownerUid: safeOwnerUid,
     isPublished: true,
+    formatVersion: SNAPSHOT_BUNDLE_FORMAT_VERSION,
     baselineSnapshotId: effectiveBaselineId,
     latestSnapshotId: effectiveLatestId,
     snapshots: compactItems,
-  });
-
-  // Always update localStorage cache immediately so next open is instant
-  writeLocalJson(cacheKey, bundle);
-  sessionReadCache.set(docId, hydrateSnapshotsBundle(bundle));
+  };
+  let bundle = fitSnapshotsBundleUnderLimit(rawBundle, MAX_DOC_BYTES);
 
   // Single-document write (1 write total for the entire tab)
   const ref = doc(db, 'panels', docId);
-  await writeSingleDocQuietly(ref, bundle as unknown as Record<string, unknown>);
+  let writeRes = await writeSingleDocWithStatus(ref, bundle as unknown as Record<string, unknown>);
+  if (!writeRes.ok && writeRes.isSizeOrInvalidArg) {
+    bundle = fitSnapshotsBundleUnderLimit(rawBundle, FALLBACK_MAX_DOC_BYTES);
+    writeRes = await writeSingleDocWithStatus(ref, bundle as unknown as Record<string, unknown>);
+  }
+  if (!writeRes.ok && !writeRes.quotaExceeded) {
+    throw writeRes.error || new Error(`Falha ao publicar aba ${docId} na nuvem.`);
+  }
+
+  // Update localStorage + sessionReadCache after confirmed write
+  writeLocalJson(cacheKey, bundle);
+  sessionReadCache.set(docId, hydrateSnapshotsBundle(bundle));
 
   return { publishedDatesMap, publishedHashesMap, orderedDateLabels };
 }
@@ -1460,11 +1660,14 @@ export async function publishSorterSnapshotsToCloud(
     snapshots: compactItems,
   });
 
+  const ref = doc(db, 'panels', docId);
+  const writeRes = await writeSingleDocWithStatus(ref, bundle as unknown as Record<string, unknown>);
+  if (!writeRes.ok && !writeRes.quotaExceeded) {
+    throw writeRes.error || new Error('Falha ao publicar painel Sorter na nuvem.');
+  }
+
   writeLocalJson(cacheKey, bundle);
   sessionReadCache.set(docId, hydrateSorterBundle(bundle));
-
-  const ref = doc(db, 'panels', docId);
-  await writeSingleDocQuietly(ref, bundle as unknown as Record<string, unknown>);
 
   return publishedHashes;
 }
@@ -1962,11 +2165,14 @@ export async function publishGeneralStockToCloud(
     reports: compactReports,
   });
 
+  const ref = doc(db, 'panels', docId);
+  const writeRes = await writeSingleDocWithStatus(ref, bundle as unknown as Record<string, unknown>);
+  if (!writeRes.ok && !writeRes.quotaExceeded) {
+    throw writeRes.error || new Error('Falha ao publicar Estoque Geral na nuvem.');
+  }
+
   writeLocalJson(cacheKey, bundle);
   sessionReadCache.set(docId, hydrateGeneralBundle(bundle, mapping));
-
-  const ref = doc(db, 'panels', docId);
-  await writeSingleDocQuietly(ref, bundle as unknown as Record<string, unknown>);
 
   return {
     reportHashes,
@@ -1992,4 +2198,467 @@ export async function clearCloudGeneralStockReports(panelId: string): Promise<vo
 
   const ref = doc(db, 'panels', docId);
   await writeSingleDocQuietly(ref, emptyBundle as unknown as Record<string, unknown>);
+}
+
+// ============================================================================
+// KARDEX DE ORIGEM C1- (1 único documento compacto em panels/c1_kardex)
+// ============================================================================
+
+export interface CloudC1KardexFileDoc {
+  id: string;
+  src: 'picking' | 'estoque_geral';
+  d: string; // reportDateIso YYYY-MM-DD
+  l: string; // reportDateLabel DD/MM/YYYY
+  fn: string; // fileName
+  u: string; // uploadedAtIso
+  pltsP?: string; // Packed "PLT\tPOS_C1\n..."
+  ilpnsP?: string; // Packed "ILPN\tPOS_C1[\tPLT]\n..."
+}
+
+export interface CloudC1KardexBundleDoc {
+  id: string;
+  panelId: string;
+  ownerUid: string;
+  isPublished: boolean;
+  sig: string;
+  files: CloudC1KardexFileDoc[];
+}
+
+function packC1PltMap(byPlt: Record<string, string>): string {
+  const lines: string[] = [];
+  for (const [rawPlt, rawPos] of Object.entries(byPlt)) {
+    const plt = sanitizePackedToken(rawPlt, 64).toUpperCase();
+    const pos = sanitizePackedToken(rawPos, 64);
+    if (!plt || !pos || pos === '-') continue;
+    lines.push(`${plt}\t${pos}`);
+  }
+  return lines.join('\n');
+}
+
+function unpackC1PltMap(packed?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (typeof packed !== 'string' || packed.trim() === '' || packed.trim() === '-') {
+    return out;
+  }
+  const lines = packed.split('\n');
+  for (const line of lines) {
+    if (!line) continue;
+    const tabIdx = line.indexOf('\t');
+    if (tabIdx <= 0) continue;
+    const plt = line.slice(0, tabIdx).trim().toUpperCase();
+    const pos = line.slice(tabIdx + 1).trim();
+    if (!plt || !pos) continue;
+    out[plt] = pos;
+  }
+  return out;
+}
+
+function packC1IlpnMap(byIlpn: Record<string, SheetC1IlpnEntry>): string {
+  const lines: string[] = [];
+  for (const [rawIlpn, entry] of Object.entries(byIlpn)) {
+    const ilpn = sanitizePackedToken(rawIlpn, 64).toUpperCase();
+    const pos = sanitizePackedToken(entry?.p || '', 64);
+    if (!ilpn || !pos || pos === '-') continue;
+    const plt = entry?.plt ? sanitizePackedToken(entry.plt, 64).toUpperCase() : '';
+    lines.push(plt && plt !== '-' ? `${ilpn}\t${pos}\t${plt}` : `${ilpn}\t${pos}`);
+  }
+  return lines.join('\n');
+}
+
+function unpackC1IlpnMap(packed?: string): Record<string, SheetC1IlpnEntry> {
+  const out: Record<string, SheetC1IlpnEntry> = {};
+  if (typeof packed !== 'string' || packed.trim() === '' || packed.trim() === '-') {
+    return out;
+  }
+  const lines = packed.split('\n');
+  for (const line of lines) {
+    if (!line) continue;
+    const parts = line.split('\t');
+    if (parts.length < 2) continue;
+    const ilpn = (parts[0] || '').trim().toUpperCase();
+    const pos = (parts[1] || '').trim();
+    const plt = (parts[2] || '').trim().toUpperCase();
+    if (!ilpn || !pos) continue;
+    out[ilpn] = plt && plt !== '-' ? { p: pos, plt } : { p: pos };
+  }
+  return out;
+}
+
+export function hydrateC1KardexBundle(
+  bundle: CloudC1KardexBundleDoc | null
+): C1KardexFileRecord[] {
+  if (!bundle || !Array.isArray(bundle.files)) return [];
+  const out: C1KardexFileRecord[] = [];
+  for (const item of bundle.files) {
+    if (!item || !item.id || !item.d) continue;
+    const byPlt = unpackC1PltMap(item.pltsP);
+    const byIlpn = unpackC1IlpnMap(item.ilpnsP);
+    if (Object.keys(byPlt).length === 0 && Object.keys(byIlpn).length === 0) continue;
+    out.push({
+      id: item.id,
+      source: item.src === 'picking' ? 'picking' : 'estoque_geral',
+      reportDateIso: item.d,
+      reportDateLabel: item.l || formatIsoDatePtBr(item.d) || item.d,
+      fileName: item.fn || item.id,
+      uploadedAtIso: item.u || '',
+      byPlt,
+      byIlpn,
+    });
+  }
+  return out.sort((a, b) => {
+    const d = b.reportDateIso.localeCompare(a.reportDateIso);
+    if (d !== 0) return d;
+    return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
+  });
+}
+
+function extractActiveTransientKeysFromSnapshots(
+  snapshots: SavedSnapshot[],
+  onlyLatest = false
+): { activeIlpns: Set<string>; activePlts: Set<string> } {
+  const activeIlpns = new Set<string>();
+  const activePlts = new Set<string>();
+  const ordered = sortSnapshotsChronologically(
+    deduplicateSnapshotsByReportDate(snapshots.filter((s) => s && !s.id.includes('-demo-')))
+  );
+  const targets =
+    onlyLatest && ordered.length > 0 ? [ordered[ordered.length - 1]!] : ordered;
+
+  for (const snap of targets) {
+    const sheet = snap.workbook?.sheets[snap.selectedSheetIndex ?? 0] || snap.workbook?.sheets[0];
+    if (!sheet) continue;
+    const ext = extractTransientData(sheet, snap.criteria);
+    for (const rec of ext.records) {
+      if (isValidPltKey(rec.ilpn)) {
+        activeIlpns.add(rec.ilpn.trim().toUpperCase());
+      }
+      if (isValidPltKey(rec.plt)) {
+        activePlts.add(rec.plt.trim().toUpperCase());
+      }
+      if (rec.plts && typeof rec.plts === 'object') {
+        for (const code of Object.keys(rec.plts)) {
+          if (isValidPltKey(code)) {
+            activePlts.add(code.trim().toUpperCase());
+          }
+        }
+      }
+    }
+  }
+  return { activeIlpns, activePlts };
+}
+
+function collectMergedC1KardexSources(
+  c1KardexFiles: C1KardexFileRecord[],
+  snapshots: SavedSnapshot[],
+  generalStockFiles: GeneralStockFileRecord[]
+): C1KardexFileRecord[] {
+  const byId = new Map<string, C1KardexFileRecord>();
+  const countEntries = (rec: C1KardexFileRecord) =>
+    Object.keys(rec.byPlt || {}).length + Object.keys(rec.byIlpn || {}).length;
+
+  const upsert = (rec: C1KardexFileRecord) => {
+    if (!rec.id || !rec.reportDateIso) return;
+    const nextCount = countEntries(rec);
+    if (nextCount === 0) return;
+    const prev = byId.get(rec.id);
+    if (!prev || nextCount >= countEntries(prev)) {
+      byId.set(rec.id, rec);
+    }
+  };
+
+  for (const kf of c1KardexFiles) {
+    if (kf) upsert(kf);
+  }
+
+  for (const ps of snapshots) {
+    if (!ps || ps.id.includes('-demo-')) continue;
+    const sh = ps.workbook?.sheets[ps.selectedSheetIndex ?? 0] || ps.workbook?.sheets[0];
+    const idx =
+      ps.c1HistoryIndex ||
+      (sh && (sh.c1HistoryIndex || (sh.rows && sh.rows.length > 0))
+        ? extractC1HistoryIndexFromSheet(sh)
+        : undefined);
+    if (!idx) continue;
+    const reportDateIso = getSnapshotReportDateKey(ps);
+    upsert({
+      id: `picking__${reportDateIso}`,
+      source: 'picking',
+      reportDateIso,
+      reportDateLabel: formatIsoDatePtBr(reportDateIso) || reportDateIso,
+      fileName: ps.workbook?.fileName || ps.label || `picking__${reportDateIso}`,
+      uploadedAtIso: ps.extractedAtIso || '',
+      byPlt: idx.byPlt,
+      byIlpn: idx.byIlpn,
+    });
+  }
+
+  for (const gr of generalStockFiles) {
+    if (!gr || gr.id.includes('-demo-')) continue;
+    const sh = gr.workbook?.sheets[gr.selectedSheetIndex ?? 0] || gr.workbook?.sheets[0];
+    const idx =
+      gr.c1HistoryIndex ||
+      (sh && (sh.c1HistoryIndex || (sh.rows && sh.rows.length > 0))
+        ? extractC1HistoryIndexFromSheet(sh)
+        : undefined);
+    if (!idx) continue;
+    const reportDateIso = getGeneralStockReportDateKey(gr);
+    upsert({
+      id: `estoque_geral__${reportDateIso}`,
+      source: 'estoque_geral',
+      reportDateIso,
+      reportDateLabel: formatIsoDatePtBr(reportDateIso) || reportDateIso,
+      fileName: gr.workbook?.fileName || gr.label || `estoque_geral__${reportDateIso}`,
+      uploadedAtIso: gr.uploadedAtIso || '',
+      byPlt: idx.byPlt,
+      byIlpn: idx.byIlpn,
+    });
+  }
+
+  return Array.from(byId.values()).sort((a, b) => {
+    const d = b.reportDateIso.localeCompare(a.reportDateIso);
+    if (d !== 0) return d;
+    return (b.uploadedAtIso || '').localeCompare(a.uploadedAtIso || '');
+  });
+}
+
+function filterKardexFilesForActiveKeys(
+  sources: C1KardexFileRecord[],
+  activeIlpns: Set<string>,
+  activePlts: Set<string>,
+  dedupeSamePos = false
+): CloudC1KardexFileDoc[] {
+  const expandedPlts = new Set<string>(activePlts);
+
+  // Also include any PLT referenced by an active ILPN's historical C1- record
+  for (const src of sources) {
+    for (const [rawIlpn, entry] of Object.entries(src.byIlpn || {})) {
+      const normIlpn = rawIlpn.trim().toUpperCase();
+      if (!activeIlpns.has(normIlpn)) continue;
+      if (entry?.plt && isValidPltKey(entry.plt)) {
+        expandedPlts.add(entry.plt.trim().toUpperCase());
+      }
+    }
+  }
+
+  const lastIlpnSig = new Map<string, string>();
+  const lastPltPos = new Map<string, string>();
+  const docs: CloudC1KardexFileDoc[] = [];
+
+  for (const src of sources) {
+    const matchedPlts: Record<string, string> = {};
+    const matchedIlpns: Record<string, SheetC1IlpnEntry> = {};
+
+    for (const [rawPlt, rawPos] of Object.entries(src.byPlt || {})) {
+      const normPlt = rawPlt.trim().toUpperCase();
+      if (!expandedPlts.has(normPlt) || !rawPos) continue;
+      const pos = rawPos.trim();
+      if (dedupeSamePos && lastPltPos.get(normPlt) === pos) continue;
+      matchedPlts[normPlt] = pos;
+      if (dedupeSamePos) lastPltPos.set(normPlt, pos);
+    }
+
+    for (const [rawIlpn, entry] of Object.entries(src.byIlpn || {})) {
+      const normIlpn = rawIlpn.trim().toUpperCase();
+      if (!activeIlpns.has(normIlpn) || !entry?.p) continue;
+      const pos = entry.p.trim();
+      const plt = entry.plt ? entry.plt.trim().toUpperCase() : '';
+      const sig = `${pos}|${plt}`;
+      if (dedupeSamePos && lastIlpnSig.get(normIlpn) === sig) continue;
+      matchedIlpns[normIlpn] = plt ? { p: pos, plt } : { p: pos };
+      if (dedupeSamePos) lastIlpnSig.set(normIlpn, sig);
+    }
+
+    const pltsP = packC1PltMap(matchedPlts);
+    const ilpnsP = packC1IlpnMap(matchedIlpns);
+    if (!pltsP && !ilpnsP) continue;
+
+    const fileDoc: CloudC1KardexFileDoc = {
+      id: sanitizeFirestoreId(src.id),
+      src: src.source,
+      d: nonEmptyTrimmed(src.reportDateIso, getTodayIsoDate(), 20),
+      l: nonEmptyTrimmed(src.reportDateLabel, src.reportDateIso, 20),
+      fn: nonEmptyTrimmed(src.fileName, src.id, 180),
+      u: nonEmptyTrimmed(src.uploadedAtIso, new Date().toISOString(), 50),
+    };
+    if (pltsP) fileDoc.pltsP = pltsP;
+    if (ilpnsP) fileDoc.ilpnsP = ilpnsP;
+    docs.push(fileDoc);
+  }
+
+  return docs;
+}
+
+export function computeC1KardexSyncSignature(
+  snapshots: SavedSnapshot[],
+  c1KardexFiles: C1KardexFileRecord[]
+): string {
+  const ordered = sortSnapshotsChronologically(
+    deduplicateSnapshotsByReportDate(snapshots.filter((s) => s && !s.id.includes('-demo-')))
+  );
+  const latest = ordered[ordered.length - 1];
+  const snapPart = latest
+    ? `${sanitizeFirestoreId(latest.id)}:${getSnapshotReportDateKey(latest)}:${latest.workbook?.sheets[latest.selectedSheetIndex ?? 0]?.rowCount ?? 0}`
+    : 'none';
+  const kardexPart = c1KardexFiles
+    .map(
+      (f) =>
+        `${f.id}:${f.reportDateIso}:${Object.keys(f.byPlt || {}).length}:${Object.keys(f.byIlpn || {}).length}`
+    )
+    .sort()
+    .join('|');
+  return `c1_kardex_v1::${snapPart}::${kardexPart}`;
+}
+
+export interface CloudC1KardexLoadResult {
+  exists: boolean;
+  sig: string;
+  files: C1KardexFileRecord[];
+}
+
+export function readCachedCloudC1Kardex(): CloudC1KardexLoadResult {
+  const cached = readLocalJson<CloudC1KardexBundleDoc>(C1_KARDEX_LOCAL_CACHE_KEY);
+  if (!cached) return { exists: false, sig: '', files: [] };
+  return {
+    exists: true,
+    sig: cached.sig || '',
+    files: hydrateC1KardexBundle(cached),
+  };
+}
+
+export async function loadCloudC1Kardex(
+  forceServer = false
+): Promise<CloudC1KardexLoadResult> {
+  if (!forceServer && sessionReadCache.has(C1_KARDEX_DOC_ID)) {
+    return sessionReadCache.get(C1_KARDEX_DOC_ID) as CloudC1KardexLoadResult;
+  }
+
+  const ref = doc(db, 'panels', C1_KARDEX_DOC_ID);
+  const snap = await readSingleDocQuietly(ref, forceServer);
+
+  if (snap && snap.exists()) {
+    const raw = snap.data() as CloudC1KardexBundleDoc;
+    writeLocalJson(C1_KARDEX_LOCAL_CACHE_KEY, raw);
+    const hydrated: CloudC1KardexLoadResult = {
+      exists: true,
+      sig: raw.sig || '',
+      files: hydrateC1KardexBundle(raw),
+    };
+    sessionReadCache.set(C1_KARDEX_DOC_ID, hydrated);
+    return hydrated;
+  }
+
+  if (!forceServer) {
+    const localCached = readLocalJson<CloudC1KardexBundleDoc>(C1_KARDEX_LOCAL_CACHE_KEY);
+    if (localCached) {
+      const hydrated: CloudC1KardexLoadResult = {
+        exists: true,
+        sig: localCached.sig || '',
+        files: hydrateC1KardexBundle(localCached),
+      };
+      sessionReadCache.set(C1_KARDEX_DOC_ID, hydrated);
+      return hydrated;
+    }
+  }
+
+  const empty: CloudC1KardexLoadResult = { exists: false, sig: '', files: [] };
+  sessionReadCache.set(C1_KARDEX_DOC_ID, empty);
+  return empty;
+}
+
+export async function publishC1KardexToCloud(
+  panelId: string,
+  snapshots: SavedSnapshot[],
+  c1KardexFiles: C1KardexFileRecord[],
+  generalStockFiles: GeneralStockFileRecord[],
+  ownerUid: string
+): Promise<{ ok: boolean; filesCount: number; sig: string }> {
+  const safePanelId = sanitizeFirestoreId(panelId).slice(0, 64);
+  const safeOwnerUid = sanitizeFirestoreId(ownerUid || 'panel_admin');
+  const mergedSources = collectMergedC1KardexSources(
+    c1KardexFiles,
+    snapshots,
+    generalStockFiles
+  );
+  const sig = computeC1KardexSyncSignature(snapshots, mergedSources);
+
+  if (mergedSources.length === 0) {
+    return { ok: true, filesCount: 0, sig };
+  }
+
+  const buildCandidate = (limitBytes: number): CloudC1KardexBundleDoc => {
+    // 1. Try all active keys across all PICKING snapshots
+    const allKeys = extractActiveTransientKeysFromSnapshots(snapshots, false);
+    if (allKeys.activeIlpns.size === 0 && allKeys.activePlts.size === 0) {
+      return {
+        id: C1_KARDEX_DOC_ID,
+        panelId: safePanelId,
+        ownerUid: safeOwnerUid,
+        isPublished: true,
+        sig,
+        files: [],
+      };
+    }
+
+    const fullFiles = filterKardexFilesForActiveKeys(
+      mergedSources,
+      allKeys.activeIlpns,
+      allKeys.activePlts,
+      false
+    );
+    const step1: CloudC1KardexBundleDoc = {
+      id: C1_KARDEX_DOC_ID,
+      panelId: safePanelId,
+      ownerUid: safeOwnerUid,
+      isPublished: true,
+      sig,
+      files: fullFiles,
+    };
+    if (fitsWithinByteLimit(step1, limitBytes)) return step1;
+
+    // 2. Focus strictly on keys present in the latest PICKING snapshot (Visão Geral active picture)
+    const latestKeys = extractActiveTransientKeysFromSnapshots(snapshots, true);
+    const latestFiles = filterKardexFilesForActiveKeys(
+      mergedSources,
+      latestKeys.activeIlpns,
+      latestKeys.activePlts,
+      false
+    );
+    const step2: CloudC1KardexBundleDoc = { ...step1, files: latestFiles };
+    if (fitsWithinByteLimit(step2, limitBytes)) return step2;
+
+    // 3. Deduplicate repeated unchanged positions across dates while preserving position changes
+    const dedupedFiles = filterKardexFilesForActiveKeys(
+      mergedSources,
+      latestKeys.activeIlpns,
+      latestKeys.activePlts,
+      true
+    );
+    const step3: CloudC1KardexBundleDoc = { ...step1, files: dedupedFiles };
+    if (fitsWithinByteLimit(step3, limitBytes)) return step3;
+
+    // 4. Trim oldest excess files until safely under byte limit
+    const trimmed = [...dedupedFiles];
+    while (trimmed.length > 1) {
+      const candidate: CloudC1KardexBundleDoc = { ...step1, files: trimmed };
+      if (fitsWithinByteLimit(candidate, limitBytes)) return candidate;
+      trimmed.pop(); // sources are sorted desc, so pop drops the oldest date
+    }
+    return { ...step1, files: trimmed };
+  };
+
+  let bundle = buildCandidate(MAX_DOC_BYTES);
+  const ref = doc(db, 'panels', C1_KARDEX_DOC_ID);
+  let writeRes = await writeSingleDocWithStatus(ref, bundle as unknown as Record<string, unknown>);
+  if (!writeRes.ok && writeRes.isSizeOrInvalidArg) {
+    bundle = buildCandidate(FALLBACK_MAX_DOC_BYTES);
+    writeRes = await writeSingleDocWithStatus(ref, bundle as unknown as Record<string, unknown>);
+  }
+  if (!writeRes.ok && !writeRes.quotaExceeded) {
+    throw writeRes.error || new Error('Falha ao publicar histórico C1- na nuvem.');
+  }
+
+  writeLocalJson(C1_KARDEX_LOCAL_CACHE_KEY, bundle);
+  sessionReadCache.set(C1_KARDEX_DOC_ID, hydrateC1KardexBundle(bundle));
+
+  return { ok: true, filesCount: bundle.files.length, sig };
 }
