@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Download,
   Eye,
   Search,
   Settings2,
@@ -13,7 +14,12 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import {
+  exportPickingAlertToExcel,
+  type PickingAlertExportDateSummary,
+  type PickingAlertExportDetailRow,
+  type PickingAlertExportLocalSummary,
+} from '../utils/pickingAlertExcelExport';
 import type {
   C1KardexFileRecord,
   CriteriaConfig,
@@ -28,6 +34,7 @@ import type {
   TransientRecord,
 } from '../types/warehouse';
 import {
+  classifyRecebimentoPosition,
   classifyTransientPosition,
   detectIlpnAndPltColumns,
   formatPtBrNumber,
@@ -220,6 +227,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   const [modalTierKey, setModalTierKey] = useState<ActiveTimeAlertTier | null>(null);
   const [tierModalSearch, setTierModalSearch] = useState('');
   const [tierModalLocFilter, setTierModalLocFilter] = useState<string>('ALL');
+  const [isExportingTierExcel, setIsExportingTierExcel] = useState(false);
   const [expandedPltKeys, setExpandedPltKeys] = useState<Record<string, boolean>>({});
 
   const openTierModal = (tierKey: ActiveTimeAlertTier) => {
@@ -250,9 +258,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       afterSnapshotId,
       customAfterId
     );
-    // Na aba PICKING > VISÃO GERAL, a foto operacional principal tem sempre como referência
+    // Nas abas PICKING e RECEBIMENTO > VISÃO GERAL, a foto operacional principal tem sempre como referência
     // o arquivo de data mais recente disponível (quando o usuário não selecionou manualmente outra data).
-    if (moduleKind === 'picking' && !customAfterId && resolved.orderedSnapshots.length > 0) {
+    if (
+      (moduleKind === 'picking' || moduleKind === 'recebimento') &&
+      !customAfterId &&
+      resolved.orderedSnapshots.length > 0
+    ) {
       const latestSnap =
         resolved.orderedSnapshots[resolved.orderedSnapshots.length - 1] ||
         resolved.effectiveAfterSnap;
@@ -310,17 +322,18 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
   const baseShort = formatSnapShortDate(baselineSnap);
   const currShort = formatSnapShortDate(effectiveAfterSnap);
-  const isSectorMode =
-    moduleKind === 'recebimento' ||
-    moduleKind === 'expedicao' ||
-    criteria.positionMatchMode === 'all_positions';
+  const isRecebimentoMode =
+    moduleKind === 'recebimento' || criteria.positionMatchMode === 'recebimento';
+  const isExpedicaoMode =
+    moduleKind === 'expedicao' || criteria.positionMatchMode === 'all_positions';
+  const isSectorMode = isRecebimentoMode || isExpedicaoMode;
   const sectorLabelUpper =
     moduleKind === 'recebimento'
       ? 'RECEBIMENTO'
       : moduleKind === 'expedicao'
         ? 'EXPEDIÇÃO'
         : 'SETOR';
-  const cutoffShort = isSectorMode
+  const cutoffShort = isExpedicaoMode
     ? formatIsoDatePtBr(cutoffDateKey).slice(0, 5) || baseShort
     : '13/11';
 
@@ -364,7 +377,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     );
   }, [activeExtraction.records, compareScope, cutoffDateKey]);
 
-  const isPickingC1KardexEnabled = moduleKind === 'picking';
+  const isPickingC1KardexEnabled =
+    moduleKind === 'picking' || moduleKind === 'recebimento';
 
   // Índice Histórico C1- (somente leitura para consulta nos cards de alerta e modal de PRAZOS do PICKING):
   // Varre TODOS os arquivos carregados no sistema (todos os snapshots de PICKING, todos os relatórios
@@ -652,7 +666,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
         // Enriquecimento somente leitura de ILPNs para todas as posições transitórias (nunca altera totais)
         if (allowTransientFallback && !capturedLatestTransientFallback) {
-          const classification = classifyTransientPosition(rawPos);
+          const classification =
+            moduleKind === 'recebimento'
+              ? classifyRecebimentoPosition(rawPos)
+              : classifyTransientPosition(rawPos);
           const fallbackLocCode = classification?.normalizedCode || normUpper;
           if (!fallbackLocCode) continue;
 
@@ -720,6 +737,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     snapshots,
     c1KardexFiles,
     isPickingC1KardexEnabled,
+    moduleKind,
     effectiveAfterSnap,
     orderedSnapshots,
   ]);
@@ -826,7 +844,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       if (!dlExisting) {
         dlExisting = {
           rowNumber: rec.rowNumber,
-          rawPosition: (rec.rawPosition || '').trim() || rec.normalizedCode,
+          rawPosition:
+            rec.variation === 'Única'
+              ? rec.normalizedCode
+              : (rec.rawPosition || '').trim() || rec.normalizedCode,
           normalizedCode: rec.normalizedCode,
           family: rec.family,
           dateKey: rec.dateKey,
@@ -1225,7 +1246,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
   const isSorterMode = criteria.positionMatchMode === 'empty_col_c';
   const canEditSectorCols =
-    isSectorMode &&
+    isExpedicaoMode &&
     !readOnly &&
     Boolean(onUpdateSectorCriteria) &&
     columns.length > 0 &&
@@ -1531,7 +1552,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               <div className="mt-1 font-mono text-[10px] text-slate-500 tabular-nums">
                 {compareScope === 'until_13'
                   ? `Acréscimos em datas ≤ ${cutoffShort}`
-                  : isSectorMode
+                  : isExpedicaoMode
                     ? `Entradas pós-base → ${currShort}: ${formatPtBrNumber(summaryStats.originAfter13Entries)}`
                     : `Entradas 14/11→${currShort}: ${formatPtBrNumber(summaryStats.originAfter13Entries)}`}
               </div>
@@ -1768,7 +1789,17 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               </span>
               .
             </>
-          ) : isSectorMode ? (
+          ) : isRecebimentoMode ? (
+            <>
+              Nenhum registro encontrado para os filtros aplicados ou para as posições de{' '}
+              <span className="font-mono font-semibold">RECEBIMENTO</span> (
+              <span className="font-mono">
+                NUMEROS (1-1000), AJUSTEREC, AJUSTESTR, CQ, DEVO, HIGHTIMEPICK, HIGHTIMEREIT, IMPAJUSTE, IMPORTED, IMPPREARM, MESAPROC, PREARM e STRC
+              </span>
+              ) na coluna{' '}
+              <span className="font-mono font-semibold">{criteria.positionColLetter}</span>.
+            </>
+          ) : isExpedicaoMode ? (
             <>
               Nenhum registro encontrado na coluna{' '}
               <span className="font-mono font-semibold">{criteria.positionColLetter}</span> para os filtros aplicados. Use o botão <span className="font-mono font-semibold">Colunas</span> acima caso deseje ajustar a coluna de posição ou quantidade.
@@ -2321,198 +2352,297 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => {
-                      const exportRows: Record<string, string | number>[] = [];
-                      const buildRow = (fields: {
-                        pos: string;
-                        ilpn: string;
-                        plt: string;
-                        originC1?: string;
-                        loc: string;
-                        date: string;
-                        qty: number;
-                        share: number | string;
-                      }): Record<string, string | number> => {
-                        if (isPickingC1KardexEnabled) {
+                    disabled={isExportingTierExcel}
+                    onClick={async () => {
+                      if (isExportingTierExcel) return;
+                      setIsExportingTierExcel(true);
+                      try {
+                        const activeGroups = tierGroups.filter(
+                          (grp) => tierModalLocFilter === 'ALL' || tierModalLocFilter === grp.code
+                        );
+                        const activeTotalQty = activeGroups.reduce(
+                          (sum, g) => sum + Math.max(0, g.qty),
+                          0
+                        );
+
+                        const detailRows: PickingAlertExportDetailRow[] = [];
+                        const localSummary: PickingAlertExportLocalSummary[] = [];
+                        const dateSummary: PickingAlertExportDateSummary[] = [];
+                        const allPltSet = new Set<string>();
+                        const allIlpnSet = new Set<string>();
+
+                        const extractOriginParts = (
+                          origin: { position: string; reportDateLabel: string } | undefined
+                        ): { origemC1: string; dataC1: string } => {
+                          if (!origin) {
+                            return { origemC1: NO_C1_HISTORY_LABEL, dataC1: '—' };
+                          }
                           return {
-                            'Posição / Local': fields.pos,
-                            'ILPN': fields.ilpn,
-                            'PLT': fields.plt,
-                            'Origem C1-': fields.originC1 ?? '—',
-                            'Local': fields.loc,
-                            'Data': fields.date,
-                            'Quantidade': fields.qty,
-                            '% no Prazo': fields.share,
+                            origemC1: origin.position,
+                            dataC1:
+                              origin.reportDateLabel && origin.reportDateLabel !== '—'
+                                ? origin.reportDateLabel
+                                : '—',
                           };
-                        }
-                        return {
-                          'Posição / Local': fields.pos,
-                          'ILPN': fields.ilpn,
-                          'PLT': fields.plt,
-                          'Local': fields.loc,
-                          'Data': fields.date,
-                          'Quantidade': fields.qty,
-                          '% no Prazo': fields.share,
                         };
-                      };
 
-                      tierGroups
-                        .filter((grp) => tierModalLocFilter === 'ALL' || tierModalLocFilter === grp.code)
-                        .forEach((grp) => {
-                          exportRows.push(
-                            buildRow({
-                              pos: grp.code,
-                              ilpn: '—',
-                              plt: '—',
-                              originC1: '—',
-                              loc: grp.code,
-                              date: '—',
-                              qty: grp.qty,
-                              share: Number(grp.sharePct.toFixed(2)),
-                            })
+                        activeGroups.forEach((grp) => {
+                          const grpRecords = tierRecords.filter(
+                            (r) => r.normalizedCode === grp.code
                           );
-                          tierRecords
-                            .filter((r) => r.normalizedCode === grp.code)
-                            .forEach((rec) => {
-                              const recCutoffIso = resolveCutoffIso(
-                                rec.dateKey,
-                                rec.isCalendarDate
-                              );
-                              const pltEntries = Object.entries(rec.plts);
-                              const ilpnEntries = Object.entries(rec.ilpns);
-                              const isDirectIlpnMode =
-                                isPickingC1KardexEnabled &&
-                                ilpnEntries.length > 0 &&
-                                (rec.family === 'PICSHORT' || pltEntries.length === 0);
+                          const grpPltSet = new Set<string>();
+                          const grpIlpnSet = new Set<string>();
 
-                              exportRows.push(
-                                buildRow({
-                                  pos: `#${rec.rowNumber} ${rec.rawPosition}`,
-                                  ilpn:
-                                    isDirectIlpnMode
-                                      ? `${ilpnEntries.length} ${ilpnEntries.length === 1 ? 'ILPN' : 'ILPNs'}`
-                                      : '—',
-                                  plt:
-                                    pltEntries.length > 0
-                                      ? `${pltEntries.length} ${pltEntries.length === 1 ? 'PLT' : 'PLTs'}`
-                                      : '—',
-                                  originC1: '—',
-                                  loc: rec.normalizedCode,
-                                  date: rec.dateLabel,
-                                  qty: rec.quantity,
-                                  share: '',
-                                })
-                              );
+                          grpRecords.forEach((rec) => {
+                            const recCutoffIso = resolveCutoffIso(
+                              rec.dateKey,
+                              rec.isCalendarDate
+                            );
+                            const pltEntries = Object.entries(rec.plts);
+                            const ilpnEntries = Object.entries(rec.ilpns);
+                            const isDirectIlpnMode =
+                              isPickingC1KardexEnabled &&
+                              ilpnEntries.length > 0 &&
+                              (rec.family === 'PICSHORT' || pltEntries.length === 0);
 
-                              if (isDirectIlpnMode) {
-                                ilpnEntries.forEach(([ilpnCode, info]) => {
-                                  const resolved = resolveIlpnKardex(
-                                    ilpnCode,
-                                    info.plt,
-                                    recCutoffIso
-                                  );
-                                  exportRows.push(
-                                    buildRow({
-                                      pos: `↳ ${ilpnCode}`,
-                                      ilpn: ilpnCode,
-                                      plt: resolved.plt || '—',
-                                      originC1: formatC1OriginText(resolved.origin),
-                                      loc: rec.normalizedCode,
-                                      date: rec.dateLabel,
-                                      qty: info.qty,
-                                      share: '',
-                                    })
-                                  );
+                            const recPltSet = new Set<string>();
+                            const recIlpnSet = new Set<string>();
+                            let emittedQtyForRec = 0;
+
+                            if (isDirectIlpnMode) {
+                              ilpnEntries.forEach(([ilpnCode, info]) => {
+                                const resolved = resolveIlpnKardex(
+                                  ilpnCode,
+                                  info.plt,
+                                  recCutoffIso
+                                );
+                                recIlpnSet.add(ilpnCode);
+                                grpIlpnSet.add(ilpnCode);
+                                allIlpnSet.add(ilpnCode);
+                                if (resolved.plt) {
+                                  recPltSet.add(resolved.plt);
+                                  grpPltSet.add(resolved.plt);
+                                  allPltSet.add(resolved.plt);
+                                }
+                                const originParts = extractOriginParts(resolved.origin);
+                                detailRows.push({
+                                  prazo: meta.title,
+                                  local: rec.normalizedCode,
+                                  data: rec.dateLabel,
+                                  plt: resolved.plt || '—',
+                                  ilpn: ilpnCode,
+                                  origemC1: originParts.origemC1,
+                                  dataC1: originParts.dataC1,
+                                  quantidade: info.qty,
                                 });
-                              } else {
-                                pltEntries.forEach(([pltCode, pltQty]) => {
-                                  const childIlpnMap = rec.pltIlpns[pltCode] || {};
-                                  const childIlpnEntries = Object.entries(childIlpnMap);
-                                  const pltOrigin = resolvePltOrigin(
-                                    pltCode,
-                                    childIlpnMap,
-                                    recCutoffIso
+                                emittedQtyForRec += info.qty;
+                              });
+
+                              const remainder = rec.quantity - emittedQtyForRec;
+                              if (remainder > 0.001) {
+                                detailRows.push({
+                                  prazo: meta.title,
+                                  local: rec.normalizedCode,
+                                  data: rec.dateLabel,
+                                  plt: '—',
+                                  ilpn: 'Sem ILPN',
+                                  origemC1: NO_C1_HISTORY_LABEL,
+                                  dataC1: '—',
+                                  quantidade: Number(remainder.toFixed(4)),
+                                });
+                              }
+                            } else {
+                              pltEntries.forEach(([pltCode, pltQty]) => {
+                                recPltSet.add(pltCode);
+                                grpPltSet.add(pltCode);
+                                allPltSet.add(pltCode);
+
+                                const childIlpnMap = rec.pltIlpns[pltCode] || {};
+                                const childIlpnEntries = Object.entries(childIlpnMap);
+                                const pltOrigin = resolvePltOrigin(
+                                  pltCode,
+                                  childIlpnMap,
+                                  recCutoffIso
+                                );
+
+                                if (isPickingC1KardexEnabled && childIlpnEntries.length > 0) {
+                                  const sumChildQty = childIlpnEntries.reduce(
+                                    (s, [, q]) => s + q,
+                                    0
                                   );
 
-                                  exportRows.push(
-                                    buildRow({
-                                      pos: `↳ ${pltCode}`,
-                                      ilpn:
-                                        isPickingC1KardexEnabled && childIlpnEntries.length > 0
-                                          ? `${childIlpnEntries.length} ${childIlpnEntries.length === 1 ? 'ILPN' : 'ILPNs'}`
-                                          : '—',
-                                      plt: pltCode,
-                                      originC1: formatC1OriginText(pltOrigin),
-                                      loc: rec.normalizedCode,
-                                      date: rec.dateLabel,
-                                      qty: pltQty,
-                                      share: '',
-                                    })
-                                  );
-
-                                  if (isPickingC1KardexEnabled && childIlpnEntries.length > 0) {
+                                  if (sumChildQty <= pltQty + 0.001) {
                                     childIlpnEntries.forEach(([ilpnCode, ilpnQty]) => {
+                                      recIlpnSet.add(ilpnCode);
+                                      grpIlpnSet.add(ilpnCode);
+                                      allIlpnSet.add(ilpnCode);
                                       const ilpnResolved = resolveIlpnKardex(
                                         ilpnCode,
                                         pltCode,
                                         recCutoffIso
                                       );
-                                      exportRows.push(
-                                        buildRow({
-                                          pos: `    ↳ ${ilpnCode}`,
-                                          ilpn: ilpnCode,
-                                          plt: pltCode,
-                                          originC1: formatC1OriginText(
-                                            ilpnResolved.origin || pltOrigin
-                                          ),
-                                          loc: rec.normalizedCode,
-                                          date: rec.dateLabel,
-                                          qty: ilpnQty,
-                                          share: '',
-                                        })
+                                      const originParts = extractOriginParts(
+                                        ilpnResolved.origin || pltOrigin
                                       );
-                                    });
-                                  }
-                                });
-
-                                if (isPickingC1KardexEnabled) {
-                                  const orphanIlpnEntries = ilpnEntries.filter(
-                                    ([, info]) => !info.plt
-                                  );
-                                  orphanIlpnEntries.forEach(([ilpnCode, info]) => {
-                                    const resolved = resolveIlpnKardex(
-                                      ilpnCode,
-                                      info.plt,
-                                      recCutoffIso
-                                    );
-                                    exportRows.push(
-                                      buildRow({
-                                        pos: `↳ ${ilpnCode}`,
+                                      detailRows.push({
+                                        prazo: meta.title,
+                                        local: rec.normalizedCode,
+                                        data: rec.dateLabel,
+                                        plt: pltCode,
                                         ilpn: ilpnCode,
-                                        plt: resolved.plt || '—',
-                                        originC1: formatC1OriginText(resolved.origin),
-                                        loc: rec.normalizedCode,
-                                        date: rec.dateLabel,
-                                        qty: info.qty,
-                                        share: '',
-                                      })
-                                    );
+                                        origemC1: originParts.origemC1,
+                                        dataC1: originParts.dataC1,
+                                        quantidade: ilpnQty,
+                                      });
+                                      emittedQtyForRec += ilpnQty;
+                                    });
+
+                                    const pltRemainder = pltQty - sumChildQty;
+                                    if (pltRemainder > 0.001) {
+                                      const originParts = extractOriginParts(pltOrigin);
+                                      detailRows.push({
+                                        prazo: meta.title,
+                                        local: rec.normalizedCode,
+                                        data: rec.dateLabel,
+                                        plt: pltCode,
+                                        ilpn: 'Sem ILPN',
+                                        origemC1: originParts.origemC1,
+                                        dataC1: originParts.dataC1,
+                                        quantidade: Number(pltRemainder.toFixed(4)),
+                                      });
+                                      emittedQtyForRec += pltRemainder;
+                                    }
+                                  } else {
+                                    childIlpnEntries.forEach(([ilpnCode]) => {
+                                      recIlpnSet.add(ilpnCode);
+                                      grpIlpnSet.add(ilpnCode);
+                                      allIlpnSet.add(ilpnCode);
+                                    });
+                                    const originParts = extractOriginParts(pltOrigin);
+                                    detailRows.push({
+                                      prazo: meta.title,
+                                      local: rec.normalizedCode,
+                                      data: rec.dateLabel,
+                                      plt: pltCode,
+                                      ilpn:
+                                        childIlpnEntries.length === 1
+                                          ? childIlpnEntries[0][0]
+                                          : `${childIlpnEntries.length} ILPNs`,
+                                      origemC1: originParts.origemC1,
+                                      dataC1: originParts.dataC1,
+                                      quantidade: pltQty,
+                                    });
+                                    emittedQtyForRec += pltQty;
+                                  }
+                                } else {
+                                  const originParts = extractOriginParts(pltOrigin);
+                                  detailRows.push({
+                                    prazo: meta.title,
+                                    local: rec.normalizedCode,
+                                    data: rec.dateLabel,
+                                    plt: pltCode,
+                                    ilpn: '—',
+                                    origemC1: originParts.origemC1,
+                                    dataC1: originParts.dataC1,
+                                    quantidade: pltQty,
                                   });
+                                  emittedQtyForRec += pltQty;
                                 }
+                              });
+
+                              if (isPickingC1KardexEnabled) {
+                                const orphanIlpnEntries = ilpnEntries.filter(
+                                  ([, info]) => !info.plt
+                                );
+                                orphanIlpnEntries.forEach(([ilpnCode, info]) => {
+                                  const resolved = resolveIlpnKardex(
+                                    ilpnCode,
+                                    info.plt,
+                                    recCutoffIso
+                                  );
+                                  recIlpnSet.add(ilpnCode);
+                                  grpIlpnSet.add(ilpnCode);
+                                  allIlpnSet.add(ilpnCode);
+                                  if (resolved.plt) {
+                                    recPltSet.add(resolved.plt);
+                                    grpPltSet.add(resolved.plt);
+                                    allPltSet.add(resolved.plt);
+                                  }
+                                  const originParts = extractOriginParts(resolved.origin);
+                                  detailRows.push({
+                                    prazo: meta.title,
+                                    local: rec.normalizedCode,
+                                    data: rec.dateLabel,
+                                    plt: resolved.plt || '—',
+                                    ilpn: ilpnCode,
+                                    origemC1: originParts.origemC1,
+                                    dataC1: originParts.dataC1,
+                                    quantidade: info.qty,
+                                  });
+                                  emittedQtyForRec += info.qty;
+                                });
                               }
+
+                              const recRemainder = rec.quantity - emittedQtyForRec;
+                              if (recRemainder > 0.001) {
+                                detailRows.push({
+                                  prazo: meta.title,
+                                  local: rec.normalizedCode,
+                                  data: rec.dateLabel,
+                                  plt: '—',
+                                  ilpn: 'Sem identificação',
+                                  origemC1: NO_C1_HISTORY_LABEL,
+                                  dataC1: '—',
+                                  quantidade: Number(recRemainder.toFixed(4)),
+                                });
+                              }
+                            }
+
+                            dateSummary.push({
+                              local: rec.normalizedCode,
+                              data: rec.dateLabel,
+                              pltsCount: recPltSet.size,
+                              ilpnsCount: recIlpnSet.size,
+                              quantidade: rec.quantity,
+                              sharePct:
+                                activeTotalQty > 0 ? (rec.quantity / activeTotalQty) * 100 : 0,
                             });
+                          });
+
+                          localSummary.push({
+                            local: grp.code,
+                            datasCount: grpRecords.length,
+                            pltsCount: grpPltSet.size,
+                            ilpnsCount: grpIlpnSet.size,
+                            quantidade: grp.qty,
+                            sharePct: activeTotalQty > 0 ? (grp.qty / activeTotalQty) * 100 : 0,
+                          });
                         });
-                      const worksheet = XLSX.utils.json_to_sheet(exportRows);
-                      const workbook = XLSX.utils.book_new();
-                      XLSX.utils.book_append_sheet(workbook, worksheet, `Alerta_${tierKey}`);
-                      XLSX.writeFile(
-                        workbook,
-                        `alerta_${tierKey}_hierarquico_${new Date().toISOString().slice(0, 10)}.xlsx`
-                      );
+
+                        await exportPickingAlertToExcel({
+                          tierKey,
+                          tierTitle: meta.title,
+                          tierTag: meta.tag,
+                          locFilterLabel:
+                            tierModalLocFilter === 'ALL' ? 'Todos os locais' : tierModalLocFilter,
+                          totalPanelSharePct: tierStats.sharePct,
+                          includeC1Kardex: isPickingC1KardexEnabled,
+                          detailRows,
+                          localSummary,
+                          dateSummary,
+                          uniquePltsCount: allPltSet.size,
+                          uniqueIlpnsCount: allIlpnSet.size,
+                        });
+                      } catch (err) {
+                        console.error('Erro ao exportar Excel formatado:', err);
+                      } finally {
+                        setIsExportingTierExcel(false);
+                      }
                     }}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.05] px-3.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.12] hover:text-white whitespace-nowrap shrink-0"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.05] px-3.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.12] hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
-                    <span>Exportar Excel</span>
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{isExportingTierExcel ? 'Gerando Excel...' : 'Exportar Excel'}</span>
                   </button>
 
                   <button

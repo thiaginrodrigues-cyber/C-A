@@ -103,7 +103,9 @@ export interface CloudCompactRecord {
   c: boolean; // isCalendarDate
   p: string; // normalizedCode (Local, Coluna C)
   f: TransientFamily;
-  q: number; // total quantity (On Hand)
+  q: number; // total quantity (On Hand - Coluna L)
+  a?: number; // total allocated quantity (Allocated - Coluna M)
+  av?: number; // total allocatable quantity (QTY Alocavel - Coluna N)
   n: number; // rowCount
   r?: number; // first 1-based Excel row number
   il?: string; // legacy ILPN
@@ -573,8 +575,12 @@ export function computePickingSnapshotHash(s: SavedSnapshot): string {
     s.workbook.sheets[s.selectedSheetIndex] ||
     s.workbook.sheets[0];
   const sheetName = sheet?.name || '';
+  const hashVersion =
+    s.criteria?.positionMatchMode === 'recebimento'
+      ? 'recebimento_lmn_v5'
+      : 'plts_ilpns_packed_v4';
   return [
-    'plts_ilpns_packed_v4',
+    hashVersion,
     sanitizeFirestoreId(s.id),
     getSnapshotReportDateKey(s),
     sheetName,
@@ -732,8 +738,13 @@ export function compactSnapshotForCloud(
   );
   const isBase = isBaseline1311Snapshot(snapshot);
 
+  const isRecebimentoMode =
+    snapshot.criteria?.positionMatchMode === 'recebimento' ||
+    String(panelId || '').toLowerCase().includes('recebimento');
+
   // Agrupa 100% das linhas por Local (Coluna C) + Data (Coluna S),
   // acumulando TODOS os PLTs distintos da Coluna P (Parent LPN ID) e todas as ILPNs da Coluna E
+  // (No modo Recebimento, acumula diretamente Colunas L, M e N sem payload extra de PLT/ILPN)
   const groupedMap = new Map<
     string,
     {
@@ -744,6 +755,8 @@ export function compactSnapshotForCloud(
       p: string;
       f: TransientFamily;
       q: number;
+      a: number;
+      av: number;
       n: number;
       r: number;
       plts: Record<string, number>;
@@ -754,6 +767,10 @@ export function compactSnapshotForCloud(
 
   for (const rec of ext.records) {
     const qty = Number.isFinite(rec.quantity) ? rec.quantity : 0;
+    const allocQty = Number.isFinite(rec.allocatedQty) ? (rec.allocatedQty as number) : 0;
+    const allocatableQty = Number.isFinite(rec.allocatableQty)
+      ? (rec.allocatableQty as number)
+      : Math.max(0, qty - allocQty);
     const dateKey = nonEmptyTrimmed(rec.dateKey, 'SEM_DATA', 32);
     const dateLabel = nonEmptyTrimmed(rec.dateLabel, rec.dateKey || 'Sem data', 32);
     const localCode = nonEmptyTrimmed(rec.normalizedCode, rec.family, 48);
@@ -769,6 +786,8 @@ export function compactSnapshotForCloud(
         p: localCode,
         f: rec.family,
         q: 0,
+        a: 0,
+        av: 0,
         n: 0,
         r: Number.isFinite(rec.rowNumber) ? rec.rowNumber : 1,
         plts: {},
@@ -779,9 +798,15 @@ export function compactSnapshotForCloud(
     }
 
     entry.q += qty;
+    entry.a += allocQty;
+    entry.av += allocatableQty;
     entry.n += 1;
     if (Number.isFinite(rec.rowNumber) && rec.rowNumber < entry.r) {
       entry.r = rec.rowNumber;
+    }
+
+    if (isRecebimentoMode) {
+      continue;
     }
 
     const safeIlpn = isValidPltKey(rec.ilpn) ? nonEmptyTrimmed(rec.ilpn, '', 64) : '';
@@ -820,6 +845,11 @@ export function compactSnapshotForCloud(
       n: entry.n,
       r: entry.r,
     };
+    if (isRecebimentoMode) {
+      compactRec.a = entry.a;
+      compactRec.av = entry.av;
+      return compactRec;
+    }
     const packedPlts = packQtyMap(entry.plts);
     if (packedPlts) {
       compactRec.pltsP = packedPlts;
@@ -870,42 +900,65 @@ function numCell(val: number): ParsedCell {
 }
 
 export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
-  const posIdx = colLetterToIndex(data.positionColLetter || 'C');
-  const qtyIdx = colLetterToIndex(data.quantityColLetter || 'L');
-  const dateIdx = colLetterToIndex(data.dateColLetter || 'S');
+  const panelLower = String(data.panelId || '').toLowerCase();
+  const isRecebimentoPanel =
+    panelLower === 'recebimento' ||
+    panelLower.includes('recebimento') ||
+    panelLower.endsWith('_recebimento') ||
+    panelLower.endsWith('_tab_recebimento');
+
+  const isExpedicaoPanel =
+    panelLower === 'expedicao' ||
+    panelLower.includes('expedicao') ||
+    panelLower.endsWith('_expedicao') ||
+    panelLower.endsWith('_tab_expedicao');
+
+  const isSorterMode =
+    !isRecebimentoPanel &&
+    !isExpedicaoPanel &&
+    (panelLower === 'sorter' ||
+      panelLower.endsWith('_sorter') ||
+      (data.records || []).some((r) => r.p === 'COLUNA C VAZIA'));
+
+  const posIdx = colLetterToIndex(isRecebimentoPanel ? 'C' : data.positionColLetter || 'C');
+  const qtyIdx = colLetterToIndex(isRecebimentoPanel ? 'L' : data.quantityColLetter || 'L');
+  const dateIdx = colLetterToIndex(isRecebimentoPanel ? 'S' : data.dateColLetter || 'S');
   const colCount = Math.max(posIdx + 1, qtyIdx + 1, dateIdx + 1, 19);
 
   const headerRow: ParsedCell[] = Array.from({ length: colCount }, () => emptyCell());
   headerRow[0] = textCell('ID_REGISTRO');
   headerRow[1] = textCell('DEPOSITO');
   headerRow[posIdx] = textCell('POSICAO');
-  headerRow[qtyIdx] = textCell('QUANTIDADE');
+  headerRow[qtyIdx] = textCell(isRecebimentoPanel ? 'ON HAND' : 'QUANTIDADE');
+  if (isRecebimentoPanel) {
+    headerRow[12] = textCell('ALLOCATED');
+    headerRow[13] = textCell('QTY ALOCAVEL');
+  }
   headerRow[dateIdx] = textCell('DATA_SALDO');
   headerRow[4] = textCell('ILPN');
   headerRow[15] = textCell('Parent LPN ID');
 
   const rows: ParsedCell[][] = [headerRow];
 
-  const isSectorAllPositions =
-    data.panelId.endsWith('_recebimento') ||
-    data.panelId.endsWith('_expedicao') ||
-    data.panelId.endsWith('_tab_recebimento') ||
-    data.panelId.endsWith('_tab_expedicao');
-
-  const isSorterMode =
-    !isSectorAllPositions &&
-    (data.panelId.endsWith('_sorter') ||
-      (data.records || []).some((r) => r.f === 'SORTER' || r.p === 'COLUNA C VAZIA'));
-
   const buildRow = (
     rec: CloudCompactRecord,
     qtyValue: number,
     pltCode?: string,
-    ilpnCode?: string
+    ilpnCode?: string,
+    allocatedValue?: number,
+    allocatableValue?: number
   ): ParsedCell[] => {
     const row: ParsedCell[] = Array.from({ length: colCount }, () => emptyCell());
     row[posIdx] = isSorterMode ? emptyCell() : textCell(rec.p);
     row[qtyIdx] = numCell(Number.isFinite(qtyValue) ? qtyValue : 0);
+    if (isRecebimentoPanel) {
+      const safeAlloc = Number.isFinite(allocatedValue) ? (allocatedValue as number) : 0;
+      const safeAllocatable = Number.isFinite(allocatableValue)
+        ? (allocatableValue as number)
+        : Math.max(0, (Number.isFinite(qtyValue) ? qtyValue : 0) - safeAlloc);
+      row[12] = numCell(safeAlloc);
+      row[13] = numCell(safeAllocatable);
+    }
     if (rec.d !== 'SEM_DATA') {
       const normalizedDateText =
         rec.c && /^\d{4}-\d{2}-\d{2}$/.test(rec.d) ? formatIsoDatePtBr(rec.d) : rec.l;
@@ -925,6 +978,15 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   for (const rec of data.records || []) {
     const totalQty = Number.isFinite(rec.q) ? rec.q : 0;
     if (totalQty < 0) continue;
+
+    if (isRecebimentoPanel) {
+      const allocVal = Number.isFinite(rec.a) ? (rec.a as number) : 0;
+      const allocatableVal = Number.isFinite(rec.av)
+        ? (rec.av as number)
+        : Math.max(0, totalQty - allocVal);
+      rows.push(buildRow(rec, totalQty, undefined, undefined, allocVal, allocatableVal));
+      continue;
+    }
 
     const decodedPlts = unpackQtyMap(rec.pltsP, rec.plts);
     const decodedIlpns = unpackQtyMap(rec.ilpnsP, rec.ilpns);
@@ -1019,15 +1081,17 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   };
 
   const criteria: CriteriaConfig = {
-    positionColLetter: data.positionColLetter || 'C',
-    quantityColLetter: data.quantityColLetter || 'L',
-    dateColLetter: data.dateColLetter || 'S',
+    positionColLetter: isRecebimentoPanel ? 'C' : data.positionColLetter || 'C',
+    quantityColLetter: isRecebimentoPanel ? 'L' : data.quantityColLetter || 'L',
+    dateColLetter: isRecebimentoPanel ? 'S' : data.dateColLetter || 'S',
     hasHeaderRow: true,
-    positionMatchMode: isSectorAllPositions
-      ? 'all_positions'
-      : isSorterMode
-        ? 'empty_col_c'
-        : 'transient',
+    positionMatchMode: isRecebimentoPanel
+      ? 'recebimento'
+      : isExpedicaoPanel
+        ? 'all_positions'
+        : isSorterMode
+          ? 'empty_col_c'
+          : 'transient',
     enabledFamilies: {
       PICSHORT: true,
       SUBIDA: true,

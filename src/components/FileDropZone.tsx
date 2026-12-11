@@ -58,18 +58,22 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
             ? 'ESTOQUE GERAL · ABA PRINCIPAL CONSOLIDADA'
             : isSorter
               ? 'SORTER · COLUNAS F, G, H E PRAZO DE AJUSTE'
-              : isSector
-                ? `${sectorName} · HISTÓRICO DIÁRIO E COMPARATIVO`
-                : 'PICKING · POSIÇÕES TRANSITÓRIAS (C, L E S)'}
+              : isRecebimento
+                ? 'RECEBIMENTO · ON HAND, ALLOCATED E QTY ALOCÁVEL'
+                : isExpedicao
+                  ? `${sectorName} · HISTÓRICO DIÁRIO E COMPARATIVO`
+                  : 'PICKING · POSIÇÕES TRANSITÓRIAS (C, L E S)'}
         </p>
         <h1 className="mt-2 text-2xl font-semibold tracking-tight text-white sm:text-3xl [text-wrap:balance]">
           {isGeneralStock
             ? 'Estoque Geral · Recebimento de Planilhas'
             : isSorter
               ? 'Painel do Sorter (Colunas F, G, H) e Alertas de Ajuste'
-              : isSector
-                ? `Painel de ${isRecebimento ? 'Recebimento' : 'Expedição'} e Comparativo de Extrações`
-                : 'Painel de Posições Transitórias e Comparativo de Extrações'}
+              : isRecebimento
+                ? 'Painel de Recebimento · Saldos por Setor e Alertas de Prazo'
+                : isSector
+                  ? 'Painel de Expedição e Comparativo de Extrações'
+                  : 'Painel de Posições Transitórias e Comparativo de Extrações'}
         </h1>
         <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-400">
           {isGeneralStock ? (
@@ -87,7 +91,15 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
               com alertas de <span className="text-amber-300">até 48h</span> e{' '}
               <span className="text-red-300">acima de 1 semana (passível de ajuste)</span>.
             </>
-          ) : isSector ? (
+          ) : isRecebimento ? (
+            <>
+              Anexe sua planilha Excel ou CSV para consultar por setor os saldos de{' '}
+              <span className="font-mono text-slate-200">On Hand (L)</span>,{' '}
+              <span className="font-mono text-slate-200">Allocated (M)</span> e{' '}
+              <span className="font-mono text-slate-200">QTY Alocável (N)</span> com alertas de prazo pela{' '}
+              <span className="font-mono text-slate-200">Coluna S</span> (48h, até 1 semana e acima de 1 semana).
+            </>
+          ) : isExpedicao ? (
             <>
               Anexe suas planilhas diárias de <span className="text-slate-200">{sectorName}</span> em qualquer extensão Excel ou CSV. O painel identifica automaticamente posição/setor, quantidade e data, gravando o{' '}
               <span className="text-slate-200">Histórico Diário</span> e o comparativo de{' '}
@@ -207,12 +219,12 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
                 ? '1. Gestão - Posições Transitórias'
                 : isSorter
                   ? 'Colunas F e G · Diferença'
-                  : isSector
+                  : isExpedicao
                     ? 'Agrupamento Automático'
                     : 'Coluna C · Posição'}
             </span>
             <span className="font-mono text-xs font-semibold text-cyan-400">
-              {isGeneralStock ? 'DE/PARA' : isSorter ? 'COL F / G' : isSector ? 'SETOR' : 'COL C'}
+              {isGeneralStock ? 'DE/PARA' : isSorter ? 'COL F / G' : isExpedicao ? 'SETOR' : 'COL C'}
             </span>
           </div>
           <p className="mt-2 text-xs leading-relaxed text-slate-400">
@@ -226,7 +238,11 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
                 <span className="font-mono text-slate-200">Coluna G</span> para apurar a{' '}
                 <span className="font-mono text-slate-200">Diferença</span> geral e por Sorter.
               </>
-            ) : isSector ? (
+            ) : isRecebimento ? (
+              <>
+                Filtra posições iniciadas por número (<span className="font-mono text-slate-200">1 a 1000 → NUMEROS</span>) e pelos prefixos <span className="font-mono text-slate-200">AJUSTEREC, AJUSTESTR, CQ, DEVO, HIGHTIMEPICK, HIGHTIMEREIT, IMPAJUSTE, IMPORTED, IMPPREARM, MESAPROC, PREARM e STRC</span>, unificando variações.
+              </>
+            ) : isExpedicao ? (
               <>
                 Detecta automaticamente a coluna de posição, doca, endereço ou etapa da planilha (com opção de ajuste a qualquer momento).
               </>
@@ -250,12 +266,22 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
                 ? '2. Relatório de Estoque CDA'
                 : isSorter
                   ? 'Coluna H · Sorters'
-                  : isSector
-                    ? 'Volumes e Saldos'
-                    : 'Coluna L · Quantidade'}
+                  : isRecebimento
+                    ? 'Colunas L, M e N · Saldos'
+                    : isExpedicao
+                      ? 'Volumes e Saldos'
+                      : 'Coluna L · Quantidade'}
             </span>
             <span className="font-mono text-xs font-semibold text-amber-400">
-              {isGeneralStock ? 'FASE' : isSorter ? 'COL H' : isSector ? 'QTD' : 'COL L'}
+              {isGeneralStock
+                ? 'FASE'
+                : isSorter
+                  ? 'COL H'
+                  : isRecebimento
+                    ? 'COL L / M / N'
+                    : isExpedicao
+                      ? 'QTD'
+                      : 'COL L'}
             </span>
           </div>
           <p className="mt-2 text-xs leading-relaxed text-slate-400">
@@ -263,7 +289,9 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
               ? 'Consolida automaticamente os saldos totais, alocados e disponíveis com os títulos originais do relatório.'
               : isSorter
                 ? 'Separa automaticamente os totais e alertas entre SORTER01, SORTER02, SORTER03 e o consolidado Geral.'
-                : 'Soma os saldos disponíveis por posição e por data para montar os cartões e o gráfico empilhado.'}
+                : isRecebimento
+                  ? 'Soma por setor os totais de On Hand (Coluna L), Allocated (Coluna M) e QTY Alocável (Coluna N).'
+                  : 'Soma os saldos disponíveis por posição e por data para montar os cartões e o gráfico empilhado.'}
           </p>
         </div>
 
@@ -277,12 +305,20 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
                 ? 'Alertas e Filtro por Mês'
                 : isSorter
                   ? 'Regra de Prazo e Ajuste'
-                  : isSector
-                    ? 'Histórico e Comparativo'
-                    : 'Coluna S · Data'}
+                  : isRecebimento
+                    ? 'Coluna S · Alertas de Prazo'
+                    : isExpedicao
+                      ? 'Histórico e Comparativo'
+                      : 'Coluna S · Data'}
             </span>
             <span className="font-mono text-xs font-semibold text-violet-400">
-              {isGeneralStock ? 'VISÃO GERAL' : isSorter ? '48H / 7D' : isSector ? 'DATAS' : 'COL S'}
+              {isGeneralStock
+                ? 'VISÃO GERAL'
+                : isSorter || isRecebimento
+                  ? '48H / 7D'
+                  : isExpedicao
+                    ? 'DATAS'
+                    : 'COL S'}
             </span>
           </div>
           <p className="mt-2 text-xs leading-relaxed text-slate-400">
@@ -290,7 +326,9 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
               ? 'Exibe visão executiva das posições por FASE com filtros por mês, datas, alertas e detalhamento por endereço.'
               : isSorter
                 ? 'Até 48h: alerta de decisão (não ajusta). De 48h a 1 semana: alerta crítico. Acima de 1 semana: saldo passível de ajuste.'
-                : 'Usa as datas ordenadas da mais antiga até a atual para comparação e cálculo de recuperados e pendentes.'}
+                : isRecebimento
+                  ? 'Classifica os saldos automaticamente em Até 48h, Até 1 Semana e Acima de 1 Semana com detalhamento por setor.'
+                  : 'Usa as datas ordenadas da mais antiga até a atual para comparação e cálculo de recuperados e pendentes.'}
           </p>
         </div>
       </div>

@@ -63,6 +63,8 @@ export interface TransientRecord {
   family: TransientFamily;
   variation: string;
   quantity: number;
+  allocatedQty?: number;
+  allocatableQty?: number;
   dateKey: string; // YYYY-MM-DD for calendar dates, or normalized label
   dateLabel: string; // DD/MM/YYYY or raw label
   dateSortValue: number;
@@ -93,7 +95,7 @@ export interface CriteriaConfig {
   quantityColLetter: string;
   dateColLetter: string;
   hasHeaderRow: boolean;
-  positionMatchMode?: 'transient' | 'empty_col_c' | 'all_positions';
+  positionMatchMode?: 'transient' | 'recebimento' | 'empty_col_c' | 'all_positions';
   enabledFamilies: Record<PickingFamily, boolean>;
   excludeZeroQty: boolean;
   minQty: string;

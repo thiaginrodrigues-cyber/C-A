@@ -13,8 +13,29 @@ const LOCATION_PALETTE = [
   '#F472B6', // Pink
 ];
 
+const RECEBIMENTO_COLORS: Record<string, string> = {
+  NUMEROS: '#22B8CF',
+  AJUSTEREC: '#F59E0B',
+  AJUSTESTR: '#E879F9',
+  CQ: '#A78BFA',
+  DEVO: '#FB7185',
+  HIGHTIMEPICK: '#34D399',
+  HIGHTIMEREIT: '#38BDF8',
+  IMPAJUSTE: '#FBBF24',
+  IMPORTED: '#818CF8',
+  IMPPREARM: '#2DD4BF',
+  MESAPROC: '#F472B6',
+  PREARM: '#FB923C',
+  STRC: '#4ADE80',
+};
+
 export function getLocationColor(code: string, index: number, family?: TransientFamily): string {
-  if (family === 'SORTER') return '#22B8CF';
+  const upperCode = code.trim().toUpperCase();
+  if (upperCode === 'COLUNA C VAZIA') return '#22B8CF';
+  if (upperCode === 'PICSHORT') return '#22B8CF';
+  if (upperCode === 'SUBIDA') return '#F59E0B';
+  if (upperCode === 'RUA') return '#A78BFA';
+  if (RECEBIMENTO_COLORS[upperCode]) return RECEBIMENTO_COLORS[upperCode];
   // Prioritize matching iconic family tints for top items while ensuring distinct colors for multiple variations
   if (index === 0 && family === 'PICSHORT') return '#22B8CF';
   if (index === 1 && family === 'SUBIDA') return '#F59E0B';

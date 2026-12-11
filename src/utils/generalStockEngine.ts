@@ -2470,6 +2470,51 @@ export function buildGeneralStockCloudPayloadData(
   };
 }
 
+export function compactGeneralStockFileRecord(
+  report: GeneralStockFileRecord,
+  mapping?: GeneralStockMappingConfig | null
+): GeneralStockFileRecord {
+  const hasRawRows = Boolean(
+    report.workbook?.sheets?.some((s) => s && Array.isArray(s.rows) && s.rows.length > 0)
+  );
+  if (report.isCloudCompact && report.cloudBuckets && !hasRawRows && !report.c1HistoryIndex) {
+    return report;
+  }
+
+  const targetSheet =
+    report.workbook?.sheets[report.selectedSheetIndex ?? 0] || report.workbook?.sheets[0];
+  const { headers, buckets, sampleRows } = buildGeneralStockCloudPayloadData(report, mapping);
+
+  const compactSheet: ParsedSheetData = {
+    name: targetSheet?.name || 'Planilha1',
+    rowCount: buckets.length,
+    colCount: 14,
+    rows: [],
+    hasDetectedHeader: true,
+    isCloudCompact: true,
+    detectedMaxCalendarDate: targetSheet?.detectedMaxCalendarDate || report.detectedDate,
+  };
+
+  return {
+    id: report.id,
+    label: report.label,
+    uploadedAtIso: report.uploadedAtIso,
+    detectedDate: report.detectedDate,
+    workbook: {
+      fileName: report.workbook.fileName,
+      fileSize: report.workbook.fileSize,
+      extension: report.workbook.extension,
+      loadedAt: report.workbook.loadedAt,
+      sheets: [compactSheet],
+    },
+    selectedSheetIndex: 0,
+    cloudBuckets: buckets,
+    cloudSampleRows: sampleRows,
+    cloudHeaders: headers,
+    isCloudCompact: true,
+  };
+}
+
 export function transformAnalyticsToMacroView(
   analytics: GeneralStockReportAnalytics
 ): GeneralStockReportAnalytics {

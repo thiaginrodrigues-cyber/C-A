@@ -39,8 +39,7 @@
   position: absolute;
   top: -16px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.92);
-  box-shadow: 0 0 6px rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.85);
   will-change: transform;
   animation-name: snowfall-drift;
   animation-timing-function: linear;
@@ -51,21 +50,6 @@
   .snow-flake {
     animation: none;
     display: none;
-  }
-}
-
-@property --beam-angle {
-  syntax: '<angle>';
-  initial-value: 0deg;
-  inherits: false;
-}
-
-@keyframes border-beam-rotate {
-  0% {
-    --beam-angle: 0deg;
-  }
-  100% {
-    --beam-angle: 360deg;
   }
 }
 
@@ -80,15 +64,12 @@
     inset: 0;
     border-radius: inherit;
     padding: 1px;
-    background: conic-gradient(
-      from var(--beam-angle, 0deg),
-      transparent 0deg,
-      transparent 215deg,
-      var(--beam-color-1, rgba(59, 130, 246, 0.9)) 258deg,
-      var(--beam-color-2, rgba(34, 211, 238, 0.9)) 288deg,
-      var(--beam-color-3, var(--beam-color-1, rgba(59, 130, 246, 0.9))) 318deg,
-      var(--beam-color-4, var(--beam-color-2, rgba(34, 211, 238, 0.9))) 342deg,
-      transparent 360deg
+    background: linear-gradient(
+      135deg,
+      var(--beam-color-1, rgba(59, 130, 246, 0.45)) 0%,
+      transparent 34%,
+      transparent 66%,
+      var(--beam-color-2, rgba(34, 211, 238, 0.45)) 100%
     );
     -webkit-mask:
       linear-gradient(#fff 0 0) content-box,
@@ -99,13 +80,13 @@
       linear-gradient(#fff 0 0);
     mask-composite: exclude;
     pointer-events: none;
-    opacity: 0.72;
-    animation: border-beam-rotate var(--beam-speed, 7s) linear infinite;
-    animation-delay: var(--beam-delay, 0s);
+    opacity: 0.55;
+    transition: opacity 200ms ease;
   }
 
   .glow-card:hover::before {
-    opacity: 1;
+    opacity: 0.95;
   }
 }
+
 

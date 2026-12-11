@@ -44,6 +44,7 @@ import { DateMultiPicker, type AvailableDateOption } from './components/DateMult
 import { FileDropZone } from './components/FileDropZone';
 import { GeneralStockDashboard } from './components/GeneralStockDashboard';
 import { OverviewDashboard } from './components/OverviewDashboard';
+import { RecebimentoDashboard } from './components/RecebimentoDashboard';
 import { SnapshotCompareView } from './components/SnapshotCompareView';
 import { SorterDashboard, type SorterSubTab } from './components/SorterDashboard';
 import type {
@@ -131,6 +132,7 @@ import {
   findBestSorterFGHSheetIndex,
 } from './utils/sorterEngine';
 import {
+  compactGeneralStockFileRecord,
   detectGeneralStockFileKind,
   extractGeneralStockReportAnalytics,
   extractMappingFromWorkbook,
@@ -141,6 +143,7 @@ import {
 import {
   exportGeneralStockMappingToExcel,
   exportGeneralStockTabToExcel,
+  exportRecebimentoTabToExcel,
   exportSorterTabToExcel,
   exportTransientTabToExcel,
 } from './utils/tabExcelExport';
@@ -251,6 +254,33 @@ const DEFAULT_GLOBAL_FILTER: GlobalFilterState = {
   position: 'ALL',
 };
 
+function normalizeRecebimentoSnapshot(snap: SavedSnapshot): SavedSnapshot {
+  const c = snap.criteria;
+  if (
+    c?.positionMatchMode === 'recebimento' &&
+    c.positionColLetter === 'C' &&
+    c.quantityColLetter === 'L' &&
+    c.dateColLetter === 'S'
+  ) {
+    return snap;
+  }
+  return {
+    ...snap,
+    criteria: {
+      ...DEFAULT_CRITERIA,
+      ...c,
+      positionColLetter: 'C',
+      quantityColLetter: 'L',
+      dateColLetter: 'S',
+      positionMatchMode: 'recebimento',
+    },
+  };
+}
+
+function normalizeRecebimentoSnapshots(list: SavedSnapshot[]): SavedSnapshot[] {
+  return list.map(normalizeRecebimentoSnapshot);
+}
+
 function computeSectorSnapshotDerived(
   snapshotsList: SavedSnapshot[],
   activeId: string,
@@ -258,39 +288,78 @@ function computeSectorSnapshotDerived(
   afterId: string,
   section: InventorySubTab,
   filterState: GlobalFilterState,
-  defaultPositionMode: CriteriaConfig['positionMatchMode'] = 'all_positions'
+  defaultPositionMode: CriteriaConfig['positionMatchMode'] = 'all_positions',
+  computeExtraction: boolean = true
 ) {
-  const baselineSnapshot = findBaselineSnapshot(snapshotsList);
+  const normalizedList =
+    defaultPositionMode === 'recebimento'
+      ? normalizeRecebimentoSnapshots(snapshotsList)
+      : snapshotsList;
+  const orderedSnapshots = sortSnapshotsChronologically(normalizedList);
+  const baselineSnapshot = findBaselineSnapshot(orderedSnapshots);
+  const latestSnapshot = orderedSnapshots[orderedSnapshots.length - 1] || null;
   const activeSnapshot =
-    snapshotsList.find((s) => s.id === activeId) ||
-    snapshotsList[snapshotsList.length - 1] ||
-    null;
+    defaultPositionMode === 'recebimento'
+      ? latestSnapshot || orderedSnapshots.find((s) => s.id === activeId) || null
+      : orderedSnapshots.find((s) => s.id === activeId) || latestSnapshot || null;
   const beforeSnap =
-    snapshotsList.find((s) => s.id === beforeId) ||
+    orderedSnapshots.find((s) => s.id === beforeId) ||
     baselineSnapshot ||
-    snapshotsList[0] ||
+    orderedSnapshots[0] ||
     null;
   const afterSnap =
-    snapshotsList.find((s) => s.id === afterId) ||
-    snapshotsList[snapshotsList.length - 1] ||
-    null;
+    defaultPositionMode === 'recebimento'
+      ? latestSnapshot || orderedSnapshots.find((s) => s.id === afterId) || null
+      : orderedSnapshots.find((s) => s.id === afterId) || latestSnapshot || null;
   const workbook = activeSnapshot?.workbook || null;
   const selectedSheetIndex = activeSnapshot?.selectedSheetIndex ?? 0;
-  const criteria: CriteriaConfig = activeSnapshot?.criteria || {
-    ...DEFAULT_CRITERIA,
-    positionMatchMode: defaultPositionMode,
-  };
+  const criteria: CriteriaConfig = activeSnapshot?.criteria
+    ? defaultPositionMode === 'recebimento'
+      ? {
+          ...DEFAULT_CRITERIA,
+          ...activeSnapshot.criteria,
+          positionColLetter: 'C',
+          quantityColLetter: 'L',
+          dateColLetter: 'S',
+          positionMatchMode: 'recebimento',
+        }
+      : activeSnapshot.criteria
+    : {
+        ...DEFAULT_CRITERIA,
+        positionMatchMode: defaultPositionMode,
+      };
   const activeSheet = workbook?.sheets[selectedSheetIndex] || null;
+  if (!computeExtraction) {
+    return {
+      orderedSnapshots,
+      latestSnapshot,
+      baselineSnapshot,
+      activeSnapshot,
+      beforeSnap,
+      afterSnap,
+      workbook,
+      selectedSheetIndex,
+      criteria,
+      activeSheet,
+      columns: [],
+      extraction: null,
+      filteredExtraction: null,
+      availableDays: [] as AvailableDateOption[],
+      availablePositions: [] as string[],
+    };
+  }
   const columns = activeSheet ? getSheetColumns(activeSheet, criteria.hasHeaderRow) : [];
   const rawExtraction = activeSheet ? extractTransientData(activeSheet, criteria) : null;
   const extraction =
-    rawExtraction && activeSnapshot
-      ? applyOngoingDayCutoff(rawExtraction, activeSnapshot)
-      : rawExtraction;
+    defaultPositionMode === 'recebimento'
+      ? rawExtraction
+      : rawExtraction && activeSnapshot
+        ? applyOngoingDayCutoff(rawExtraction, activeSnapshot)
+        : rawExtraction;
 
   const comparisonExtractions =
-    section === 'recovered'
-      ? snapshotsList
+    defaultPositionMode !== 'recebimento' && section === 'recovered'
+      ? orderedSnapshots
           .filter((snap) => snap && snap.id !== activeSnapshot?.id)
           .map((snap) => extractTransientDataForSnapshot(snap))
           .filter((x): x is NonNullable<typeof extraction> => Boolean(x))
@@ -321,6 +390,8 @@ function computeSectorSnapshotDerived(
     : null;
 
   return {
+    orderedSnapshots,
+    latestSnapshot,
     baselineSnapshot,
     activeSnapshot,
     beforeSnap,
@@ -421,12 +492,13 @@ const SNOW_FLAKES: ReadonlyArray<{
   { leftPct: 81, sizePx: 2.5, opacity: 0.22, durationSec: 20, delaySec: -1, swayPx: -13, driftPx: -6 },
 ];
 
-const SnowfallOverlay: React.FC = () => (
+const SnowfallOverlay: React.FC = React.memo(() => (
   <div
     aria-hidden="true"
+    style={{ contain: 'strict' }}
     className="pointer-events-none fixed inset-0 left-0 lg:left-64 z-0 overflow-hidden"
   >
-    {SNOW_FLAKES.map((flake, idx) => (
+    {SNOW_FLAKES.filter((_, idx) => idx % 2 === 0).map((flake, idx) => (
       <span
         key={idx}
         className="snow-flake"
@@ -445,7 +517,7 @@ const SnowfallOverlay: React.FC = () => (
       />
     ))}
   </div>
-);
+));
 
 const SeasonalBrandLockup: React.FC<SeasonalBrandLockupProps> = ({ variant, theme }) => {
   const isWatermark = variant === 'watermark';
@@ -805,9 +877,9 @@ function AppContent() {
   const generalUploadIntentRef = useRef<'auto' | 'mapping' | 'report'>('auto');
   const lastAutoGeneralSyncKeyRef = useRef<string>('');
 
-  // Isolated RECEBIMENTO state (Flexível · Histórico Diário + Comparativo)
+  // Isolated RECEBIMENTO state (Mesmas regras de PICKING · Posições de Recebimento)
   const [recSnapshots, setRecSnapshots] = useState<SavedSnapshot[]>(
-    () => initialCache.rec?.snapshots || []
+    () => normalizeRecebimentoSnapshots(initialCache.rec?.snapshots || [])
   );
   const [recCloudHashes, setRecCloudHashes] = useState<Map<string, string>>(() => {
     const map = new Map<string, string>();
@@ -886,8 +958,6 @@ function AppContent() {
   const [mainSection, setMainSection] = useState<InventorySubTab>('overview');
   const [sorterExpanded, setSorterExpanded] = useState(false);
   const [sorterSection, setSorterSection] = useState<SorterSubTab>('overview');
-  const [recExpanded, setRecExpanded] = useState(false);
-  const [recSection, setRecSection] = useState<InventorySubTab>('overview');
   const [expExpanded, setExpExpanded] = useState(false);
   const [expSection, setExpSection] = useState<InventorySubTab>('overview');
   const [sorterDateKeys, setSorterDateKeys] = useState<string[]>([]);
@@ -1261,7 +1331,9 @@ function AppContent() {
     cloudResult: Awaited<ReturnType<typeof loadCloudPanelSnapshots>> | null
   ) => {
     const syncedHashes = new Map<string, string>();
-    const list = cloudResult?.snapshots || [];
+    const rawList = cloudResult?.snapshots || [];
+    const list =
+      sector === 'recebimento' ? normalizeRecebimentoSnapshots(rawList) : rawList;
     for (const cs of list) {
       syncedHashes.set(sanitizeFirestoreId(cs.id), computePickingSnapshotHash(cs));
     }
@@ -1274,9 +1346,9 @@ function AppContent() {
       if (cloudResult?.ownerUid) setRecCloudOwnerUid(cloudResult.ownerUid);
       setRecSnapshots(list);
       if (latest && baseline) {
-        setRecActiveId((prev) => (list.some((s) => s.id === prev) ? prev : latest.id));
+        setRecActiveId(latest.id);
         setRecBeforeId((prev) => (list.some((s) => s.id === prev) ? prev : baseline.id));
-        setRecAfterId((prev) => (list.some((s) => s.id === prev) ? prev : latest.id));
+        setRecAfterId(latest.id);
       } else {
         setRecActiveId('');
         setRecBeforeId('');
@@ -1673,7 +1745,17 @@ function AppContent() {
 
       for (const lr of localGeneralLoaded) {
         if (lr && lr.id) {
-          mergedGeneralMap.set(sanitizeFirestoreId(lr.id), lr);
+          // Auto-compact legacy multi-hundred-MB raw Excel reports in IndexedDB (C1- Kardex already extracted above)
+          const hasRaw = Boolean(
+            lr.workbook?.sheets?.some((s) => s && Array.isArray(s.rows) && s.rows.length > 0)
+          );
+          const compactLr = hasRaw
+            ? compactGeneralStockFileRecord(lr, effectiveGeneralMapping)
+            : lr;
+          if (hasRaw && !isSharedLinkMode && !isDemoId(compactLr.id)) {
+            void saveGeneralStockFile(compactLr);
+          }
+          mergedGeneralMap.set(sanitizeFirestoreId(compactLr.id), compactLr);
         }
       }
 
@@ -1725,7 +1807,9 @@ function AppContent() {
           mergedRecMap.set(sanitizeFirestoreId(ls.id), ls);
         }
       }
-      const mergedRec = deduplicateSnapshotsByReportDate(Array.from(mergedRecMap.values()));
+      const mergedRec = deduplicateSnapshotsByReportDate(
+        normalizeRecebimentoSnapshots(Array.from(mergedRecMap.values()))
+      );
       setRecCloudHashes(syncedRecHashes);
       setHasRecCloudPanel(Boolean(recCloudResult?.exists && syncedRecHashes.size > 0));
       setRecCloudOwnerUid(recCloudResult?.ownerUid || null);
@@ -1833,27 +1917,7 @@ function AppContent() {
         }
       }
 
-      let finalRec = mergedRec;
-      if (finalRec.length === 0) {
-        const demo = createSampleWorkbook();
-        finalRec = [{
-          id: `rec-demo-${Date.now()}`,
-          label: 'Recebimento Base (13.11)',
-          extractedDate: '2026-11-13',
-          extractedAtIso: new Date().toISOString(),
-          workbook: demo,
-          selectedSheetIndex: 0,
-          criteria: DEFAULT_CRITERIA,
-        }];
-        setRecSnapshots(finalRec);
-        const latestR = finalRec[finalRec.length - 1];
-        const baselineR = findBaselineSnapshot(finalRec) || finalRec[0];
-        if (latestR && baselineR) {
-          setRecActiveId(latestR.id);
-          setRecBeforeId(baselineR.id);
-          setRecAfterId(latestR.id);
-        }
-      }
+      // RECEBIMENTO permanece vazio até o upload de planilhas reais com posições de recebimento
 
       let finalExp = mergedExp;
       if (finalExp.length === 0) {
@@ -2350,11 +2414,12 @@ function AppContent() {
         recActiveId,
         recBeforeId,
         recAfterId,
-        recSection,
+        'overview',
         recFilter,
-        'all_positions'
+        'recebimento',
+        activeModuleTab === 'recebimento'
       ),
-    [recSnapshots, recActiveId, recBeforeId, recAfterId, recSection, recFilter]
+    [recSnapshots, recActiveId, recBeforeId, recAfterId, recFilter, activeModuleTab]
   );
 
   const expDerived = useMemo(
@@ -2366,9 +2431,10 @@ function AppContent() {
         expAfterId,
         expSection,
         expFilter,
-        'all_positions'
+        'all_positions',
+        activeModuleTab === 'expedicao'
       ),
-    [expSnapshots, expActiveId, expBeforeId, expAfterId, expSection, expFilter]
+    [expSnapshots, expActiveId, expBeforeId, expAfterId, expSection, expFilter, activeModuleTab]
   );
 
   // PICKING derived views (referência principal sempre ancorada na data mais recente disponível)
@@ -2418,20 +2484,20 @@ function AppContent() {
   const activeSheet = workbook?.sheets[selectedSheetIndex] || null;
 
   const columns = useMemo(() => {
-    if (!activeSheet) return [];
+    if (activeModuleTab !== 'inventario' || !activeSheet) return [];
     return getSheetColumns(activeSheet, criteria.hasHeaderRow);
-  }, [activeSheet, criteria.hasHeaderRow]);
+  }, [activeModuleTab, activeSheet, criteria.hasHeaderRow]);
 
   const extraction = useMemo(() => {
-    if (!activeSheet) return null;
+    if (activeModuleTab !== 'inventario' || !activeSheet) return null;
     const raw = extractTransientData(activeSheet, criteria);
     return activeSnapshot ? applyOngoingDayCutoff(raw, activeSnapshot) : raw;
-  }, [activeSheet, criteria, activeSnapshot]);
+  }, [activeModuleTab, activeSheet, criteria, activeSnapshot]);
 
   const overviewExtraction = extraction;
 
   const comparisonExtractions = useMemo(() => {
-    if (mainSection !== 'recovered') return [];
+    if (activeModuleTab !== 'inventario' || mainSection !== 'recovered') return [];
     const list = [];
     for (const snap of snapshots) {
       if (!snap || snap.id === activeSnapshot?.id) continue;
@@ -2439,7 +2505,7 @@ function AppContent() {
       if (ext) list.push(ext);
     }
     return list;
-  }, [mainSection, snapshots, activeSnapshot?.id]);
+  }, [activeModuleTab, mainSection, snapshots, activeSnapshot?.id]);
 
   const { availableDays, availablePositions } = useMemo(() => {
     const allExts = [overviewExtraction, ...comparisonExtractions].filter(
@@ -2494,26 +2560,29 @@ function AppContent() {
   const activeSorterSheet = sorterWorkbook?.sheets[sorterSelectedSheetIndex] || null;
 
   const sorterColumns = useMemo(() => {
-    if (!activeSorterSheet || activeSorterSnapshot?.isCloudCompact) return [];
+    if (activeModuleTab !== 'sorter' || !activeSorterSheet || activeSorterSnapshot?.isCloudCompact) {
+      return [];
+    }
     return getSheetColumns(
       activeSorterSheet,
       activeSorterSnapshot?.criteria.hasHeaderRow ?? true
     );
   }, [
+    activeModuleTab,
     activeSorterSheet,
     activeSorterSnapshot?.isCloudCompact,
     activeSorterSnapshot?.criteria.hasHeaderRow,
   ]);
 
   const sorterAvailableDays = useMemo(
-    () => extractSorterAvailableDays(activeSorterSnapshot),
-    [activeSorterSnapshot]
+    () => (activeModuleTab === 'sorter' ? extractSorterAvailableDays(activeSorterSnapshot) : []),
+    [activeModuleTab, activeSorterSnapshot]
   );
 
   const sorterAvailableList = useMemo(() => {
-    if (!activeSorterSnapshot) return [];
+    if (activeModuleTab !== 'sorter' || !activeSorterSnapshot) return [];
     return extractSorterAnalytics(activeSorterSnapshot).availableSorters;
-  }, [activeSorterSnapshot]);
+  }, [activeModuleTab, activeSorterSnapshot]);
 
   // ESTOQUE GERAL derived views
   const activeGeneralStockFile = useMemo(
@@ -2825,18 +2894,9 @@ function AppContent() {
         getTodayIsoDate();
       // Chave determinística pela Data do Relatório (ex: 05.12 -> geral_2026-12-05)
       const id = buildReportDateSnapshotId('geral', detectedDate);
-      const extractedC1Index = extractC1HistoryIndexFromSheet(targetSheet);
-      const record: GeneralStockFileRecord = {
-        id,
-        label: baseName,
-        uploadedAtIso: new Date(baseTimestamp + i).toISOString(),
-        detectedDate,
-        workbook: wb,
-        selectedSheetIndex: sheetIdx,
-        ...(extractedC1Index ? { c1HistoryIndex: extractedC1Index } : {}),
-      };
-      await saveGeneralStockFile(record);
-      createdRecords.push(record);
+      const extractedC1Index =
+        targetSheet?.c1HistoryIndex || extractC1HistoryIndexFromSheet(targetSheet);
+      const uploadedAtIso = new Date(baseTimestamp + i).toISOString();
 
       if (
         extractedC1Index &&
@@ -2849,13 +2909,26 @@ function AppContent() {
           reportDateIso: detectedDate,
           reportDateLabel: formatIsoDatePtBr(detectedDate) || detectedDate,
           fileName: wb.fileName,
-          uploadedAtIso: record.uploadedAtIso,
+          uploadedAtIso,
           byPlt: extractedC1Index.byPlt,
           byIlpn: extractedC1Index.byIlpn,
         };
         await saveC1KardexFile(kRec);
         createdKardexRecords.push(kRec);
       }
+
+      const rawRecord: GeneralStockFileRecord = {
+        id,
+        label: baseName,
+        uploadedAtIso,
+        detectedDate,
+        workbook: wb,
+        selectedSheetIndex: sheetIdx,
+      };
+      // Compacta imediatamente para buckets leves (libera dezenas/centenas de MB de linhas brutas da RAM e IndexedDB)
+      const record = compactGeneralStockFileRecord(rawRecord, effectiveMapping);
+      await saveGeneralStockFile(record);
+      createdRecords.push(record);
     }
 
     let nextKardexList = c1KardexFiles;
@@ -2950,7 +3023,7 @@ function AppContent() {
     if (items.length === 0) return;
 
     const existingList = sector === 'recebimento' ? recSnapshots : expSnapshots;
-    const hasExistingBaseline = existingList.some((s) => Boolean(s.isBaseline));
+    let hasExistingBaseline = existingList.some((s) => Boolean(s.isBaseline));
     const baseTimestamp = Date.now();
     const sectorLabel = sector === 'recebimento' ? 'RECEBIMENTO' : 'EXPEDIÇÃO';
 
@@ -2964,7 +3037,7 @@ function AppContent() {
     });
 
     let earliestIdx = -1;
-    if (!hasExistingBaseline && prepared.length > 0) {
+    if (sector !== 'recebimento' && !hasExistingBaseline && prepared.length > 0) {
       earliestIdx = 0;
       for (let i = 1; i < prepared.length; i++) {
         const curr = prepared[i];
@@ -2980,9 +3053,19 @@ function AppContent() {
       const prep = prepared[i];
       if (!prep) continue;
       const { wb, sheetIdx, criteria: snapCriteria, detectedDate } = prep;
+      const sheet = wb.sheets[sheetIdx];
       const baseName = wb.fileName.replace(/\.[^.]+$/, '');
       const label = `${baseName} (${formatIsoDatePtBr(detectedDate)})`;
-      const isBaseSector = !hasExistingBaseline && i === earliestIdx;
+      const isBaseSector =
+        sector === 'recebimento'
+          ? !hasExistingBaseline &&
+            (isNovember13Text(wb.fileName) ||
+              isNovember13Text(label) ||
+              detectedDate.endsWith('-11-13'))
+          : !hasExistingBaseline && i === earliestIdx;
+      if (sector === 'recebimento' && isBaseSector) {
+        hasExistingBaseline = true;
+      }
       const id = buildReportDateSnapshotId(
         sector === 'recebimento' ? 'rec' : 'exp',
         detectedDate,
@@ -3049,7 +3132,6 @@ function AppContent() {
         setRecAfterId(latest.id);
         setRecActiveId(latest.id);
       }
-      if (!keepCurrentSection) setRecSection('overview');
     } else {
       setExpSnapshots(nextList);
       if (baseline && latest) {
@@ -3066,9 +3148,13 @@ function AppContent() {
     const firstCreated = createdSnapshots[0];
     const summaryPrefix =
       createdSnapshots.length === 1 && firstCreated
-        ? `Arquivo "${firstCreated.workbook.fileName}" lido em ${sectorLabel} (Relatório ${formatIsoDatePtBr(
-            getSnapshotReportDateKey(firstCreated)
-          )} · Corte D-1: até ${formatIsoDatePtBr(getSnapshotCutoffDateKey(firstCreated))})`
+        ? sector === 'recebimento'
+          ? `Arquivo "${firstCreated.workbook.fileName}" lido em ${sectorLabel} (Relatório ${formatIsoDatePtBr(
+              getSnapshotReportDateKey(firstCreated)
+            )})`
+          : `Arquivo "${firstCreated.workbook.fileName}" lido em ${sectorLabel} (Relatório ${formatIsoDatePtBr(
+              getSnapshotReportDateKey(firstCreated)
+            )} · Corte D-1: até ${formatIsoDatePtBr(getSnapshotCutoffDateKey(firstCreated))})`
         : `${createdSnapshots.length} arquivos lidos em ${sectorLabel} (Datas do Relatório: ${uniqueDates})`;
 
     const ok = await syncSectorSnapshotsToCloud(sector, nextList, ownerUid);
@@ -3107,8 +3193,6 @@ function AppContent() {
       setInventoryExpanded(true);
     } else if (targetTab === 'sorter') {
       setSorterExpanded(true);
-    } else if (targetTab === 'recebimento') {
-      setRecExpanded(true);
     } else if (targetTab === 'expedicao') {
       setExpExpanded(true);
     }
@@ -3159,8 +3243,14 @@ function AppContent() {
             lastMappingCfg = mappingCfg;
           } else {
             const bestSheetIdx = findBestGeneralStockReportSheetIndex(parsed.sheets);
+            const prunedWb: ParsedWorkbookData = {
+              ...parsed,
+              sheets: parsed.sheets.map((s, sIdx) =>
+                sIdx === bestSheetIdx ? s : { ...s, rows: [] }
+              ),
+            };
             parsedReportItems.push({
-              wb: parsed,
+              wb: prunedWb,
               sheetIdx: bestSheetIdx,
             });
           }
@@ -3226,8 +3316,75 @@ function AppContent() {
         return;
       }
 
-      if (targetTab === 'recebimento' || targetTab === 'expedicao') {
-        const sectorLabel = targetTab === 'recebimento' ? 'RECEBIMENTO' : 'EXPEDIÇÃO';
+      if (targetTab === 'recebimento') {
+        const parsedRecebimentoItems: {
+          wb: ParsedWorkbookData;
+          sheetIdx: number;
+          criteria: CriteriaConfig;
+        }[] = [];
+
+        const baseRecebimentoCriteria: CriteriaConfig = {
+          ...DEFAULT_CRITERIA,
+          positionMatchMode: 'recebimento',
+        };
+
+        for (let idx = 0; idx < filesToParse.length; idx++) {
+          const file = filesToParse[idx];
+          if (!file) continue;
+          setLoadingStatus(
+            filesToParse.length > 1
+              ? `Lendo arquivo ${idx + 1} de ${filesToParse.length} em RECEBIMENTO: ${file.name}...`
+              : `Lendo arquivo em RECEBIMENTO: ${file.name}...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, 16));
+
+          const parsed = await parseSpreadsheetFile(file, { recebimentoOnly: true });
+          if (parsed.sheets.length === 0 || parsed.sheets.every((s) => s.rowCount === 0)) {
+            throw new Error(
+              `A planilha "${file.name}" está vazia ou não possui células legíveis.`
+            );
+          }
+
+          const bestSheetIdx = findBestInventorySheetIndex(
+            parsed.sheets,
+            baseRecebimentoCriteria
+          );
+          const chosenSheet = parsed.sheets[bestSheetIdx];
+          if (!chosenSheet) {
+            throw new Error(`Nenhuma aba legível encontrada em "${file.name}".`);
+          }
+
+          const checkCriteria: CriteriaConfig = {
+            ...baseRecebimentoCriteria,
+            hasHeaderRow: chosenSheet.hasDetectedHeader,
+          };
+          const checkExt = extractTransientData(chosenSheet, checkCriteria);
+          if (checkExt.records.length === 0) {
+            throw new Error(
+              `Nenhuma posição de RECEBIMENTO (NUMEROS 1-1000, AJUSTEREC, AJUSTESTR, CQ, DEVO, HIGHTIMEPICK, HIGHTIMEREIT, IMPAJUSTE, IMPORTED, IMPPREARM, MESAPROC, PREARM ou STRC) foi encontrada na Coluna C de "${file.name}". Verifique se as colunas seguem o padrão (C=Posição, L=Quantidade, S=Data).`
+            );
+          }
+
+          const prunedWorkbook: ParsedWorkbookData = {
+            ...parsed,
+            sheets: parsed.sheets.map((s, sIdx) =>
+              sIdx === bestSheetIdx ? s : { ...s, rows: [] }
+            ),
+          };
+          parsedRecebimentoItems.push({
+            wb: prunedWorkbook,
+            sheetIdx: bestSheetIdx,
+            criteria: checkCriteria,
+          });
+        }
+
+        setLoadingStatus('Salvando extrações de RECEBIMENTO...');
+        await addAndPersistSectorSnapshotsBatch('recebimento', parsedRecebimentoItems, true);
+        return;
+      }
+
+      if (targetTab === 'expedicao') {
+        const sectorLabel = 'EXPEDIÇÃO';
         const parsedSectorItems: {
           wb: ParsedWorkbookData;
           sheetIdx: number;
@@ -3296,7 +3453,7 @@ function AppContent() {
         }
 
         setLoadingStatus(`Salvando histórico de ${sectorLabel}...`);
-        await addAndPersistSectorSnapshotsBatch(targetTab, parsedSectorItems, true);
+        await addAndPersistSectorSnapshotsBatch('expedicao', parsedSectorItems, true);
         return;
       }
 
@@ -3832,14 +3989,35 @@ function AppContent() {
       return;
     }
 
-    if (activeModuleTab === 'recebimento' || activeModuleTab === 'expedicao') {
-      const derived = activeModuleTab === 'recebimento' ? recDerived : expDerived;
-      if (!derived.activeSnapshot) return;
-      const sheet = derived.activeSnapshot.workbook.sheets[idx];
+    if (activeModuleTab === 'recebimento') {
+      if (!recDerived.activeSnapshot) return;
+      const sheet = recDerived.activeSnapshot.workbook.sheets[idx];
+      const nextCriteria: CriteriaConfig = {
+        ...DEFAULT_CRITERIA,
+        ...recDerived.activeSnapshot.criteria,
+        positionColLetter: 'C',
+        quantityColLetter: 'L',
+        dateColLetter: 'S',
+        positionMatchMode: 'recebimento',
+        hasHeaderRow: sheet
+          ? sheet.hasDetectedHeader
+          : recDerived.activeSnapshot.criteria.hasHeaderRow,
+      };
+      void updateActiveSectorSnapshot('recebimento', (s) => ({
+        ...s,
+        selectedSheetIndex: idx,
+        criteria: nextCriteria,
+      }));
+      return;
+    }
+
+    if (activeModuleTab === 'expedicao') {
+      if (!expDerived.activeSnapshot) return;
+      const sheet = expDerived.activeSnapshot.workbook.sheets[idx];
       const detected = sheet
-        ? detectDefaultSectorCriteria(sheet, derived.activeSnapshot.criteria)
-        : derived.activeSnapshot.criteria;
-      void updateActiveSectorSnapshot(activeModuleTab, (s) => ({
+        ? detectDefaultSectorCriteria(sheet, expDerived.activeSnapshot.criteria)
+        : expDerived.activeSnapshot.criteria;
+      void updateActiveSectorSnapshot('expedicao', (s) => ({
         ...s,
         selectedSheetIndex: idx,
         criteria: detected,
@@ -3931,13 +4109,10 @@ function AppContent() {
     if (activeModuleTab === 'recebimento') {
       const src = recDerived.filteredExtraction || recDerived.extraction;
       if (!src) return;
-      exportTransientTabToExcel({
-        tabTitle: 'Recebimento',
-        filePrefix: 'recebimento',
-        records: src.records,
-        snapshotLabel: recDerived.activeSnapshot?.label || 'recebimento',
-        includePickingFamilies: false,
-      });
+      exportRecebimentoTabToExcel(
+        src.records,
+        recDerived.activeSnapshot?.label || 'recebimento'
+      );
       return;
     }
 
@@ -4463,88 +4638,22 @@ function AppContent() {
 
           <div className="my-2 border-t border-[#EAE6DF]" />
 
-          {/* RECEBIMENTO Parent Tab + Sub-tabs */}
-          <div className="space-y-1">
-            <div
-              className={`flex w-full items-center justify-between rounded-xl transition-all ${
-                activeModuleTab === 'recebimento'
-                  ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
-                  : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveModuleTab('recebimento');
-                  setMobileMenuOpen(false);
-                }}
-                className="flex flex-1 items-center gap-2.5 px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider min-w-0"
-              >
-                <Inbox className="h-4 w-4 shrink-0" />
-                <span>RECEBIMENTO</span>
-              </button>
-              <button
-                type="button"
-                aria-expanded={recExpanded}
-                aria-label="Expandir subabas de RECEBIMENTO"
-                onClick={() => setRecExpanded((prev) => !prev)}
-                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
-              >
-                <ChevronDown
-                  className={`h-3.5 w-3.5 transition-transform ${
-                    recExpanded ? 'rotate-0' : '-rotate-90'
-                  }`}
-                />
-              </button>
-            </div>
-
-            {recExpanded && (
-              <div className="ml-3 space-y-1 border-l border-[#E2DDD4] pl-2.5">
-                <button
-                  type="button"
-                  disabled={!recDerived.activeSnapshot}
-                  onClick={() => {
-                    setActiveModuleTab('recebimento');
-                    setRecSection('overview');
-                    setMobileMenuOpen(false);
-                  }}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
-                    !recDerived.activeSnapshot
-                      ? 'cursor-not-allowed text-zinc-400'
-                      : activeModuleTab === 'recebimento' && recSection === 'overview'
-                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
-                  }`}
-                >
-                  <Boxes className="h-3.5 w-3.5 shrink-0" />
-                  <span>VISÃO GERAL</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!recDerived.activeSnapshot}
-                  onClick={() => {
-                    setActiveModuleTab('recebimento');
-                    setRecSection('recovered');
-                    setMobileMenuOpen(false);
-                  }}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all ${
-                    !recDerived.activeSnapshot
-                      ? 'cursor-not-allowed text-zinc-400'
-                      : activeModuleTab === 'recebimento' && recSection === 'recovered'
-                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
-                  }`}
-                >
-                  <History className="h-3.5 w-3.5 shrink-0" />
-                  <span className="leading-tight">
-                    HISTÓRICO E<br />
-                    COMPARATIVO
-                  </span>
-                </button>
-              </div>
-            )}
-          </div>
+          {/* RECEBIMENTO Direct Tab (Visão Simplificada: L, M, N + Prazos) */}
+          <button
+            type="button"
+            onClick={() => {
+              setActiveModuleTab('recebimento');
+              setMobileMenuOpen(false);
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider transition-all ${
+              activeModuleTab === 'recebimento'
+                ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
+                : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
+            }`}
+          >
+            <Inbox className="h-4 w-4 shrink-0" />
+            <span>RECEBIMENTO</span>
+          </button>
 
           <div className="my-2 border-t border-[#EAE6DF]" />
 
@@ -4820,8 +4929,6 @@ function AppContent() {
                   setMainSection('overview');
                 } else if (activeModuleTab === 'recebimento') {
                   setActiveModuleTab('recebimento');
-                  setRecExpanded(true);
-                  setRecSection('overview');
                 } else if (activeModuleTab === 'expedicao') {
                   setActiveModuleTab('expedicao');
                   setExpExpanded(true);
@@ -4855,11 +4962,7 @@ function AppContent() {
                               : 'HISTÓRICO E COMPARATIVO'
                         }`
                       : activeModuleTab === 'recebimento'
-                        ? `RECEBIMENTO · ${
-                            recSection === 'overview'
-                              ? 'VISÃO GERAL'
-                              : 'HISTÓRICO E COMPARATIVO'
-                          }`
+                        ? 'RECEBIMENTO · VISÃO GERAL'
                         : `EXPEDIÇÃO · ${
                             expSection === 'overview'
                               ? 'VISÃO GERAL'
@@ -5509,8 +5612,9 @@ function AppContent() {
               const sectorLabel = sector === 'recebimento' ? 'RECEBIMENTO' : 'EXPEDIÇÃO';
               const sectorSnapshots = sector === 'recebimento' ? recSnapshots : expSnapshots;
               const sectorDerived = sector === 'recebimento' ? recDerived : expDerived;
-              const sectorSection = sector === 'recebimento' ? recSection : expSection;
-              const setSectorSection = sector === 'recebimento' ? setRecSection : setExpSection;
+              const sectorSection: InventorySubTab =
+                sector === 'recebimento' ? 'overview' : expSection;
+              const setSectorSection = setExpSection;
               const sectorFilter = sector === 'recebimento' ? recFilter : expFilter;
               const setSectorFilter = sector === 'recebimento' ? setRecFilter : setExpFilter;
               const isSyncingSector =
@@ -5693,15 +5797,17 @@ function AppContent() {
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <span>{uploadNotice || 'Link público direto para o dashboard:'}</span>
                         <div className="flex items-center gap-3 shrink-0">
-                          {sectorSnapshots.length >= 2 && sectorSection !== 'recovered' && (
-                            <button
-                              type="button"
-                              onClick={() => setSectorSection('recovered')}
-                              className="font-semibold text-emerald-300 hover:underline whitespace-nowrap shrink-0"
-                            >
-                              Ver Histórico e Comparativo
-                            </button>
-                          )}
+                          {sector !== 'recebimento' &&
+                            sectorSnapshots.length >= 2 &&
+                            sectorSection !== 'recovered' && (
+                              <button
+                                type="button"
+                                onClick={() => setSectorSection('recovered')}
+                                className="font-semibold text-emerald-300 hover:underline whitespace-nowrap shrink-0"
+                              >
+                                Ver Histórico e Comparativo
+                              </button>
+                            )}
                           <button
                             type="button"
                             onClick={() => {
@@ -5757,50 +5863,71 @@ function AppContent() {
                     </div>
                   )}
 
-                  {sectorSection === 'overview' && (
-                    <OverviewDashboard
-                      key={`${sector}_${sectorDerived.baselineSnapshot?.id || 'none'}_${
-                        sectorDerived.activeSnapshot.id
-                      }`}
-                      moduleKind={sector}
+                  {sector === 'recebimento' ? (
+                    <RecebimentoDashboard
+                      key={`recebimento_${sectorDerived.activeSnapshot.id}`}
                       extraction={sectorDerived.filteredExtraction}
-                      criteria={sectorDerived.criteria}
-                      columns={sectorDerived.columns}
-                      snapshots={sectorSnapshots}
-                      baselineSnapshotId={sectorDerived.baselineSnapshot?.id || ''}
-                      afterSnapshotId={sectorDerived.afterSnap?.id || ''}
-                      globalFilter={sectorFilter}
+                      activeSnapshot={sectorDerived.activeSnapshot}
                       readOnly={!canManageFiles}
-                      onUpdateSectorCriteria={(nextCriteria) => {
-                        void updateActiveSectorSnapshot(sector, (s) => ({
-                          ...s,
-                          criteria: nextCriteria,
-                        }));
-                      }}
                       onRequestUpload={() => fileInputRef.current?.click()}
-                      onOpenDetailedHistory={() => setSectorSection('recovered')}
-                      accentHex={monthlyTheme.accentHex}
-                      accentSoftHex={monthlyTheme.accentSoftHex}
-                      generalStockFiles={generalStockFiles}
                     />
-                  )}
+                  ) : (
+                    <>
+                      {sectorSection === 'overview' && (
+                        <OverviewDashboard
+                          key={`${sector}_${sectorDerived.baselineSnapshot?.id || 'none'}_${
+                            sectorDerived.latestSnapshot?.id || sectorDerived.activeSnapshot.id
+                          }`}
+                          moduleKind={sector}
+                          extraction={sectorDerived.filteredExtraction}
+                          criteria={sectorDerived.criteria}
+                          columns={sectorDerived.columns}
+                          snapshots={sectorDerived.orderedSnapshots}
+                          baselineSnapshotId={sectorDerived.baselineSnapshot?.id || ''}
+                          afterSnapshotId={
+                            sectorDerived.latestSnapshot?.id || sectorDerived.afterSnap?.id || ''
+                          }
+                          globalFilter={sectorFilter}
+                          readOnly={!canManageFiles}
+                          onUpdateSectorCriteria={
+                            sector === 'expedicao'
+                              ? (nextCriteria) => {
+                                  void updateActiveSectorSnapshot('expedicao', (s) => ({
+                                    ...s,
+                                    criteria: nextCriteria,
+                                  }));
+                                }
+                              : undefined
+                          }
+                          onRequestUpload={() => fileInputRef.current?.click()}
+                          onOpenDetailedHistory={() => setSectorSection('recovered')}
+                          accentHex={monthlyTheme.accentHex}
+                          accentSoftHex={monthlyTheme.accentSoftHex}
+                          generalStockFiles={generalStockFiles}
+                          c1KardexFiles={c1KardexFiles}
+                        />
+                      )}
 
-                  {sectorSection === 'recovered' && (
-                    <SnapshotCompareView
-                      key={`${sector}_${sectorDerived.baselineSnapshot?.id || 'none'}_${
-                        sectorDerived.afterSnap?.id || ''
-                      }`}
-                      moduleKind={sector}
-                      snapshots={sector === 'recebimento' ? recSnapshots : expSnapshots}
-                      baselineSnapshotId={sectorDerived.baselineSnapshot?.id || ''}
-                      beforeSnapshotId={sectorDerived.beforeSnap?.id || ''}
-                      afterSnapshotId={sectorDerived.afterSnap?.id || ''}
-                      globalFilter={sectorFilter}
-                      accentHex={monthlyTheme.accentHex}
-                      accentSoftHex={monthlyTheme.accentSoftHex}
-                      readOnly={!canManageFiles}
-                      onRequestUpload={() => fileInputRef.current?.click()}
-                    />
+                      {sectorSection === 'recovered' && (
+                        <SnapshotCompareView
+                          key={`${sector}_${sectorDerived.baselineSnapshot?.id || 'none'}_${
+                            sectorDerived.latestSnapshot?.id || sectorDerived.afterSnap?.id || ''
+                          }`}
+                          moduleKind={sector}
+                          snapshots={sectorDerived.orderedSnapshots}
+                          baselineSnapshotId={sectorDerived.baselineSnapshot?.id || ''}
+                          beforeSnapshotId={sectorDerived.beforeSnap?.id || ''}
+                          afterSnapshotId={
+                            sectorDerived.latestSnapshot?.id || sectorDerived.afterSnap?.id || ''
+                          }
+                          globalFilter={sectorFilter}
+                          accentHex={monthlyTheme.accentHex}
+                          accentSoftHex={monthlyTheme.accentSoftHex}
+                          readOnly={!canManageFiles}
+                          onRequestUpload={() => fileInputRef.current?.click()}
+                        />
+                      )}
+                    </>
                   )}
                 </div>
               );
@@ -5923,13 +6050,20 @@ function AppContent() {
                           <option value="FAMILY:SUBIDA">SUBIDA</option>
                           <option value="FAMILY:RUA">RUA</option>
                         </optgroup>
-                        {availablePositions.length > 0 && (
+                        {availablePositions.some(
+                          (code) => code !== 'PICSHORT' && code !== 'SUBIDA' && code !== 'RUA'
+                        ) && (
                           <optgroup label="Posições / Variações" className="bg-[#0B0D11]">
-                            {availablePositions.map((code) => (
-                              <option key={code} value={`CODE:${code}`}>
-                                {code}
-                              </option>
-                            ))}
+                            {availablePositions
+                              .filter(
+                                (code) =>
+                                  code !== 'PICSHORT' && code !== 'SUBIDA' && code !== 'RUA'
+                              )
+                              .map((code) => (
+                                <option key={code} value={`CODE:${code}`}>
+                                  {code}
+                                </option>
+                              ))}
                           </optgroup>
                         )}
                       </select>

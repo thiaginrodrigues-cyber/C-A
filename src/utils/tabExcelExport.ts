@@ -543,3 +543,166 @@ export function exportSorterTabToExcel(
   const fname = `sorter_${sanitizeFilePart(snapshotLabel || todayStamp())}.xlsx`;
   XLSX.writeFile(wb, fname);
 }
+
+export function exportRecebimentoTabToExcel(
+  records: TransientRecord[],
+  snapshotLabel: string
+): void {
+  const wb = XLSX.utils.book_new();
+  const validRecords = records.filter((r) => Number.isFinite(r.quantity) && r.quantity >= 0);
+  const nowMs = Date.now();
+
+  const getAlloc = (r: TransientRecord) =>
+    Number.isFinite(r.allocatedQty) ? (r.allocatedQty as number) : 0;
+  const getAvail = (r: TransientRecord) =>
+    Number.isFinite(r.allocatableQty)
+      ? (r.allocatableQty as number)
+      : Math.max(0, r.quantity - getAlloc(r));
+
+  let totalOnHand = 0;
+  let totalAllocated = 0;
+  let totalAllocatable = 0;
+
+  // 1. Resumo por Setor
+  const secMap = new Map<
+    string,
+    {
+      code: string;
+      onHand: number;
+      allocated: number;
+      allocatable: number;
+      qty48h: number;
+      qty7d: number;
+      qtyOver7d: number;
+      rowCount: number;
+    }
+  >();
+
+  for (const r of validRecords) {
+    const onHand = r.quantity;
+    const allocated = getAlloc(r);
+    const allocatable = getAvail(r);
+    const tier = classifyCalendarDateTier(r.dateKey, r.isCalendarDate, nowMs);
+
+    totalOnHand += onHand;
+    totalAllocated += allocated;
+    totalAllocatable += allocatable;
+
+    const code = r.normalizedCode || r.rawPosition || 'SEM SETOR';
+    const cur = secMap.get(code) || {
+      code,
+      onHand: 0,
+      allocated: 0,
+      allocatable: 0,
+      qty48h: 0,
+      qty7d: 0,
+      qtyOver7d: 0,
+      rowCount: 0,
+    };
+    cur.onHand += onHand;
+    cur.allocated += allocated;
+    cur.allocatable += allocatable;
+    if (tier === 'decision_48h') cur.qty48h += onHand;
+    else if (tier === 'critical_7d') cur.qty7d += onHand;
+    else if (tier === 'adjustable_over_7d') cur.qtyOver7d += onHand;
+    cur.rowCount += 1;
+    secMap.set(code, cur);
+  }
+
+  const sectorRows: Record<string, string | number>[] = Array.from(secMap.values())
+    .sort((a, b) => b.onHand - a.onHand || a.code.localeCompare(b.code, 'pt-BR'))
+    .map((s) => ({
+      Setor: s.code,
+      'On Hand (Col. L)': s.onHand,
+      'Allocated (Col. M)': s.allocated,
+      'QTY Alocável (Col. N)': s.allocatable,
+      'Participação (%)':
+        totalOnHand > 0 ? Number(((s.onHand / totalOnHand) * 100).toFixed(2)) : 0,
+      'Até 48h (On Hand)': s.qty48h,
+      'Até 1 Semana (On Hand)': s.qty7d,
+      'Acima de 1 Semana (On Hand)': s.qtyOver7d,
+      Linhas: s.rowCount,
+    }));
+
+  sectorRows.push({
+    Setor: 'TOTAL GERAL',
+    'On Hand (Col. L)': totalOnHand,
+    'Allocated (Col. M)': totalAllocated,
+    'QTY Alocável (Col. N)': totalAllocatable,
+    'Participação (%)': 100,
+    'Até 48h (On Hand)': Array.from(secMap.values()).reduce((s, r) => s + r.qty48h, 0),
+    'Até 1 Semana (On Hand)': Array.from(secMap.values()).reduce((s, r) => s + r.qty7d, 0),
+    'Acima de 1 Semana (On Hand)': Array.from(secMap.values()).reduce(
+      (s, r) => s + r.qtyOver7d,
+      0
+    ),
+    Linhas: validRecords.length,
+  });
+
+  XLSX.utils.book_append_sheet(wb, autoFitSheet(sectorRows), 'Resumo por Setor');
+
+  // 2. Por Setor e Data (com Prazo)
+  const detailMap = new Map<
+    string,
+    {
+      code: string;
+      dateLabel: string;
+      sortValue: number;
+      tierLabel: string;
+      onHand: number;
+      allocated: number;
+      allocatable: number;
+      rowCount: number;
+    }
+  >();
+
+  for (const r of validRecords) {
+    const code = r.normalizedCode || r.rawPosition || 'SEM SETOR';
+    const key = `${code}__${r.dateKey}`;
+    const tier = classifyCalendarDateTier(r.dateKey, r.isCalendarDate, nowMs);
+    const tierLabel =
+      tier === 'decision_48h'
+        ? 'Até 48h'
+        : tier === 'critical_7d'
+          ? 'Até 1 Semana'
+          : tier === 'adjustable_over_7d'
+            ? 'Acima de 1 Semana'
+            : 'Sem data';
+
+    const cur = detailMap.get(key) || {
+      code,
+      dateLabel: r.dateLabel,
+      sortValue: r.dateSortValue,
+      tierLabel,
+      onHand: 0,
+      allocated: 0,
+      allocatable: 0,
+      rowCount: 0,
+    };
+    cur.onHand += r.quantity;
+    cur.allocated += getAlloc(r);
+    cur.allocatable += getAvail(r);
+    cur.rowCount += 1;
+    detailMap.set(key, cur);
+  }
+
+  const byDateRows: Record<string, string | number>[] = Array.from(detailMap.values())
+    .sort((a, b) => a.code.localeCompare(b.code, 'pt-BR') || a.sortValue - b.sortValue)
+    .map((d) => ({
+      Setor: d.code,
+      Data: d.dateLabel,
+      Prazo: d.tierLabel,
+      'On Hand (Col. L)': d.onHand,
+      'Allocated (Col. M)': d.allocated,
+      'QTY Alocável (Col. N)': d.allocatable,
+      Linhas: d.rowCount,
+    }));
+
+  if (byDateRows.length > 0) {
+    XLSX.utils.book_append_sheet(wb, autoFitSheet(byDateRows), 'Setor e Data');
+  }
+
+  const fname = `recebimento_${sanitizeFilePart(snapshotLabel || todayStamp())}.xlsx`;
+  XLSX.writeFile(wb, fname);
+}
+

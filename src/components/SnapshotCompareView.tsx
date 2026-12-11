@@ -187,7 +187,6 @@ export const SnapshotCompareView: React.FC<SnapshotCompareViewProps> = ({
   const prevShort = formatSnapShortDate(previousSnap);
   const currShort = formatSnapShortDate(effectiveAfterSnap);
   const isSectorMode =
-    moduleKind === 'recebimento' ||
     moduleKind === 'expedicao' ||
     baselineSnap?.criteria.positionMatchMode === 'all_positions';
   const cutoffShort = isSectorMode
