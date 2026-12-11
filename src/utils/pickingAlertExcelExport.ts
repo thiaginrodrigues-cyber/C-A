@@ -43,6 +43,16 @@ export interface PickingAlertExcelExportParams {
   uniqueIlpnsCount: number;
 }
 
+interface ConsolidatedRow {
+  local: string;
+  datas: Set<string>;
+  plt: string;
+  origensC1: Set<string>;
+  ilpns: Set<string>;
+  extraIlpnCount: number;
+  quantidade: number;
+}
+
 const TIER_ACCENT_HEX: Record<
   PickingAlertExcelExportParams['tierKey'],
   { bannerBg: string; accentBar: string; tagText: string }
@@ -71,6 +81,7 @@ const TOTAL_BG = 'E2E8F0';
 const BORDER_COLOR = 'CBD5E1';
 const BORDER_DARK = '94A3B8';
 const NO_C1_HISTORY_LABEL = 'Sem histórico C1-';
+const EXCEL_CELL_SAFE_MAX_CHARS = 30000;
 
 function formatPtBrTimestamp(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -88,6 +99,113 @@ function sanitizeFileSlug(raw: string): string {
       .replace(/^_+|_+$/g, '')
       .toLowerCase() || 'alerta'
   );
+}
+
+function isRealCode(val: string | undefined): boolean {
+  if (!val) return false;
+  const clean = val.trim();
+  if (!clean || clean === '—' || clean === '-') return false;
+  if (clean === 'Sem ILPN' || clean === 'Sem identificação') return false;
+  return true;
+}
+
+function isRealC1Origin(val: string | undefined): boolean {
+  if (!val) return false;
+  const clean = val.trim();
+  return clean !== '' && clean !== '—' && clean !== '-' && clean !== NO_C1_HISTORY_LABEL;
+}
+
+function formatOriginWithDate(origemC1?: string, dataC1?: string): string {
+  if (!isRealC1Origin(origemC1)) return NO_C1_HISTORY_LABEL;
+  const cleanOrigin = origemC1!.trim();
+  const cleanDate = dataC1 && dataC1.trim() && dataC1.trim() !== '—' ? dataC1.trim() : '';
+  return cleanDate ? `${cleanOrigin} (${cleanDate})` : cleanOrigin;
+}
+
+function joinWithExcelSafeCap(
+  items: string[],
+  separator: string,
+  fallbackEmpty = '—'
+): string {
+  if (items.length === 0) return fallbackEmpty;
+  let result = '';
+  for (let i = 0; i < items.length; i++) {
+    const piece = i === 0 ? items[i] : `${separator}${items[i]}`;
+    if (result.length + piece.length > EXCEL_CELL_SAFE_MAX_CHARS) {
+      const remaining = items.length - i;
+      return `${result}${separator}(+${remaining} na aba Base ILPNs)`;
+    }
+    result += piece;
+  }
+  return result;
+}
+
+function buildConsolidatedRows(
+  detailRows: PickingAlertExportDetailRow[],
+  localOrder: string[],
+  includeC1Kardex: boolean
+): ConsolidatedRow[] {
+  const map = new Map<string, ConsolidatedRow>();
+
+  for (const row of detailRows) {
+    const hasPlt = isRealCode(row.plt);
+    const cleanPlt = hasPlt ? row.plt.trim() : '—';
+    const originFormatted = includeC1Kardex
+      ? formatOriginWithDate(row.origemC1, row.dataC1)
+      : NO_C1_HISTORY_LABEL;
+
+    // Agrupamento compacto tipo Tabela Dinâmica:
+    // - Com PLT: 1 única linha por Local + PLT
+    // - Sem PLT: 1 única linha por Local + Data + Origem C1-
+    const groupKey = hasPlt
+      ? `PLT__${row.local}__${cleanPlt}`
+      : `NOPLT__${row.local}__${row.data}__${includeC1Kardex ? originFormatted : 'ALL'}`;
+
+    let bucket = map.get(groupKey);
+    if (!bucket) {
+      bucket = {
+        local: row.local,
+        datas: new Set<string>(),
+        plt: cleanPlt,
+        origensC1: new Set<string>(),
+        ilpns: new Set<string>(),
+        extraIlpnCount: 0,
+        quantidade: 0,
+      };
+      map.set(groupKey, bucket);
+    }
+
+    if (row.data && row.data !== '—') {
+      bucket.datas.add(row.data);
+    }
+
+    if (includeC1Kardex && isRealC1Origin(row.origemC1)) {
+      bucket.origensC1.add(originFormatted);
+    }
+
+    if (isRealCode(row.ilpn)) {
+      const ilpnTrim = row.ilpn.trim();
+      const summaryMatch = ilpnTrim.match(/^(\d+)\s+ILPNs?$/i);
+      if (summaryMatch) {
+        bucket.extraIlpnCount += Number(summaryMatch[1]) || 0;
+      } else {
+        bucket.ilpns.add(ilpnTrim);
+      }
+    }
+
+    bucket.quantidade += Number.isFinite(row.quantidade) ? row.quantidade : 0;
+  }
+
+  const localRank = new Map<string, number>();
+  localOrder.forEach((loc, idx) => localRank.set(loc, idx));
+
+  return Array.from(map.values()).sort((a, b) => {
+    const rankA = localRank.get(a.local) ?? 9999;
+    const rankB = localRank.get(b.local) ?? 9999;
+    if (rankA !== rankB) return rankA - rankB;
+    if (b.quantidade !== a.quantidade) return b.quantidade - a.quantidade;
+    return a.plt.localeCompare(b.plt, 'pt-BR', { numeric: true });
+  });
 }
 
 function applyThinBorder(cell: Cell, color = BORDER_COLOR): void {
@@ -143,7 +261,6 @@ function applyBanner(
     fgColor: { argb: `FF${theme.bannerBg}` },
   };
 
-  // Bottom accent strip across row 2
   for (let c = 1; c <= colCount; c++) {
     ws.getCell(2, c).border = {
       bottom: { style: 'medium', color: { argb: `FF${theme.accentBar}` } },
@@ -222,18 +339,22 @@ function computeColumnWidths(
 ): number[] {
   const sampleLimit = Math.min(rows.length, 1500);
   return headers.map((header, idx) => {
-    let maxLen = header.length + 4; // room for filter dropdown arrow
+    let maxLen = header.length + 4;
     for (let r = 0; r < sampleLimit; r++) {
       const val = rows[r]?.[idx];
       if (val === undefined || val === null) continue;
-      const text =
+      const rawText =
         typeof val === 'number' ? Math.round(val).toLocaleString('pt-BR') : String(val);
-      if (text.length + 3 > maxLen) {
-        maxLen = text.length + 3;
+      // Measure longest single line so wrapped multi-line cells stay compact
+      const longestLine = rawText
+        .split('\n')
+        .reduce((best, line) => (line.length > best ? line.length : best), 0);
+      if (longestLine + 3 > maxLen) {
+        maxLen = longestLine + 3;
       }
     }
     const minW = minWidths[idx] ?? 12;
-    const maxW = maxWidths[idx] ?? 42;
+    const maxW = maxWidths[idx] ?? 36;
     return Math.min(maxW, Math.max(minW, maxLen));
   });
 }
@@ -267,13 +388,20 @@ export async function exportPickingAlertToExcel(
 
   const theme = TIER_ACCENT_HEX[tierKey];
   const now = new Date();
-  const totalQty = detailRows.reduce((sum, r) => sum + (Number.isFinite(r.quantidade) ? r.quantidade : 0), 0);
+  const totalQty = detailRows.reduce(
+    (sum, r) => sum + (Number.isFinite(r.quantidade) ? r.quantidade : 0),
+    0
+  );
+
+  const localOrder = localSummary.map((l) => l.local);
+  const consolidated = buildConsolidatedRows(detailRows, localOrder, includeC1Kardex);
+
   const subtitleBase = `Exportado em ${formatPtBrTimestamp(now)}  |  Filtro: ${locFilterLabel}  |  Total: ${totalQty.toLocaleString('pt-BR')} peças  |  ${localSummary.length} ${localSummary.length === 1 ? 'local' : 'locais'}`;
 
   // =========================================================================
-  // ABA 1: DETALHAMENTO (Tabela Excel Nativa, limpa, 1 linha por item)
+  // ABA 1: CONSOLIDADO (Compacta tipo Tabela Dinâmica — colunas enxutas + quebra automática)
   // =========================================================================
-  const wsDetail = workbook.addWorksheet('Detalhamento', {
+  const wsCompact = workbook.addWorksheet('Consolidado', {
     views: [{ state: 'frozen', ySplit: 4, showGridLines: true }],
     pageSetup: {
       orientation: 'landscape',
@@ -283,45 +411,80 @@ export async function exportPickingAlertToExcel(
     },
   });
 
-  const detailHeaders = includeC1Kardex
-    ? ['Prazo', 'Local', 'Data', 'PLT', 'ILPN', 'Origem C1-', 'Data C1-', 'Quantidade']
-    : ['Prazo', 'Local', 'Data', 'PLT', 'ILPN', 'Quantidade'];
+  const compactHeaders = includeC1Kardex
+    ? ['Local', 'Data', 'PLT', 'Origem C1-', 'Qtd ILPNs', 'ILPNs', 'Quantidade']
+    : ['Local', 'Data', 'PLT', 'Qtd ILPNs', 'ILPNs', 'Quantidade'];
 
-  const detailColCount = detailHeaders.length;
-  const qtyColIdx = detailColCount; // 1-based
+  const compactColCount = compactHeaders.length;
+  const compactQtdIlpnColIdx = includeC1Kardex ? 5 : 4;
+  const compactIlpnListColIdx = includeC1Kardex ? 6 : 5;
+  const compactQtyColIdx = compactColCount;
+
+  const compactSubtitle = `${subtitleBase}  |  ${consolidated.length.toLocaleString('pt-BR')} linhas consolidadas (de ${detailRows.length.toLocaleString('pt-BR')} registros)`;
 
   applyBanner(
-    wsDetail,
-    detailColCount,
-    `${tierTitle} · ${tierTag} — DETALHAMENTO OPERACIONAL`,
-    subtitleBase,
+    wsCompact,
+    compactColCount,
+    `${tierTitle} · ${tierTag} — VISÃO CONSOLIDADA`,
+    compactSubtitle,
     theme
   );
 
-  const tableRows: (string | number)[][] =
-    detailRows.length > 0
-      ? detailRows.map((row) =>
-          includeC1Kardex
-            ? [
-                row.prazo,
-                row.local,
-                row.data,
-                row.plt || '—',
-                row.ilpn || '—',
-                row.origemC1 || NO_C1_HISTORY_LABEL,
-                row.dataC1 || '—',
-                row.quantidade,
-              ]
-            : [row.prazo, row.local, row.data, row.plt || '—', row.ilpn || '—', row.quantidade]
-        )
-      : [
-          includeC1Kardex
-            ? [tierTitle, 'Nenhum registro', '—', '—', '—', '—', '—', 0]
-            : [tierTitle, 'Nenhum registro', '—', '—', '—', 0],
-        ];
+  const compactRowLineCounts: number[] = [];
+  const compactTableRows: (string | number)[][] =
+    consolidated.length > 0
+      ? consolidated.map((item) => {
+          const dataLines = Array.from(item.datas);
+          const dataLabel = dataLines.length > 0 ? dataLines.join('\n') : '—';
+          const ilpnList = Array.from(item.ilpns);
+          const ilpnCount = ilpnList.length + item.extraIlpnCount;
+          const ilpnDisplay =
+            ilpnList.length > 0
+              ? joinWithExcelSafeCap(ilpnList, '\n')
+              : item.extraIlpnCount > 0
+                ? `${item.extraIlpnCount} ILPNs (ver Base ILPNs)`
+                : '—';
 
-  wsDetail.addTable({
-    name: 'Tabela_Detalhamento',
+          if (includeC1Kardex) {
+            const originsList = Array.from(item.origensC1);
+            const originDisplay =
+              originsList.length > 0
+                ? joinWithExcelSafeCap(originsList, '\n')
+                : NO_C1_HISTORY_LABEL;
+
+            const maxLines = Math.max(
+              1,
+              dataLines.length,
+              originsList.length || 1,
+              ilpnList.length || 1
+            );
+            compactRowLineCounts.push(maxLines);
+
+            return [
+              item.local,
+              dataLabel,
+              item.plt,
+              originDisplay,
+              ilpnCount,
+              ilpnDisplay,
+              item.quantidade,
+            ];
+          }
+
+          compactRowLineCounts.push(Math.max(1, dataLines.length, ilpnList.length || 1));
+          return [item.local, dataLabel, item.plt, ilpnCount, ilpnDisplay, item.quantidade];
+        })
+      : (() => {
+          compactRowLineCounts.push(1);
+          return [
+            includeC1Kardex
+              ? ['Nenhum registro', '—', '—', '—', 0, '—', 0]
+              : ['Nenhum registro', '—', '—', 0, '—', 0],
+          ];
+        })();
+
+  wsCompact.addTable({
+    name: 'Tabela_Consolidado',
     ref: 'A4',
     headerRow: true,
     totalsRow: true,
@@ -331,80 +494,81 @@ export async function exportPickingAlertToExcel(
       showFirstColumn: false,
       showLastColumn: false,
     },
-    columns: detailHeaders.map((name, idx) => {
-      if (idx === 0) {
+    columns: compactHeaders.map((name, idx) => {
+      const col1Based = idx + 1;
+      if (col1Based === 1) {
         return { name, filterButton: true, totalsRowLabel: 'TOTAL GERAL' };
       }
-      if (idx === detailHeaders.length - 1) {
+      if (col1Based === compactQtdIlpnColIdx || col1Based === compactQtyColIdx) {
         return { name, filterButton: true, totalsRowFunction: 'sum' };
       }
       return { name, filterButton: true };
     }),
-    rows: tableRows,
+    rows: compactTableRows,
   });
 
-  // Style header row (Row 4)
-  styleTableHeaderRow(wsDetail, 4, detailColCount);
-  wsDetail.getCell(4, qtyColIdx).alignment = { vertical: 'middle', horizontal: 'right' };
-  wsDetail.getCell(4, 3).alignment = { vertical: 'middle', horizontal: 'center' };
-  if (includeC1Kardex) {
-    wsDetail.getCell(4, 7).alignment = { vertical: 'middle', horizontal: 'center' };
-  }
+  styleTableHeaderRow(wsCompact, 4, compactColCount);
+  wsCompact.getCell(4, 2).alignment = { vertical: 'middle', horizontal: 'center' };
+  wsCompact.getCell(4, compactQtdIlpnColIdx).alignment = { vertical: 'middle', horizontal: 'right' };
+  wsCompact.getCell(4, compactQtyColIdx).alignment = { vertical: 'middle', horizontal: 'right' };
 
-  // Style data rows (Row 5 .. 4 + tableRows.length)
-  const firstDataRow = 5;
-  const lastDataRow = firstDataRow + tableRows.length - 1;
-  for (let r = firstDataRow; r <= lastDataRow; r++) {
-    const row = wsDetail.getRow(r);
-    row.height = 20;
-    const isEvenStripe = (r - firstDataRow) % 2 === 1;
+  const compactFirstData = 5;
+  const compactLastData = compactFirstData + compactTableRows.length - 1;
+  for (let r = compactFirstData; r <= compactLastData; r++) {
+    const dataIdx = r - compactFirstData;
+    const row = wsCompact.getRow(r);
+    const lineCount = compactRowLineCounts[dataIdx] ?? 1;
+    // Altura dinâmica confortável (expande até ~10 linhas visíveis, com teto seguro para grupos grandes)
+    row.height = Math.min(155, Math.max(21, lineCount * 14.5 + 6));
+    const isEven = dataIdx % 2 === 1;
 
-    for (let c = 1; c <= detailColCount; c++) {
+    for (let c = 1; c <= compactColCount; c++) {
       const cell = row.getCell(c);
       cell.fill = {
         type: 'pattern',
         pattern: 'solid',
-        fgColor: { argb: isEvenStripe ? `FF${ZEBRA_BG}` : 'FFFFFFFF' },
+        fgColor: { argb: isEven ? `FF${ZEBRA_BG}` : 'FFFFFFFF' },
       };
       applyThinBorder(cell, BORDER_COLOR);
-
-      // Default font & alignment
       cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF1E293B' } };
-      cell.alignment = { vertical: 'middle', horizontal: 'left' };
+      cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: false };
 
       if (c === 1) {
-        // Prazo
-        cell.font = { name: 'Calibri', size: 9, bold: true, color: { argb: 'FF334155' } };
-      } else if (c === 2) {
         // Local
         cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
-      } else if (c === 3) {
+      } else if (c === 2) {
         // Data
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
         cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' } };
-      } else if (c === 4 || c === 5) {
-        // PLT / ILPN
+      } else if (c === 3) {
+        // PLT
         const txt = String(cell.value ?? '');
         cell.font =
-          txt === '—' || txt.startsWith('Sem ')
+          txt === '—'
             ? { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF94A3B8' } }
-            : { name: 'Consolas', size: 9.5, color: { argb: 'FF0F172A' } };
-      } else if (includeC1Kardex && c === 6) {
-        // Origem C1-
+            : { name: 'Consolas', size: 9.5, bold: true, color: { argb: 'FF0F172A' } };
+      } else if (includeC1Kardex && c === 4) {
+        // Origem C1- (com data)
         const txt = String(cell.value ?? '');
         const hasOrigin = txt !== '' && txt !== '—' && txt !== NO_C1_HISTORY_LABEL;
+        cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
         cell.font = hasOrigin
           ? { name: 'Consolas', size: 9.5, bold: true, color: { argb: 'FF047857' } }
           : { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } };
-      } else if (includeC1Kardex && c === 7) {
-        // Data C1-
+      } else if (c === compactQtdIlpnColIdx) {
+        // Qtd ILPNs
+        cell.numFmt = '#,##0';
+        cell.alignment = { vertical: 'middle', horizontal: 'right' };
+        cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' } };
+      } else if (c === compactIlpnListColIdx) {
+        // ILPNs com quebra de texto automática
         const txt = String(cell.value ?? '');
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        cell.alignment = { vertical: 'top', horizontal: 'left', wrapText: true };
         cell.font =
-          txt !== '' && txt !== '—'
-            ? { name: 'Calibri', size: 9.5, color: { argb: 'FF065F46' } }
-            : { name: 'Calibri', size: 9.5, color: { argb: 'FF94A3B8' } };
-      } else if (c === qtyColIdx) {
+          txt === '—'
+            ? { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } }
+            : { name: 'Consolas', size: 9, color: { argb: 'FF475569' } };
+      } else if (c === compactQtyColIdx) {
         // Quantidade
         cell.numFmt = '#,##0';
         cell.alignment = { vertical: 'middle', horizontal: 'right' };
@@ -413,26 +577,28 @@ export async function exportPickingAlertToExcel(
     }
   }
 
-  // Style totals row
-  const detailTotalRowNum = lastDataRow + 1;
-  styleTotalsRow(wsDetail, detailTotalRowNum, detailColCount, [qtyColIdx]);
+  styleTotalsRow(
+    wsCompact,
+    compactLastData + 1,
+    compactColCount,
+    [compactQtdIlpnColIdx, compactQtyColIdx]
+  );
 
-  // Column widths
-  const detailWidths = includeC1Kardex
+  const compactWidths = includeC1Kardex
     ? computeColumnWidths(
-        detailHeaders,
-        tableRows,
-        [16, 15, 13, 16, 26, 20, 13, 14],
-        [24, 24, 15, 22, 34, 28, 15, 18]
+        compactHeaders,
+        compactTableRows,
+        [15, 13, 15, 28, 12, 26, 14],
+        [22, 16, 20, 34, 15, 30, 18]
       )
     : computeColumnWidths(
-        detailHeaders,
-        tableRows,
-        [16, 15, 13, 16, 26, 14],
-        [24, 24, 15, 22, 34, 18]
+        compactHeaders,
+        compactTableRows,
+        [15, 13, 15, 12, 26, 14],
+        [22, 16, 20, 15, 30, 18]
       );
-  detailWidths.forEach((w, idx) => {
-    wsDetail.getColumn(idx + 1).width = w;
+  compactWidths.forEach((w, idx) => {
+    wsCompact.getColumn(idx + 1).width = w;
   });
 
   // =========================================================================
@@ -457,7 +623,6 @@ export async function exportPickingAlertToExcel(
     theme
   );
 
-  // KPI strip (Rows 4-5)
   const kpiCards: { label: string; value: number; numFmt: string }[] = [
     { label: 'QUANTIDADE PENDENTE', value: totalQty, numFmt: '#,##0' },
     { label: 'LOCAIS ATIVOS', value: localSummary.length, numFmt: '#,##0' },
@@ -509,7 +674,7 @@ export async function exportPickingAlertToExcel(
 
   wsSummary.getRow(6).height = 14;
 
-  // Section 1 heading: Resumo por Local
+  // Section 1: Resumo por Local
   wsSummary.mergeCells(7, 1, 7, summaryColCount);
   const sec1 = wsSummary.getCell(7, 1);
   sec1.value = 'RESUMO POR LOCAL';
@@ -681,12 +846,149 @@ export async function exportPickingAlertToExcel(
   const dateTotalRow = dateLastData + 1;
   styleTotalsRow(wsSummary, dateTotalRow, summaryColCount, [3, 4, 5], [6]);
 
-  // Fixed balanced column widths on Summary sheet
   [24, 18, 18, 18, 20, 22].forEach((w, idx) => {
     wsSummary.getColumn(idx + 1).width = w;
   });
 
-  // Generate buffer and trigger download
+  // =========================================================================
+  // ABA 3: BASE ILPNs (Detalhamento completo 1 a 1, colunas enxutas)
+  // =========================================================================
+  const wsDetail = workbook.addWorksheet('Base ILPNs', {
+    views: [{ state: 'frozen', ySplit: 4, showGridLines: true }],
+    pageSetup: {
+      orientation: 'landscape',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0,
+    },
+  });
+
+  const detailHeaders = includeC1Kardex
+    ? ['Local', 'Data', 'PLT', 'ILPN', 'Origem C1-', 'Quantidade']
+    : ['Local', 'Data', 'PLT', 'ILPN', 'Quantidade'];
+
+  const detailColCount = detailHeaders.length;
+  const qtyColIdx = detailColCount;
+
+  applyBanner(
+    wsDetail,
+    detailColCount,
+    `${tierTitle} · ${tierTag} — BASE DETALHADA POR ILPN`,
+    `${subtitleBase}  |  ${detailRows.length.toLocaleString('pt-BR')} registros individuais`,
+    theme
+  );
+
+  const tableRows: (string | number)[][] =
+    detailRows.length > 0
+      ? detailRows.map((row) =>
+          includeC1Kardex
+            ? [
+                row.local,
+                row.data,
+                row.plt || '—',
+                row.ilpn || '—',
+                formatOriginWithDate(row.origemC1, row.dataC1),
+                row.quantidade,
+              ]
+            : [row.local, row.data, row.plt || '—', row.ilpn || '—', row.quantidade]
+        )
+      : [
+          includeC1Kardex
+            ? ['Nenhum registro', '—', '—', '—', '—', 0]
+            : ['Nenhum registro', '—', '—', '—', 0],
+        ];
+
+  wsDetail.addTable({
+    name: 'Tabela_Base_ILPNs',
+    ref: 'A4',
+    headerRow: true,
+    totalsRow: true,
+    style: {
+      theme: 'TableStyleMedium2',
+      showRowStripes: true,
+      showFirstColumn: false,
+      showLastColumn: false,
+    },
+    columns: detailHeaders.map((name, idx) => {
+      if (idx === 0) {
+        return { name, filterButton: true, totalsRowLabel: 'TOTAL GERAL' };
+      }
+      if (idx === detailHeaders.length - 1) {
+        return { name, filterButton: true, totalsRowFunction: 'sum' };
+      }
+      return { name, filterButton: true };
+    }),
+    rows: tableRows,
+  });
+
+  styleTableHeaderRow(wsDetail, 4, detailColCount);
+  wsDetail.getCell(4, 2).alignment = { vertical: 'middle', horizontal: 'center' };
+  wsDetail.getCell(4, qtyColIdx).alignment = { vertical: 'middle', horizontal: 'right' };
+
+  const firstDataRow = 5;
+  const lastDataRow = firstDataRow + tableRows.length - 1;
+  for (let r = firstDataRow; r <= lastDataRow; r++) {
+    const row = wsDetail.getRow(r);
+    row.height = 20;
+    const isEvenStripe = (r - firstDataRow) % 2 === 1;
+
+    for (let c = 1; c <= detailColCount; c++) {
+      const cell = row.getCell(c);
+      cell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: isEvenStripe ? `FF${ZEBRA_BG}` : 'FFFFFFFF' },
+      };
+      applyThinBorder(cell, BORDER_COLOR);
+
+      cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF1E293B' } };
+      cell.alignment = { vertical: 'middle', horizontal: 'left' };
+
+      if (c === 1) {
+        cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
+      } else if (c === 2) {
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' } };
+      } else if (c === 3 || c === 4) {
+        const txt = String(cell.value ?? '');
+        cell.font =
+          txt === '—' || txt.startsWith('Sem ')
+            ? { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF94A3B8' } }
+            : { name: 'Consolas', size: 9.5, color: { argb: 'FF0F172A' } };
+      } else if (includeC1Kardex && c === 5) {
+        const txt = String(cell.value ?? '');
+        const hasOrigin = txt !== '' && txt !== '—' && txt !== NO_C1_HISTORY_LABEL;
+        cell.font = hasOrigin
+          ? { name: 'Consolas', size: 9.5, bold: true, color: { argb: 'FF047857' } }
+          : { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } };
+      } else if (c === qtyColIdx) {
+        cell.numFmt = '#,##0';
+        cell.alignment = { vertical: 'middle', horizontal: 'right' };
+        cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
+      }
+    }
+  }
+
+  styleTotalsRow(wsDetail, lastDataRow + 1, detailColCount, [qtyColIdx]);
+
+  const detailWidths = includeC1Kardex
+    ? computeColumnWidths(
+        detailHeaders,
+        tableRows,
+        [15, 13, 15, 26, 28, 14],
+        [22, 15, 20, 32, 34, 18]
+      )
+    : computeColumnWidths(
+        detailHeaders,
+        tableRows,
+        [15, 13, 15, 26, 14],
+        [22, 15, 20, 32, 18]
+      );
+  detailWidths.forEach((w, idx) => {
+    wsDetail.getColumn(idx + 1).width = w;
+  });
+
+  // Download .xlsx
   const buffer = await workbook.xlsx.writeBuffer();
   const blob = new Blob([buffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
