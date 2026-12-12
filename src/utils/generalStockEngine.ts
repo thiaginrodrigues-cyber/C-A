@@ -19,6 +19,8 @@ import {
   classifyTransientPosition,
   colLetterToIndex,
   extractDateParts,
+  normalizeIlpnCode,
+  normalizePltCode,
   parseFlexibleDate,
   parseFlexibleNumber,
 } from './excelParser';
@@ -140,7 +142,8 @@ export function isImportedPosition(rawPosition: unknown): boolean {
 export function isC1ToC5Position(rawPosition: unknown): boolean {
   const norm = normalizePlainText(rawPosition);
   if (!norm) return false;
-  return /^C[1-5]/.test(norm);
+  // Matches C1-, C2-, C3-, C4-, C5- (or C1..C5 followed by space/underscore/end), avoiding C10/C20/C30...
+  return /^C[1-5](?:[\s\-_]|$)/.test(norm);
 }
 
 export function isForcedPickingPosition(rawPosition: unknown): boolean {
@@ -152,9 +155,6 @@ export function resolveEffectiveGeneralStockCategory(
   rawPosition: unknown,
   candidateCategory: GeneralStockCategory | null
 ): GeneralStockCategory | null {
-  if (isC1ToC5Position(rawPosition)) {
-    return 'Posição de estoque';
-  }
   if (isImportedPosition(rawPosition)) {
     return 'Importado';
   }
@@ -163,6 +163,9 @@ export function resolveEffectiveGeneralStockCategory(
   }
   if (candidateCategory === 'Subida' && !isC1ToC5Position(rawPosition)) {
     return 'Picking';
+  }
+  if (!candidateCategory && isC1ToC5Position(rawPosition)) {
+    return 'Posição de estoque';
   }
   return candidateCategory;
 }
@@ -704,13 +707,6 @@ export function resolvePositionWithMapping(
     return { category: null, matchedRuleVariation: null };
   }
 
-  if (isC1ToC5Position(rawPosition)) {
-    return {
-      category: 'Posição de estoque',
-      matchedRuleVariation: `${rawPosition.trim()} → Posição de estoque (C1-C5)`,
-    };
-  }
-
   // Regra fixa explícita: IMPORTED sempre mapeia para a fase IMPORTADO (removendo de PENDÊNCIA / PENDENCIA)
   if (isImportedPosition(rawPosition) || norm === 'IMPORTED' || normalizeCompactKey(rawPosition) === 'IMPORTED') {
     return {
@@ -737,6 +733,7 @@ export function resolvePositionWithMapping(
     };
   }
 
+  // Respeita primeiro o mapeamento explícito do De/Para (planilha Gestão - Posições Transitórias)
   if (exact) {
     return {
       category: resolveEffectiveGeneralStockCategory(rawPosition, exact.category),
@@ -762,6 +759,14 @@ export function resolvePositionWithMapping(
         matchedRuleVariation: w.rule.variation,
       };
     }
+  }
+
+  // Fallback padrão de endereços de armazenagem C1-..C5- (quando não sobrescritos no De/Para)
+  if (isC1ToC5Position(rawPosition)) {
+    return {
+      category: 'Posição de estoque',
+      matchedRuleVariation: `${rawPosition.trim()} → Posição de estoque (C1-C5)`,
+    };
   }
 
   // Fallback: if Coluna C already matches one of the canonical position names
@@ -824,13 +829,17 @@ function findReportHeaderRowIndex(sheet: ParsedSheetData): number | null {
   return sheet.hasDetectedHeader && sheet.rows.length >= 2 ? 0 : null;
 }
 
-function isLikelyCalendarDateCell(cell: ParsedCell | undefined): boolean {
+function isLikelyCalendarDateCell(
+  cell: ParsedCell | undefined,
+  allowUnformattedSerial = false
+): boolean {
   if (!cell) return false;
   const txt = getCellText(cell);
   if (!txt) return false;
   // Never treat plain decimal/integer quantity cells without date formatting as dates
   if (typeof cell.raw === 'number' && !cell.numFmt && !/[/.-]/.test(txt)) {
-    return false;
+    const isModernSerial = allowUnformattedSerial && cell.raw >= 40000 && cell.raw <= 55000;
+    if (!isModernSerial) return false;
   }
   const parsed = parseFlexibleDate(cell);
   if (!parsed.isCalendarDate) return false;
@@ -839,17 +848,33 @@ function isLikelyCalendarDateCell(cell: ParsedCell | undefined): boolean {
 
 function detectReportDateColIndex(
   sheet: ParsedSheetData,
-  hasHeader: boolean
+  headerRowIdx: number | null
 ): number | null {
-  const startRow = hasHeader ? 1 : 0;
-  const sampleEnd = Math.min(sheet.rows.length, startRow + 40);
+  const startRow = headerRowIdx !== null ? headerRowIdx + 1 : 0;
+  const sampleEnd = Math.min(sheet.rows.length, startRow + 250);
   if (sampleEnd <= startRow) return null;
 
-  // 1. Prefer column whose header explicitly indicates a date (avoiding Cols C, L, M, N)
-  if (hasHeader && sheet.rows[0]) {
+  // 1. Prioriza a Coluna S (índice 18) — coluna oficial de data do Relatório de Estoque CDA
+  //    (mesmo padrão utilizado em Picking, Recebimento e no corte da data atual / D-1).
+  if (sheet.colCount > 18) {
+    let validDates = 0;
+    let nonEmpty = 0;
+    for (let r = startRow; r < sampleEnd && nonEmpty < 60; r++) {
+      const cell = sheet.rows[r]?.[18];
+      if (getCellText(cell)) {
+        nonEmpty++;
+        if (isLikelyCalendarDateCell(cell, true)) validDates++;
+      }
+    }
+    if (nonEmpty > 0 && validDates / nonEmpty >= 0.4) return 18;
+  }
+
+  // 2. Fallback para planilhas sem data na Coluna S: busca cabeçalho explícito de data (evitando C, L, M, N)
+  const headerRow = headerRowIdx !== null ? sheet.rows[headerRowIdx] : undefined;
+  if (headerRow) {
     for (let c = 0; c < sheet.colCount; c++) {
       if (c === 2 || c === 11 || c === 12 || c === 13) continue;
-      const hdr = normalizePlainText(getCellText(sheet.rows[0][c]));
+      const hdr = normalizePlainText(getCellText(headerRow[c]));
       if (
         hdr &&
         (hdr === 'DATA' ||
@@ -861,7 +886,7 @@ function detectReportDateColIndex(
       ) {
         let validDates = 0;
         let nonEmpty = 0;
-        for (let r = startRow; r < sampleEnd; r++) {
+        for (let r = startRow; r < sampleEnd && nonEmpty < 60; r++) {
           const cell = sheet.rows[r]?.[c];
           if (getCellText(cell)) {
             nonEmpty++;
@@ -871,20 +896,6 @@ function detectReportDateColIndex(
         if (nonEmpty > 0 && validDates / nonEmpty >= 0.4) return c;
       }
     }
-  }
-
-  // 2. Check Coluna S (index 18) if populated with calendar dates
-  if (sheet.colCount > 18) {
-    let validDates = 0;
-    let nonEmpty = 0;
-    for (let r = startRow; r < sampleEnd; r++) {
-      const cell = sheet.rows[r]?.[18];
-      if (getCellText(cell)) {
-        nonEmpty++;
-        if (isLikelyCalendarDateCell(cell)) validDates++;
-      }
-    }
-    if (nonEmpty > 0 && validDates / nonEmpty >= 0.5) return 18;
   }
 
   return null;
@@ -1195,12 +1206,15 @@ function extractGeneralStockReportCore(
   }
 
   const headerRowIdx = findReportHeaderRowIndex(sheet);
-  const hasHeader = headerRowIdx !== null;
   const startRow = headerRowIdx !== null ? headerRowIdx + 1 : 0;
   const posIdx = colLetterToIndex('C');
+  const ilpnIdx = colLetterToIndex('E');       // Coluna E = ILPN
+  const commodityIdx = colLetterToIndex('G');  // Coluna G = Commodities
+  const departmentIdx = colLetterToIndex('K'); // Coluna K = Departamento
   const colLIdx = colLetterToIndex('L');
   const colMIdx = colLetterToIndex('M');
   const colNIdx = colLetterToIndex('N');
+  const pltIdx = colLetterToIndex('P');        // Coluna P = PLT
 
   const headerRow = headerRowIdx !== null ? sheet.rows[headerRowIdx] : undefined;
   const headers = {
@@ -1210,7 +1224,7 @@ function extractGeneralStockReportCore(
     colN: cleanHeaderTitle(getCellText(headerRow?.[colNIdx]), 'Diferença (L − M)'),
   };
 
-  const dateColIdx = detectReportDateColIndex(sheet, hasHeader);
+  const dateColIdx = detectReportDateColIndex(sheet, headerRowIdx);
   const fallbackIso = getReportDefaultIsoDate(report);
   const fallbackLabel = formatIsoDatePtBr(fallbackIso);
   const fallbackMonthKey = fallbackIso.slice(0, 7);
@@ -1333,6 +1347,11 @@ function extractGeneralStockReportCore(
     const monthLabel =
       parts.year && parts.month ? formatMonthLabelPt(monthKey) : fallbackMonthLabel;
 
+    const ilpnCode = normalizeIlpnCode(row[ilpnIdx]) || undefined;
+    const pltCode = normalizePltCode(row[pltIdx]) || undefined;
+    const commodityVal = normalizeIlpnCode(row[commodityIdx]) || undefined;
+    const departmentVal = normalizeIlpnCode(row[departmentIdx]) || undefined;
+
     allRawRows.push({
       rowNumber: r + 1,
       rawPosition: rawPos || '(Coluna C vazia)',
@@ -1346,10 +1365,14 @@ function extractGeneralStockReportCore(
       monthKey,
       monthLabel,
       isCalendarDate,
+      ...(ilpnCode ? { ilpn: ilpnCode } : {}),
+      ...(pltCode ? { plt: pltCode } : {}),
+      ...(commodityVal ? { commodity: commodityVal } : {}),
+      ...(departmentVal ? { department: departmentVal } : {}),
     });
   }
 
-  // Exclude ongoing-day rows when the spreadsheet contains an explicit date column
+  // Exclude ongoing-day rows for transitory categories; exclusively "Posição de estoque" also includes the current date
   const ongoingCutoffIso =
     !options?.includeOngoingDay && hasInSheetDates && inSheetCalendarDates.size > 0
       ? getOngoingDayCutoffIso(report.uploadedAtIso, inSheetCalendarDates, {
@@ -1358,7 +1381,12 @@ function extractGeneralStockReportCore(
       : null;
 
   const visibleRows = ongoingCutoffIso
-    ? allRawRows.filter((row) => !row.isCalendarDate || row.dateKey < ongoingCutoffIso)
+    ? allRawRows.filter(
+        (row) =>
+          row.category === 'Posição de estoque' ||
+          !row.isCalendarDate ||
+          row.dateKey < ongoingCutoffIso
+      )
     : allRawRows;
 
   for (const row of visibleRows) {
@@ -1704,7 +1732,26 @@ function extractAnalyticsFromCloudBuckets(
 
   for (const b of buckets) {
     if (b.ql < 0 || b.qm < 0 || b.ql - b.qm < 0) continue;
-    if (ongoingCutoffIso && b.cd && b.d >= ongoingCutoffIso) continue;
+
+    const rawForLookup = b.p === '(Coluna C vazia)' ? '' : b.p;
+    const resolvedFromMapping = mapping
+      ? resolvePositionWithMapping(rawForLookup, compiledLookup, true).category
+      : null;
+    const category = resolveEffectiveGeneralStockCategory(
+      rawForLookup,
+      resolvedFromMapping || normalizeCategoryName(b.c)
+    );
+
+    // Exclusively "Posição de estoque" also includes the current date; all other categories exclude ongoingCutoffIso
+    if (
+      ongoingCutoffIso &&
+      category !== 'Posição de estoque' &&
+      b.cd &&
+      b.d >= ongoingCutoffIso
+    ) {
+      continue;
+    }
+
     const parts = extractDateParts(b.d, b.l);
     const monthKey =
       parts.year && parts.month ? `${parts.year}-${parts.month}` : b.d.slice(0, 7);
@@ -1729,15 +1776,6 @@ function extractAnalyticsFromCloudBuckets(
 
     if (selectedMonths.size > 0 && !selectedMonths.has(monthKey)) continue;
     if (selectedDays.size > 0 && !selectedDays.has(b.d)) continue;
-
-    const rawForLookup = b.p === '(Coluna C vazia)' ? '' : b.p;
-    const resolvedFromMapping = mapping
-      ? resolvePositionWithMapping(rawForLookup, compiledLookup, true).category
-      : null;
-    const category = resolveEffectiveGeneralStockCategory(
-      rawForLookup,
-      resolvedFromMapping || normalizeCategoryName(b.c)
-    );
 
     if (!category) {
       unmappedRows += b.n ?? 0;
@@ -1828,23 +1866,6 @@ function extractAnalyticsFromCloudBuckets(
 
   for (const sr of sampleRows) {
     if (sr.ql < 0 || sr.qm < 0 || sr.ql - sr.qm < 0) continue;
-    if (ongoingCutoffIso && /^\d{4}-\d{2}-\d{2}$/.test(sr.d) && sr.d >= ongoingCutoffIso) {
-      continue;
-    }
-    const parts = extractDateParts(sr.d, sr.dl);
-    const monthKey =
-      parts.year && parts.month ? `${parts.year}-${parts.month}` : sr.d.slice(0, 7);
-    const monthLabel =
-      parts.year && parts.month ? formatMonthLabelPt(monthKey) : sr.dl;
-
-    if (selectedMonths.size > 0 && !selectedMonths.has(monthKey)) continue;
-    if (selectedDays.size > 0 && !selectedDays.has(sr.d)) continue;
-
-    const srIsCal = /^\d{4}-\d{2}-\d{2}$/.test(sr.d);
-    if (cloudTierFilter !== 'ALL') {
-      const srTier = classifyCalendarDateTier(sr.d, srIsCal, cloudRefMs);
-      if (srTier !== cloudTierFilter) continue;
-    }
 
     const rawForLookup = sr.p === '(Coluna C vazia)' ? '' : sr.p;
     const resolved = mapping
@@ -1863,7 +1884,31 @@ function extractAnalyticsFromCloudBuckets(
       resolved.category || normalizeCategoryName(sr.c)
     );
     if (!category) continue;
-    if (cloudTierFilter !== 'ALL' && category === 'Posição de estoque') continue;
+
+    const srIsCal = /^\d{4}-\d{2}-\d{2}$/.test(sr.d);
+    if (
+      ongoingCutoffIso &&
+      category !== 'Posição de estoque' &&
+      srIsCal &&
+      sr.d >= ongoingCutoffIso
+    ) {
+      continue;
+    }
+
+    const parts = extractDateParts(sr.d, sr.dl);
+    const monthKey =
+      parts.year && parts.month ? `${parts.year}-${parts.month}` : sr.d.slice(0, 7);
+    const monthLabel =
+      parts.year && parts.month ? formatMonthLabelPt(monthKey) : sr.dl;
+
+    if (selectedMonths.size > 0 && !selectedMonths.has(monthKey)) continue;
+    if (selectedDays.size > 0 && !selectedDays.has(sr.d)) continue;
+
+    if (cloudTierFilter !== 'ALL') {
+      if (category === 'Posição de estoque') continue;
+      const srTier = classifyCalendarDateTier(sr.d, srIsCal, cloudRefMs);
+      if (srTier !== cloudTierFilter) continue;
+    }
 
     if (
       options?.selectedCategory &&
@@ -2327,6 +2372,77 @@ export function reprocessGeneralStockReportWithMapping(
   };
 }
 
+function sanitizePackedField(val: string | undefined | null, maxLen = 80): string {
+  return String(val ?? '')
+    .replace(/[\t\r\n]+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function packGeneralStockPltIlpnRows(rows: GeneralStockRowRecord[]): string | undefined {
+  if (!rows || rows.length === 0) return undefined;
+  const grouped = new Map<
+    string,
+    {
+      pos: string;
+      dateKey: string;
+      dateLabel: string;
+      plt: string;
+      ilpn: string;
+      commodity: string;
+      department: string;
+      category: string;
+      qtyL: number;
+      qtyM: number;
+      count: number;
+    }
+  >();
+
+  for (const row of rows) {
+    const pos = sanitizePackedField(row.rawPosition, 80);
+    const dateKey = sanitizePackedField(row.dateKey, 32);
+    const dateLabel = sanitizePackedField(row.dateLabel, 32);
+    const plt = sanitizePackedField(row.plt, 64);
+    const ilpn = sanitizePackedField(row.ilpn, 64);
+    const commodity = sanitizePackedField(row.commodity, 80);
+    const department = sanitizePackedField(row.department, 80);
+    const category = sanitizePackedField(row.category || '', 40);
+    const key = `${pos}\t${dateKey}\t${plt}\t${ilpn}\t${commodity}\t${department}\t${category}`;
+
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.qtyL += row.qtyL;
+      existing.qtyM += row.qtyM;
+      existing.count += 1;
+    } else {
+      grouped.set(key, {
+        pos,
+        dateKey,
+        dateLabel,
+        plt,
+        ilpn,
+        commodity,
+        department,
+        category,
+        qtyL: row.qtyL,
+        qtyM: row.qtyM,
+        count: 1,
+      });
+    }
+  }
+
+  if (grouped.size === 0) return undefined;
+  const lines: string[] = [];
+  for (const entry of grouped.values()) {
+    const ql = Number.isFinite(entry.qtyL) ? Number(entry.qtyL.toFixed(6)) : 0;
+    const qm = Number.isFinite(entry.qtyM) ? Number(entry.qtyM.toFixed(6)) : 0;
+    lines.push(
+      `${entry.pos}\t${entry.dateKey}\t${entry.dateLabel}\t${entry.plt}\t${entry.ilpn}\t${ql}\t${qm}\t${entry.count}\t${entry.commodity}\t${entry.department}\t${entry.category}`
+    );
+  }
+  return lines.join('\n');
+}
+
 export function buildGeneralStockCloudPayloadData(
   report?: GeneralStockFileRecord | null,
   mapping?: GeneralStockMappingConfig | null
@@ -2334,6 +2450,7 @@ export function buildGeneralStockCloudPayloadData(
   headers: { pos: string; colL: string; colM: string; colN: string };
   buckets: GeneralStockCloudBucket[];
   sampleRows: GeneralStockCloudSampleRow[];
+  pltIlpnPacked?: string;
 } {
   if (!report) {
     return {
@@ -2353,6 +2470,7 @@ export function buildGeneralStockCloudPayloadData(
       },
       buckets: reprocessed.cloudBuckets || [],
       sampleRows: reprocessed.cloudSampleRows || [],
+      ...(reprocessed.pltIlpnPacked ? { pltIlpnPacked: reprocessed.pltIlpnPacked } : {}),
     };
   }
 
@@ -2463,10 +2581,13 @@ export function buildGeneralStockCloudPayloadData(
     }
   }
 
+  const pltIlpnPacked = packGeneralStockPltIlpnRows(allRowsForSample);
+
   return {
     headers: analytics.headers,
     buckets,
     sampleRows,
+    ...(pltIlpnPacked ? { pltIlpnPacked } : {}),
   };
 }
 
@@ -2483,12 +2604,15 @@ export function compactGeneralStockFileRecord(
 
   const targetSheet =
     report.workbook?.sheets[report.selectedSheetIndex ?? 0] || report.workbook?.sheets[0];
-  const { headers, buckets, sampleRows } = buildGeneralStockCloudPayloadData(report, mapping);
+  const { headers, buckets, sampleRows, pltIlpnPacked } = buildGeneralStockCloudPayloadData(
+    report,
+    mapping
+  );
 
   const compactSheet: ParsedSheetData = {
     name: targetSheet?.name || 'Planilha1',
     rowCount: buckets.length,
-    colCount: 14,
+    colCount: 16,
     rows: [],
     hasDetectedHeader: true,
     isCloudCompact: true,
@@ -2512,7 +2636,49 @@ export function compactGeneralStockFileRecord(
     cloudSampleRows: sampleRows,
     cloudHeaders: headers,
     isCloudCompact: true,
+    ...(pltIlpnPacked
+      ? { pltIlpnPacked }
+      : report.pltIlpnPacked
+        ? { pltIlpnPacked: report.pltIlpnPacked }
+        : {}),
   };
+}
+
+export function mapDetailedCategoryToMacro(
+  category: GeneralStockCategory | string | null | undefined
+): GeneralStockCategory | null {
+  const rawCatName = String(category || '').trim();
+  const norm = normalizePlainText(rawCatName);
+
+  if (
+    norm === 'PICKING' ||
+    norm === 'SUBIDA' ||
+    norm.startsWith('RUA') ||
+    norm.includes('PICSHORT')
+  ) {
+    return 'Picking';
+  }
+  if (
+    !norm ||
+    norm === 'SEM ENDERECO' ||
+    norm === '(COLUNA C VAZIA)' ||
+    norm === 'VAZIO' ||
+    norm === '(VAZIO)'
+  ) {
+    return 'Sorter';
+  }
+  if (
+    norm === 'RECEBIMENTO' ||
+    norm === 'CQ' ||
+    norm === 'DEVOLUCAO' ||
+    norm === 'IMPORTADO'
+  ) {
+    return 'Recebimento';
+  }
+  if (norm === 'EXPEDICAO') {
+    return 'Expedição';
+  }
+  return null;
 }
 
 export function transformAnalyticsToMacroView(
@@ -2540,35 +2706,8 @@ export function transformAnalyticsToMacroView(
   for (let i = 0; i < categoriesLength; i++) {
     const catObj = analytics.categories[i];
     if (!catObj) continue;
-    const rawCatName = String(catObj.category || '').trim();
-    const norm = normalizePlainText(rawCatName);
-    let targetMacro: string | null = null;
-
-    if (
-      norm === 'PICKING' ||
-      norm === 'SUBIDA' ||
-      norm.startsWith('RUA') ||
-      norm.includes('PICSHORT')
-    ) {
-      targetMacro = 'Picking';
-    } else if (
-      !norm ||
-      norm === 'SEM ENDERECO' ||
-      norm === '(COLUNA C VAZIA)' ||
-      norm === 'VAZIO' ||
-      norm === '(VAZIO)'
-    ) {
-      targetMacro = 'Sorter';
-    } else if (
-      norm === 'RECEBIMENTO' ||
-      norm === 'CQ' ||
-      norm === 'DEVOLUCAO' ||
-      norm === 'IMPORTADO'
-    ) {
-      targetMacro = 'Recebimento';
-    } else {
-      continue;
-    }
+    const targetMacro = mapDetailedCategoryToMacro(catObj.category);
+    if (!targetMacro) continue;
 
     const bucket = macroBuckets.get(targetMacro);
     if (!bucket) continue;

@@ -413,7 +413,8 @@ function parseDelimitedTextToSheet(
     const buildCompactPickingCells = (): ParsedCell[] => {
       const width = Math.max(19, c1IlpnIdx + 1, c1PltIdx + 1);
       const cells: ParsedCell[] = new Array(width).fill(EMPTY_CELL);
-      const colIndices = [2, 11, 18, c1IlpnIdx, c1PltIdx];
+      // Colunas preservadas: C(2)=Posição, G(6)=Commodities, K(10)=Departamento, L(11)=Qtd, S(18)=Data, E=ILPN, P=PLT
+      const colIndices = [2, 6, 10, 11, 18, c1IlpnIdx, c1PltIdx];
       for (let i = 0; i < colIndices.length; i++) {
         const idx = colIndices[i]!;
         const rawVal = rawFields[idx];
@@ -1056,10 +1057,12 @@ export async function parseSpreadsheetFile(
         continue;
       }
 
-      // Sparse-column materialization for PICKING: only allocate the 5 needed columns (90% less RAM)
+      // Sparse-column materialization for PICKING: allocate only needed columns (C, E, G, K, L, P, S)
       const width = Math.max(19, c1IlpnIdx + 1, c1PltIdx + 1);
       const cells: ParsedCell[] = new Array(width).fill(EMPTY_CELL);
       cells[2] = rawCellToParsedCell(rowArr[2]);
+      if (rowArr[6]) cells[6] = rawCellToParsedCell(rowArr[6]);   // Coluna G = Commodities
+      if (rowArr[10]) cells[10] = rawCellToParsedCell(rowArr[10]); // Coluna K = Departamento
       cells[11] = rawCellToParsedCell(rowArr[11]);
       cells[18] = rawCellToParsedCell(rowArr[18]);
       if (rowArr[c1IlpnIdx]) cells[c1IlpnIdx] = rawCellToParsedCell(rowArr[c1IlpnIdx]);
@@ -1777,6 +1780,8 @@ export function extractTransientData(
   let emptyPositionRowCount = 0;
 
   const { ilpnIdx, pltIdx } = detectIlpnAndPltColumns(sheet);
+  const commodityIdx = colLetterToIndex('G');  // Coluna G = Commodities
+  const departmentIdx = colLetterToIndex('K'); // Coluna K = Departamento
 
   const minQtyVal = criteria.minQty.trim() !== '' ? parseFlexibleNumber(criteria.minQty, false) : NaN;
   const maxQtyVal = criteria.maxQty.trim() !== '' ? parseFlexibleNumber(criteria.maxQty, false) : NaN;
@@ -1797,6 +1802,8 @@ export function extractTransientData(
     const qty = parseFlexibleNumber(qtyCell?.raw ?? qtyCell?.formatted ?? 0, true);
     let ilpn = normalizeIlpnCode(ilpnCell) ?? '';
     const finalPlt = normalizePltCode(pltCell) ?? undefined;
+    const commodity = normalizeIlpnCode(row[commodityIdx]) ?? undefined;
+    const department = normalizeIlpnCode(row[departmentIdx]) ?? undefined;
 
     if (!ilpn) {
       for (let c = 0; c < row.length; c++) {
@@ -1854,6 +1861,8 @@ export function extractTransientData(
         isCalendarDate: dateInfo.isCalendarDate,
         ilpn: ilpn || undefined,
         plt: finalPlt,
+        commodity,
+        department,
         rawRow: row,
       });
       continue;
@@ -1911,6 +1920,8 @@ export function extractTransientData(
         isCalendarDate: dateInfo.isCalendarDate,
         ilpn: ilpn || undefined,
         plt: finalPlt,
+        commodity,
+        department,
         rawRow: row,
       });
       continue;
@@ -1971,6 +1982,8 @@ export function extractTransientData(
         isCalendarDate: dateInfo.isCalendarDate,
         ilpn: ilpn || undefined,
         plt: finalPlt,
+        commodity,
+        department,
         rawRow: row,
       });
       continue;
@@ -2019,6 +2032,8 @@ export function extractTransientData(
       isCalendarDate: dateInfo.isCalendarDate,
       ilpn: ilpn || undefined,
       plt: finalPlt,
+      commodity,
+      department,
       rawRow: row,
     });
   }

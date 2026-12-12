@@ -72,6 +72,8 @@ export interface TransientRecord {
   ilpn?: string;
   plt?: string;
   plts?: Record<string, number>;
+  commodity?: string;
+  department?: string;
   rawRow: ParsedCell[];
 }
 
@@ -303,6 +305,8 @@ export interface GeneralStockFileRecord {
   };
   isCloudCompact?: boolean;
   c1HistoryIndex?: SheetC1HistoryIndex;
+  /** Compact TSV index preserving Posição (Col C), Data, PLT (Col P), ILPN (Col E) and quantities after compaction */
+  pltIlpnPacked?: string;
 }
 
 export interface GeneralStockRowRecord {
@@ -318,6 +322,10 @@ export interface GeneralStockRowRecord {
   monthKey: string;
   monthLabel: string;
   isCalendarDate: boolean;
+  ilpn?: string;
+  plt?: string;
+  commodity?: string;
+  department?: string;
 }
 
 export interface GeneralStockVariationSummary {

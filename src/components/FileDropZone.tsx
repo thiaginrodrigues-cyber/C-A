@@ -53,7 +53,7 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
   return (
     <div className="mx-auto max-w-4xl py-8">
       <div className="mb-8">
-        <p className="font-mono text-xs font-medium tracking-wider text-blue-400">
+        <p className="font-mono text-xs font-medium tracking-wider text-[#DFC48F]">
           {isGeneralStock
             ? 'ESTOQUE GERAL · ABA PRINCIPAL CONSOLIDADA'
             : isSorter
@@ -130,10 +130,10 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
             inputRef.current?.click();
           }
         }}
-        className={`glow-card group cursor-pointer rounded-2xl border-2 border-dashed p-10 text-center backdrop-blur-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 ${
+        className={`glow-card group cursor-pointer rounded-2xl border-2 border-dashed p-10 text-center backdrop-blur-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#DFC48F] ${
           isDragging
-            ? 'border-blue-500 bg-blue-500/10'
-            : 'border-white/[0.14] bg-[#101217]/55 hover:border-white/30 hover:bg-[#14171F]/70'
+            ? 'border-[#DFC48F] bg-[#DFC48F]/10'
+            : 'border-white/[0.14] bg-[#0B0E14]/65 hover:border-[#DFC48F]/45 hover:bg-[#11151E]/75'
         }`}
       >
         <input
@@ -148,9 +148,9 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
           className="hidden"
         />
 
-        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-slate-300 transition-colors group-hover:border-blue-500/40 group-hover:bg-blue-500/10 group-hover:text-blue-400">
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-slate-300 transition-colors group-hover:border-[#DFC48F]/45 group-hover:bg-[#DFC48F]/12 group-hover:text-[#DFC48F]">
           {isLoading ? (
-            <div className="h-5 w-5 animate-spin rounded-full border-2 border-blue-400 border-t-transparent" />
+            <div className="h-5 w-5 animate-spin rounded-full border-2 border-[#8BE2EE] border-t-transparent" />
           ) : (
             <Upload className="h-5 w-5" />
           )}
@@ -166,7 +166,7 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
         </p>
 
         <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-          <span className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-5 py-2 text-xs font-medium text-white transition-colors group-hover:border-blue-500/50 group-hover:bg-blue-600 whitespace-nowrap shrink-0">
+          <span className="inline-flex items-center gap-2 rounded-full border border-[#DFC48F]/35 bg-white/[0.06] px-5 py-2 text-xs font-medium text-[#F3E1B9] transition-all group-hover:border-white/40 group-hover:bg-gradient-to-r group-hover:from-[#E3B868] group-hover:via-[#E5D3A8] group-hover:to-[#98E2EC] group-hover:text-[#11151C] whitespace-nowrap shrink-0">
             <FileSpreadsheet className="h-4 w-4" />
             Selecionar Arquivos
           </span>
@@ -189,7 +189,7 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
               <button
                 type="button"
                 onClick={onDownloadTemplate}
-                className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#101217] px-4 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-white/30 hover:text-white whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#0D1118] px-4 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#DFC48F]/40 hover:text-[#F3E1B9] whitespace-nowrap shrink-0"
               >
                 <Download className="h-3.5 w-3.5" />
                 Baixar Modelo (.xlsx)
@@ -199,7 +199,7 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
               <button
                 type="button"
                 onClick={onLoadDemo}
-                className="inline-flex items-center gap-2 rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 rounded-full border border-white/35 bg-gradient-to-r from-[#E3B868] via-[#E5D3A8] to-[#98E2EC] px-4 py-2 text-xs font-semibold text-[#11151C] shadow-[0_0_20px_rgba(227,184,104,0.22),0_0_24px_rgba(125,224,238,0.18)] transition-all hover:brightness-105 whitespace-nowrap shrink-0"
               >
                 Carregar Planilha de Exemplo
               </button>

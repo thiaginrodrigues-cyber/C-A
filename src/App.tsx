@@ -15,7 +15,6 @@ import {
   Link2,
   Loader2,
   Lock,
-  LogOut,
   MapPin,
   Menu,
   PackageCheck,
@@ -23,19 +22,17 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldAlert,
-  Snowflake,
   Sparkles,
   Trash2,
   Truck,
   Workflow,
   X,
 } from 'lucide-react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
 import {
   auth,
   db,
-  googleProvider,
   isFirestoreQuotaExceeded,
   isQuotaExceededError,
   subscribeQuotaExceeded,
@@ -43,6 +40,11 @@ import {
 import { DateMultiPicker, type AvailableDateOption } from './components/DateMultiPicker';
 import { FileDropZone } from './components/FileDropZone';
 import { GeneralStockDashboard } from './components/GeneralStockDashboard';
+import {
+  clearJoelSession,
+  hasActiveJoelSession,
+  JoelAccessScreen,
+} from './components/JoelAccessScreen';
 import { OverviewDashboard } from './components/OverviewDashboard';
 import { RecebimentoDashboard } from './components/RecebimentoDashboard';
 import { SnapshotCompareView } from './components/SnapshotCompareView';
@@ -435,112 +437,8 @@ interface SeasonalBrandLockupProps {
   theme: MonthlyVisualTheme;
 }
 
-const SantaHatMark: React.FC<{ className?: string }> = ({ className = '' }) => (
-  <svg viewBox="0 0 48 40" fill="none" className={className} aria-hidden="true">
-    {/* Drooped shadow fold */}
-    <path d="M27 8 C35 6, 42 12, 41 21 L34 21 Z" fill="#991B1B" />
-    {/* Main festive red crown */}
-    <path
-      d="M7 25 C10 10, 21 3, 30 7 C36 9.5, 39 16, 40 21 C34 15, 28 19, 27 25 Z"
-      fill="#DC2626"
-    />
-    {/* Crisp highlight stroke */}
-    <path
-      d="M12 22 C14 12, 22 7, 28 9"
-      stroke="#FCA5A5"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      opacity="0.65"
-    />
-    {/* Crisp white fur brim resting across top of the Z */}
-    <rect x="4" y="23.5" width="26" height="6.5" rx="3.25" fill="#FFFFFF" />
-    {/* White pom-pom */}
-    <circle cx="40.5" cy="22.5" r="4.2" fill="#FFFFFF" />
-  </svg>
-);
-
-const SNOW_FLAKES: ReadonlyArray<{
-  leftPct: number;
-  sizePx: number;
-  opacity: number;
-  durationSec: number;
-  delaySec: number;
-  swayPx: number;
-  driftPx: number;
-}> = [
-  { leftPct: 4, sizePx: 2.5, opacity: 0.24, durationSec: 19, delaySec: -4, swayPx: 14, driftPx: -8 },
-  { leftPct: 9, sizePx: 2, opacity: 0.18, durationSec: 25, delaySec: -14, swayPx: -12, driftPx: 6 },
-  { leftPct: 14, sizePx: 3, opacity: 0.28, durationSec: 17, delaySec: -9, swayPx: 18, driftPx: 10 },
-  { leftPct: 19, sizePx: 2, opacity: 0.16, durationSec: 27, delaySec: -19, swayPx: -10, driftPx: -12 },
-  { leftPct: 24, sizePx: 3.5, opacity: 0.3, durationSec: 16, delaySec: -2, swayPx: 15, driftPx: 8 },
-  { leftPct: 29, sizePx: 2.5, opacity: 0.22, durationSec: 22, delaySec: -11, swayPx: -14, driftPx: -6 },
-  { leftPct: 35, sizePx: 2, opacity: 0.19, durationSec: 24, delaySec: -7, swayPx: 11, driftPx: 9 },
-  { leftPct: 41, sizePx: 3, opacity: 0.26, durationSec: 18, delaySec: -15, swayPx: -16, driftPx: -9 },
-  { leftPct: 46, sizePx: 2.5, opacity: 0.2, durationSec: 21, delaySec: -5, swayPx: 13, driftPx: 7 },
-  { leftPct: 52, sizePx: 3.5, opacity: 0.32, durationSec: 16, delaySec: -12, swayPx: -15, driftPx: 10 },
-  { leftPct: 57, sizePx: 2, opacity: 0.17, durationSec: 26, delaySec: -20, swayPx: 10, driftPx: -11 },
-  { leftPct: 63, sizePx: 2.5, opacity: 0.25, durationSec: 20, delaySec: -3, swayPx: -13, driftPx: 8 },
-  { leftPct: 68, sizePx: 3, opacity: 0.27, durationSec: 17, delaySec: -10, swayPx: 17, driftPx: -7 },
-  { leftPct: 73, sizePx: 2, opacity: 0.18, durationSec: 23, delaySec: -17, swayPx: -11, driftPx: 9 },
-  { leftPct: 79, sizePx: 3, opacity: 0.24, durationSec: 19, delaySec: -6, swayPx: 15, driftPx: -10 },
-  { leftPct: 84, sizePx: 2.5, opacity: 0.21, durationSec: 22, delaySec: -13, swayPx: -14, driftPx: 6 },
-  { leftPct: 89, sizePx: 3.5, opacity: 0.29, durationSec: 16, delaySec: -8, swayPx: 12, driftPx: -8 },
-  { leftPct: 94, sizePx: 2, opacity: 0.18, durationSec: 25, delaySec: -16, swayPx: -12, driftPx: 10 },
-  { leftPct: 38, sizePx: 2, opacity: 0.15, durationSec: 28, delaySec: -22, swayPx: 9, driftPx: -5 },
-  { leftPct: 61, sizePx: 2, opacity: 0.16, durationSec: 27, delaySec: -18, swayPx: -9, driftPx: 5 },
-  { leftPct: 12, sizePx: 2.5, opacity: 0.2, durationSec: 21, delaySec: -24, swayPx: 12, driftPx: 4 },
-  { leftPct: 81, sizePx: 2.5, opacity: 0.22, durationSec: 20, delaySec: -1, swayPx: -13, driftPx: -6 },
-];
-
-const SnowfallOverlay: React.FC = React.memo(() => (
-  <div
-    aria-hidden="true"
-    style={{ contain: 'strict' }}
-    className="pointer-events-none fixed inset-0 left-0 lg:left-64 z-0 overflow-hidden"
-  >
-    {SNOW_FLAKES.filter((_, idx) => idx % 2 === 0).map((flake, idx) => (
-      <span
-        key={idx}
-        className="snow-flake"
-        style={
-          {
-            left: `${flake.leftPct}%`,
-            width: `${flake.sizePx}px`,
-            height: `${flake.sizePx}px`,
-            opacity: flake.opacity,
-            animationDuration: `${flake.durationSec}s`,
-            animationDelay: `${flake.delaySec}s`,
-            '--snow-sway': `${flake.swayPx}px`,
-            '--snow-drift': `${flake.driftPx}px`,
-          } as React.CSSProperties
-        }
-      />
-    ))}
-  </div>
-));
-
 const SeasonalBrandLockup: React.FC<SeasonalBrandLockupProps> = ({ variant, theme }) => {
   const isWatermark = variant === 'watermark';
-  const isChristmas = theme.seasonalIcon === 'christmas';
-
-  const renderTopWord = (word: string) => {
-    if (isChristmas && word.toUpperCase().endsWith('Z') && word.length > 1) {
-      const prefix = word.slice(0, -1);
-      const lastChar = word.slice(-1);
-      return (
-        <span className="inline-flex items-baseline">
-          <span>{prefix}</span>
-          <span className="relative inline-block">
-            {lastChar}
-            <SantaHatMark
-              className="pointer-events-none absolute -top-[0.44em] -right-[0.38em] h-[0.78em] w-[0.94em] rotate-[9deg] drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)]"
-            />
-          </span>
-        </span>
-      );
-    }
-    return <span>{word}</span>;
-  };
 
   return (
     <div
@@ -558,7 +456,7 @@ const SeasonalBrandLockup: React.FC<SeasonalBrandLockupProps> = ({ variant, them
           x="60"
           y="64"
           textAnchor="middle"
-          fill={isChristmas ? '#059669' : '#090B10'}
+          fill="#090B10"
           fontFamily="Georgia, Lora, serif"
           fontWeight="700"
           letterSpacing="-1"
@@ -569,29 +467,16 @@ const SeasonalBrandLockup: React.FC<SeasonalBrandLockupProps> = ({ variant, them
         </text>
       </svg>
 
-      {isChristmas ? (
-        <div
-          className={`font-festive flex flex-col font-bold uppercase ${
-            isWatermark
-              ? 'text-5xl leading-[0.88] tracking-[0.06em] sm:text-7xl'
-              : 'text-[21px] leading-[0.92] tracking-[0.06em]'
-          }`}
-        >
-          <span className="text-white">{renderTopWord(theme.lockupTop)}</span>
-          <span className="text-[#EF4444]">{theme.lockupBottom}</span>
-        </div>
-      ) : (
-        <div
-          className={`flex flex-col font-sans font-extrabold uppercase text-white ${
-            isWatermark
-              ? 'text-5xl leading-[0.9] tracking-[0.07em] sm:text-7xl'
-              : 'text-[17px] leading-[0.98] tracking-[0.07em]'
-          }`}
-        >
-          <span>{theme.lockupTop}</span>
-          <span>{theme.lockupBottom}</span>
-        </div>
-      )}
+      <div
+        className={`flex flex-col font-sans font-extrabold uppercase ${
+          isWatermark
+            ? 'text-5xl leading-[0.9] tracking-[0.08em] sm:text-7xl'
+            : 'text-[16px] leading-[1.02] tracking-[0.1em]'
+        }`}
+      >
+        <span className="text-white">{theme.lockupTop}</span>
+        <span className="text-[#DFC48F]">{theme.lockupBottom}</span>
+      </div>
     </div>
   );
 };
@@ -611,14 +496,14 @@ const CeaSymbolBadge: React.FC<{
           <path
             d={SCALLOP_SEAL_PATH}
             fill="transparent"
-            stroke="#18181B"
+            stroke="#DFC48F"
             strokeWidth="3.6"
           />
           <text
             x="60"
             y="65"
             textAnchor="middle"
-            fill="#18181B"
+            fill="#F3E1B9"
             fontFamily="Georgia, Lora, serif"
             fontWeight="700"
             letterSpacing="-1"
@@ -694,14 +579,25 @@ class PanelErrorBoundary extends React.Component<
 }
 
 export default function App() {
+  const [isUnlocked, setIsUnlocked] = useState<boolean>(() => hasActiveJoelSession());
+
+  if (!isUnlocked) {
+    return <JoelAccessScreen onAuthenticated={() => setIsUnlocked(true)} />;
+  }
+
+  const handleLockSession = () => {
+    clearJoelSession();
+    setIsUnlocked(false);
+  };
+
   return (
     <PanelErrorBoundary>
-      <AppContent />
+      <AppContent onLockSession={handleLockSession} />
     </PanelErrorBoundary>
   );
 }
 
-function AppContent() {
+function AppContent({ onLockSession }: { onLockSession: () => void }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const monthlyTheme = useMemo(() => getRealWorldMonthlyTheme(), []);
@@ -3937,23 +3833,6 @@ function AppContent() {
     setCloudError(null);
   };
 
-  const handleAdminSignIn = async () => {
-    setCloudError(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-    } catch {
-      setCloudError('Não foi possível entrar com a conta Google.');
-    }
-  };
-
-  const handleAdminSignOut = async () => {
-    try {
-      await signOut(auth);
-    } catch {
-      // ignore sign-out errors
-    }
-  };
-
   const handleSheetChange = (idx: number) => {
     if (activeModuleTab === 'estoque_geral') {
       if (!activeGeneralStockFile) return;
@@ -4308,7 +4187,7 @@ function AppContent() {
   };
 
   return (
-    <div className="min-h-screen bg-[#090B10] text-slate-100 flex">
+    <div className="min-h-screen bg-[#050709] text-slate-100 flex">
       {/* Hidden multi-file input */}
       <input
         id="hidden-workbook-upload"
@@ -4329,32 +4208,32 @@ function AppContent() {
       {/* Mobile Sidebar Backdrop */}
       {mobileMenuOpen && (
         <div
-          className="fixed inset-0 z-40 bg-black/60 lg:hidden"
+          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-xs lg:hidden"
           onClick={() => setMobileMenuOpen(false)}
         />
       )}
 
-      {/* Left Sidebar — Warm Cream Canvas (Fixed while scrolling) */}
+      {/* Left Sidebar — Deep Obsidian Executive Canvas matching JOEL Login Theme */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-[#EAE6DF] bg-[#FAF8F5] text-zinc-900 transition-transform lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-white/[0.08] bg-[#070A0F] text-slate-200 transition-transform lg:translate-x-0 ${
           mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        {/* Brand Header */}
+        {/* Brand Header (Preserves C&A scalloped seal logo) */}
         <div className="flex items-center justify-between gap-2 px-5 pt-6 pb-7">
           <div className="flex min-w-0 items-center gap-3">
             <CeaSymbolBadge transparentBg sizeClass="h-11 w-[52px]" />
-            <div className="min-w-0 font-serif text-[14px] font-bold leading-tight tracking-tight text-zinc-900">
+            <div className="min-w-0 font-serif text-[14px] font-bold leading-tight tracking-tight text-[#DFC48F]">
               POSIÇÕES
               <br />
-              TRANSITÓRIAS
+              <span className="text-slate-100">TRANSITÓRIAS</span>
             </div>
           </div>
 
           <button
             type="button"
             onClick={() => setMobileMenuOpen(false)}
-            className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-200/60 lg:hidden shrink-0"
+            className="rounded-md p-1.5 text-slate-400 hover:bg-white/[0.06] hover:text-white lg:hidden shrink-0"
           >
             <X className="h-4 w-4" />
           </button>
@@ -4367,8 +4246,8 @@ function AppContent() {
             <div
               className={`flex w-full items-center justify-between rounded-xl transition-all ${
                 activeModuleTab === 'estoque_geral'
-                  ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
-                  : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
+                  ? 'border border-[#DFC48F]/35 bg-gradient-to-r from-[#DFC48F]/[0.13] via-[#121620]/90 to-[#56D0E8]/[0.07] text-[#F3E1B9] shadow-[0_0_20px_rgba(223,196,143,0.08)]'
+                  : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
               }`}
             >
               <button
@@ -4379,7 +4258,11 @@ function AppContent() {
                 }}
                 className="flex flex-1 items-center gap-2.5 px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider whitespace-nowrap min-w-0"
               >
-                <LayoutGrid className="h-4 w-4 shrink-0" />
+                <LayoutGrid
+                  className={`h-4 w-4 shrink-0 ${
+                    activeModuleTab === 'estoque_geral' ? 'text-[#DFC48F]' : ''
+                  }`}
+                />
                 <span>ESTOQUE GERAL</span>
               </button>
               <button
@@ -4387,7 +4270,7 @@ function AppContent() {
                 aria-expanded={generalExpanded}
                 aria-label="Expandir subabas de ESTOQUE GERAL"
                 onClick={() => setGeneralExpanded((prev) => !prev)}
-                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
+                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-white/[0.07] hover:text-[#DFC48F]"
               >
                 <ChevronDown
                   className={`h-3.5 w-3.5 transition-transform ${
@@ -4398,7 +4281,7 @@ function AppContent() {
             </div>
 
             {generalExpanded && (
-              <div className="ml-3 space-y-1 border-l border-[#E2DDD4] pl-2.5">
+              <div className="ml-3 space-y-1 border-l border-[#DFC48F]/20 pl-2.5">
                 <button
                   type="button"
                   disabled={generalStockFiles.length === 0 && !generalStockMapping}
@@ -4409,10 +4292,10 @@ function AppContent() {
                   }}
                   className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
                     generalStockFiles.length === 0 && !generalStockMapping
-                      ? 'cursor-not-allowed text-zinc-400'
+                      ? 'cursor-not-allowed text-slate-600'
                       : activeModuleTab === 'estoque_geral' && generalSection === 'overview'
-                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                        ? 'border border-[#DFC48F]/25 bg-white/[0.06] text-[#F3E1B9]'
+                        : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
                   }`}
                 >
                   <Boxes className="h-3.5 w-3.5 shrink-0" />
@@ -4429,10 +4312,10 @@ function AppContent() {
                   }}
                   className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all ${
                     generalStockFiles.length === 0
-                      ? 'cursor-not-allowed text-zinc-400'
+                      ? 'cursor-not-allowed text-slate-600'
                       : activeModuleTab === 'estoque_geral' && generalSection === 'history'
-                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                        ? 'border border-[#DFC48F]/25 bg-white/[0.06] text-[#F3E1B9]'
+                        : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
                   }`}
                 >
                   <History className="h-3.5 w-3.5 shrink-0" />
@@ -4445,15 +4328,15 @@ function AppContent() {
             )}
           </div>
 
-          <div className="my-2 border-t border-[#EAE6DF]" />
+          <div className="my-2 border-t border-white/[0.07]" />
 
           {/* PICKING Parent Tab */}
           <div className="space-y-1">
             <div
               className={`flex w-full items-center justify-between rounded-xl transition-all ${
                 activeModuleTab === 'inventario'
-                  ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
-                  : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
+                  ? 'border border-[#DFC48F]/35 bg-gradient-to-r from-[#DFC48F]/[0.13] via-[#121620]/90 to-[#56D0E8]/[0.07] text-[#F3E1B9] shadow-[0_0_20px_rgba(223,196,143,0.08)]'
+                  : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
               }`}
             >
               <button
@@ -4464,7 +4347,11 @@ function AppContent() {
                 }}
                 className="flex flex-1 items-center gap-2.5 px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider leading-tight min-w-0"
               >
-                <Layers className="h-4 w-4 shrink-0" />
+                <Layers
+                  className={`h-4 w-4 shrink-0 ${
+                    activeModuleTab === 'inventario' ? 'text-[#DFC48F]' : ''
+                  }`}
+                />
                 <span>PICKING</span>
               </button>
               <button
@@ -4472,7 +4359,7 @@ function AppContent() {
                 aria-expanded={inventoryExpanded}
                 aria-label="Expandir subabas de PICKING"
                 onClick={() => setInventoryExpanded((prev) => !prev)}
-                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
+                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-white/[0.07] hover:text-[#DFC48F]"
               >
                 <ChevronDown
                   className={`h-3.5 w-3.5 transition-transform ${
@@ -4484,7 +4371,7 @@ function AppContent() {
 
             {/* Sub-abas de INVENTÁRIO */}
             {inventoryExpanded && (
-              <div className="ml-3 space-y-1 border-l border-[#E2DDD4] pl-2.5">
+              <div className="ml-3 space-y-1 border-l border-[#DFC48F]/20 pl-2.5">
                 <button
                   type="button"
                   disabled={!activeSnapshot}
@@ -4495,10 +4382,10 @@ function AppContent() {
                   }}
                   className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
                     !activeSnapshot
-                      ? 'cursor-not-allowed text-zinc-400'
+                      ? 'cursor-not-allowed text-slate-600'
                       : activeModuleTab === 'inventario' && mainSection === 'overview'
-                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                        ? 'border border-[#DFC48F]/25 bg-white/[0.06] text-[#F3E1B9]'
+                        : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
                   }`}
                 >
                   <Boxes className="h-3.5 w-3.5 shrink-0" />
@@ -4515,10 +4402,10 @@ function AppContent() {
                   }}
                   className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all ${
                     !activeSnapshot
-                      ? 'cursor-not-allowed text-zinc-400'
+                      ? 'cursor-not-allowed text-slate-600'
                       : activeModuleTab === 'inventario' && mainSection === 'recovered'
-                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                        ? 'border border-[#DFC48F]/25 bg-white/[0.06] text-[#F3E1B9]'
+                        : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
                   }`}
                 >
                   <PackageCheck className="h-3.5 w-3.5 shrink-0" />
@@ -4531,15 +4418,15 @@ function AppContent() {
             )}
           </div>
 
-          <div className="my-2 border-t border-[#EAE6DF]" />
+          <div className="my-2 border-t border-white/[0.07]" />
 
           {/* SORTER Parent Tab + Sub-tabs */}
           <div className="space-y-1">
             <div
               className={`flex w-full items-center justify-between rounded-xl transition-all ${
                 activeModuleTab === 'sorter'
-                  ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
-                  : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
+                  ? 'border border-[#DFC48F]/35 bg-gradient-to-r from-[#DFC48F]/[0.13] via-[#121620]/90 to-[#56D0E8]/[0.07] text-[#F3E1B9] shadow-[0_0_20px_rgba(223,196,143,0.08)]'
+                  : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
               }`}
             >
               <button
@@ -4550,7 +4437,11 @@ function AppContent() {
                 }}
                 className="flex flex-1 items-center gap-2.5 px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider min-w-0"
               >
-                <Workflow className="h-4 w-4 shrink-0" />
+                <Workflow
+                  className={`h-4 w-4 shrink-0 ${
+                    activeModuleTab === 'sorter' ? 'text-[#DFC48F]' : ''
+                  }`}
+                />
                 <span>SORTER</span>
               </button>
               <button
@@ -4558,7 +4449,7 @@ function AppContent() {
                 aria-expanded={sorterExpanded}
                 aria-label="Expandir subabas de SORTER"
                 onClick={() => setSorterExpanded((prev) => !prev)}
-                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
+                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-white/[0.07] hover:text-[#DFC48F]"
               >
                 <ChevronDown
                   className={`h-3.5 w-3.5 transition-transform ${
@@ -4569,7 +4460,7 @@ function AppContent() {
             </div>
 
             {sorterExpanded && (
-              <div className="ml-3 space-y-1 border-l border-[#E2DDD4] pl-2.5">
+              <div className="ml-3 space-y-1 border-l border-[#DFC48F]/20 pl-2.5">
                 <button
                   type="button"
                   disabled={!activeSorterSnapshot}
@@ -4580,10 +4471,10 @@ function AppContent() {
                   }}
                   className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
                     !activeSorterSnapshot
-                      ? 'cursor-not-allowed text-zinc-400'
+                      ? 'cursor-not-allowed text-slate-600'
                       : activeModuleTab === 'sorter' && sorterSection === 'overview'
-                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                        ? 'border border-[#DFC48F]/25 bg-white/[0.06] text-[#F3E1B9]'
+                        : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
                   }`}
                 >
                   <Boxes className="h-3.5 w-3.5 shrink-0" />
@@ -4600,10 +4491,10 @@ function AppContent() {
                   }}
                   className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
                     !activeSorterSnapshot
-                      ? 'cursor-not-allowed text-zinc-400'
+                      ? 'cursor-not-allowed text-slate-600'
                       : activeModuleTab === 'sorter' && sorterSection === 'detailed'
-                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                        ? 'border border-[#DFC48F]/25 bg-white/[0.06] text-[#F3E1B9]'
+                        : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
                   }`}
                 >
                   <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
@@ -4620,10 +4511,10 @@ function AppContent() {
                   }}
                   className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all ${
                     !activeSorterSnapshot
-                      ? 'cursor-not-allowed text-zinc-400'
+                      ? 'cursor-not-allowed text-slate-600'
                       : activeModuleTab === 'sorter' && sorterSection === 'history'
-                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                        ? 'border border-[#DFC48F]/25 bg-white/[0.06] text-[#F3E1B9]'
+                        : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
                   }`}
                 >
                   <History className="h-3.5 w-3.5 shrink-0" />
@@ -4636,7 +4527,7 @@ function AppContent() {
             )}
           </div>
 
-          <div className="my-2 border-t border-[#EAE6DF]" />
+          <div className="my-2 border-t border-white/[0.07]" />
 
           {/* RECEBIMENTO Direct Tab (Visão Simplificada: L, M, N + Prazos) */}
           <button
@@ -4647,23 +4538,27 @@ function AppContent() {
             }}
             className={`flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider transition-all ${
               activeModuleTab === 'recebimento'
-                ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
-                : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
+                ? 'border border-[#DFC48F]/35 bg-gradient-to-r from-[#DFC48F]/[0.13] via-[#121620]/90 to-[#56D0E8]/[0.07] text-[#F3E1B9] shadow-[0_0_20px_rgba(223,196,143,0.08)]'
+                : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
             }`}
           >
-            <Inbox className="h-4 w-4 shrink-0" />
+            <Inbox
+              className={`h-4 w-4 shrink-0 ${
+                activeModuleTab === 'recebimento' ? 'text-[#DFC48F]' : ''
+              }`}
+            />
             <span>RECEBIMENTO</span>
           </button>
 
-          <div className="my-2 border-t border-[#EAE6DF]" />
+          <div className="my-2 border-t border-white/[0.07]" />
 
           {/* EXPEDIÇÃO Parent Tab + Sub-tabs */}
           <div className="space-y-1">
             <div
               className={`flex w-full items-center justify-between rounded-xl transition-all ${
                 activeModuleTab === 'expedicao'
-                  ? 'border border-zinc-200/90 bg-white text-zinc-900 shadow-xs'
-                  : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900'
+                  ? 'border border-[#DFC48F]/35 bg-gradient-to-r from-[#DFC48F]/[0.13] via-[#121620]/90 to-[#56D0E8]/[0.07] text-[#F3E1B9] shadow-[0_0_20px_rgba(223,196,143,0.08)]'
+                  : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
               }`}
             >
               <button
@@ -4674,7 +4569,11 @@ function AppContent() {
                 }}
                 className="flex flex-1 items-center gap-2.5 px-3.5 py-2.5 text-left font-mono text-[11px] font-bold tracking-wider min-w-0"
               >
-                <Truck className="h-4 w-4 shrink-0" />
+                <Truck
+                  className={`h-4 w-4 shrink-0 ${
+                    activeModuleTab === 'expedicao' ? 'text-[#DFC48F]' : ''
+                  }`}
+                />
                 <span>EXPEDIÇÃO</span>
               </button>
               <button
@@ -4682,7 +4581,7 @@ function AppContent() {
                 aria-expanded={expExpanded}
                 aria-label="Expandir subabas de EXPEDIÇÃO"
                 onClick={() => setExpExpanded((prev) => !prev)}
-                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
+                className="mr-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-white/[0.07] hover:text-[#DFC48F]"
               >
                 <ChevronDown
                   className={`h-3.5 w-3.5 transition-transform ${
@@ -4693,7 +4592,7 @@ function AppContent() {
             </div>
 
             {expExpanded && (
-              <div className="ml-3 space-y-1 border-l border-[#E2DDD4] pl-2.5">
+              <div className="ml-3 space-y-1 border-l border-[#DFC48F]/20 pl-2.5">
                 <button
                   type="button"
                   disabled={!expDerived.activeSnapshot}
@@ -4704,10 +4603,10 @@ function AppContent() {
                   }}
                   className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
                     !expDerived.activeSnapshot
-                      ? 'cursor-not-allowed text-zinc-400'
+                      ? 'cursor-not-allowed text-slate-600'
                       : activeModuleTab === 'expedicao' && expSection === 'overview'
-                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                        ? 'border border-[#DFC48F]/25 bg-white/[0.06] text-[#F3E1B9]'
+                        : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
                   }`}
                 >
                   <Boxes className="h-3.5 w-3.5 shrink-0" />
@@ -4724,10 +4623,10 @@ function AppContent() {
                   }}
                   className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all ${
                     !expDerived.activeSnapshot
-                      ? 'cursor-not-allowed text-zinc-400'
+                      ? 'cursor-not-allowed text-slate-600'
                       : activeModuleTab === 'expedicao' && expSection === 'recovered'
-                        ? 'border border-zinc-200/80 bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-900'
+                        ? 'border border-[#DFC48F]/25 bg-white/[0.06] text-[#F3E1B9]'
+                        : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
                   }`}
                 >
                   <History className="h-3.5 w-3.5 shrink-0" />
@@ -4741,15 +4640,15 @@ function AppContent() {
           </div>
         </nav>
 
-        {/* Minimal Clean Footer — Management controls + discreet optional Google admin sign-in */}
-        <div className="space-y-2 border-t border-[#EAE6DF] px-4 py-3.5">
+        {/* Minimal Clean Footer — Management controls */}
+        <div className="space-y-2 border-t border-white/[0.08] px-4 py-3.5">
           {canManageFiles &&
             (activeModuleTab === 'estoque_geral' ? (
               generalStockFiles.length > 0 ? (
                 <button
                   type="button"
                   onClick={handleClearAllGeneralStock}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-[#F3E1B9]"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   {confirmClearGeneralStock ? 'Confirmar limpeza?' : 'Limpar relatórios CDA'}
@@ -4761,9 +4660,9 @@ function AppContent() {
                     generalUploadIntentRef.current = 'auto';
                     fileInputRef.current?.click();
                   }}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-white/[0.12] bg-[#0D1118] px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#DFC48F]/40 hover:bg-white/[0.06] hover:text-[#F3E1B9] whitespace-nowrap shrink-0"
                 >
-                  <Paperclip className="h-3.5 w-3.5" />
+                  <Paperclip className="h-3.5 w-3.5 text-[#DFC48F]" />
                   Anexar Planilha Geral
                 </button>
               )
@@ -4772,7 +4671,7 @@ function AppContent() {
                 <button
                   type="button"
                   onClick={handleClearAllSorter}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-[#F3E1B9]"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   {confirmClearSorter ? 'Confirmar limpeza Sorter?' : 'Limpar histórico Sorter'}
@@ -4781,9 +4680,9 @@ function AppContent() {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-white/[0.12] bg-[#0D1118] px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#DFC48F]/40 hover:bg-white/[0.06] hover:text-[#F3E1B9] whitespace-nowrap shrink-0"
                 >
-                  <Paperclip className="h-3.5 w-3.5" />
+                  <Paperclip className="h-3.5 w-3.5 text-[#DFC48F]" />
                   Anexar Planilha Sorter
                 </button>
               )
@@ -4792,7 +4691,7 @@ function AppContent() {
                 <button
                   type="button"
                   onClick={() => void handleClearAllSector('recebimento')}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-[#F3E1B9]"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   {confirmClearRec ? 'Confirmar limpeza?' : 'Limpar Recebimento'}
@@ -4801,9 +4700,9 @@ function AppContent() {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-white/[0.12] bg-[#0D1118] px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#DFC48F]/40 hover:bg-white/[0.06] hover:text-[#F3E1B9] whitespace-nowrap shrink-0"
                 >
-                  <Paperclip className="h-3.5 w-3.5" />
+                  <Paperclip className="h-3.5 w-3.5 text-[#DFC48F]" />
                   Anexar Planilha Recebimento
                 </button>
               )
@@ -4812,7 +4711,7 @@ function AppContent() {
                 <button
                   type="button"
                   onClick={() => void handleClearAllSector('expedicao')}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-[#F3E1B9]"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   {confirmClearExp ? 'Confirmar limpeza?' : 'Limpar Expedição'}
@@ -4821,9 +4720,9 @@ function AppContent() {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-white/[0.12] bg-[#0D1118] px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#DFC48F]/40 hover:bg-white/[0.06] hover:text-[#F3E1B9] whitespace-nowrap shrink-0"
                 >
-                  <Paperclip className="h-3.5 w-3.5" />
+                  <Paperclip className="h-3.5 w-3.5 text-[#DFC48F]" />
                   Anexar Planilha Expedição
                 </button>
               )
@@ -4831,7 +4730,7 @@ function AppContent() {
               <button
                 type="button"
                 onClick={handleClearAll}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-[#F3E1B9]"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 {confirmClear ? 'Confirmar limpeza?' : 'Limpar histórico'}
@@ -4840,47 +4739,17 @@ function AppContent() {
               <button
                 type="button"
                 onClick={downloadTemplateXlsx}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 whitespace-nowrap shrink-0"
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-white/[0.12] bg-[#0D1118] px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#DFC48F]/40 hover:bg-white/[0.06] hover:text-[#F3E1B9] whitespace-nowrap shrink-0"
               >
-                <Download className="h-3.5 w-3.5" />
+                <Download className="h-3.5 w-3.5 text-[#DFC48F]" />
                 Baixar Modelo (.xlsx)
               </button>
             ))}
 
-          {/* Opção manual discreta de login Google no rodapé do menu lateral (oculta no ?modo=leitura) */}
-          {!isSharedLinkMode && (
-            <div className="pt-1">
-              {currentUser ? (
-                <div className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[10px] text-zinc-400">
-                  <span className="truncate" title={currentUser.email || 'Administrador'}>
-                    {currentUser.email || 'Google conectado'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleAdminSignOut}
-                    title="Sair da conta Google"
-                    className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700"
-                  >
-                    <LogOut className="h-2.5 w-2.5" />
-                    Sair
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleAdminSignIn}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-[10px] font-medium text-zinc-400 transition-colors hover:bg-zinc-200/50 hover:text-zinc-600"
-                >
-                  <Lock className="h-2.5 w-2.5" />
-                  Login Google (opcional)
-                </button>
-              )}
-            </div>
-          )}
         </div>
       </aside>
 
-      {/* Main Dark Content Pane — Seasonal Monthly Theme + Shared Header + Shared Ambient Watermark */}
+      {/* Main Dark Content Pane — Unified JOEL Obsidian Gold-Cyan Theme + Shared Ambient Watermark */}
       <div
         className="relative flex min-w-0 flex-1 flex-col overflow-x-hidden lg:pl-64"
         style={
@@ -4893,19 +4762,32 @@ function AppContent() {
           } as React.CSSProperties
         }
       >
-        {/* Minimalist Falling Snow Ambient Background in December */}
-        {monthlyTheme.seasonalIcon === 'christmas' && <SnowfallOverlay />}
+        {/* Subtle concentric rings matching the JOEL access screen */}
+        <svg
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 left-0 lg:left-64 z-0 h-full w-full"
+          viewBox="0 0 1440 900"
+          preserveAspectRatio="xMidYMid slice"
+          fill="none"
+        >
+          <g stroke="#FFFFFF" strokeOpacity="0.022" strokeWidth="1">
+            <circle cx="720" cy="400" r="280" />
+            <circle cx="720" cy="400" r="410" />
+            <circle cx="720" cy="400" r="545" />
+            <circle cx="720" cy="400" r="680" />
+          </g>
+        </svg>
 
         {/* Shared Ambient Background Watermark across ALL tabs */}
         <div
           aria-hidden="true"
-          className="pointer-events-none fixed inset-0 left-0 lg:left-64 z-0 flex items-center justify-center overflow-hidden opacity-[0.085]"
+          className="pointer-events-none fixed inset-0 left-0 lg:left-64 z-0 flex items-center justify-center overflow-hidden opacity-[0.065]"
         >
           <SeasonalBrandLockup variant="watermark" theme={monthlyTheme} />
         </div>
 
         {/* Top Utility Header */}
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-6 border-b border-white/[0.06] bg-[#090B10]/85 px-6 backdrop-blur-md lg:static lg:z-10 lg:border-b-0 lg:bg-transparent lg:px-10 lg:backdrop-blur-none">
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-6 border-b border-white/[0.06] bg-[#070A0F]/85 px-6 backdrop-blur-md lg:static lg:z-10 lg:border-b-0 lg:bg-transparent lg:px-10 lg:backdrop-blur-none">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
@@ -4989,11 +4871,11 @@ function AppContent() {
               type="button"
               onClick={() => void refreshSharedFromServer()}
               disabled={isRefreshingShared}
-              className="glow-card inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#101217]/80 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-100 backdrop-blur-md transition-colors hover:border-white/35 hover:bg-white/[0.08] disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="glow-card inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#0D1118]/85 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-100 backdrop-blur-md transition-colors hover:border-[#DFC48F]/40 hover:bg-white/[0.07] disabled:opacity-50 whitespace-nowrap shrink-0"
               title="Atualizar dados da nuvem"
             >
               <RefreshCw
-                className={`h-3.5 w-3.5 text-slate-300 ${
+                className={`h-3.5 w-3.5 text-[#8BE2EE] ${
                   isRefreshingShared ? 'animate-spin' : ''
                 }`}
               />
@@ -5035,7 +4917,7 @@ function AppContent() {
                   value={activeSheetIdx}
                   onChange={(e) => handleSheetChange(Number(e.target.value))}
                   aria-label="Selecionar aba da planilha"
-                  className="hidden h-9 rounded-full border border-white/15 bg-[#101217]/80 px-3.5 text-xs font-medium text-slate-200 backdrop-blur-md focus:border-blue-500 focus:outline-none sm:block"
+                  className="hidden h-9 rounded-full border border-white/15 bg-[#0D1118]/85 px-3.5 text-xs font-medium text-slate-200 backdrop-blur-md focus:border-[#DFC48F]/60 focus:outline-none sm:block"
                 >
                   {activeWb.sheets.map((s, idx) => (
                     <option key={`${s.name}-${idx}`} value={idx}>
@@ -5053,9 +4935,9 @@ function AppContent() {
                   generalUploadIntentRef.current = 'auto';
                   fileInputRef.current?.click();
                 }}
-                className="glow-card inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#101217]/80 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-100 backdrop-blur-md transition-colors hover:border-white/35 hover:bg-white/[0.08] whitespace-nowrap shrink-0"
+                className="glow-card inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#0D1118]/85 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-100 backdrop-blur-md transition-colors hover:border-[#DFC48F]/40 hover:bg-white/[0.07] whitespace-nowrap shrink-0"
               >
-                <Paperclip className="h-3.5 w-3.5 text-slate-300" />
+                <Paperclip className="h-3.5 w-3.5 text-[#DFC48F]" />
                 <span>
                   ANEXAR NOVO ARQUIVO ·{' '}
                   {MODULE_TABS.find((t) => t.id === activeModuleTab)?.label}
@@ -5072,10 +4954,10 @@ function AppContent() {
                 <button
                   type="button"
                   onClick={() => setFilesModalOpen(true)}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#101217]/80 px-3.5 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-300 backdrop-blur-md transition-colors hover:border-white/35 hover:text-white whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#0D1118]/85 px-3.5 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-300 backdrop-blur-md transition-colors hover:border-[#DFC48F]/40 hover:text-[#F3E1B9] whitespace-nowrap shrink-0"
                   title="Ver e gerenciar arquivos carregados"
                 >
-                  <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
+                  <FolderOpen className="h-3.5 w-3.5 text-[#DFC48F]/80" />
                   <span>
                     ARQUIVOS (
                     {activeModuleTab === 'estoque_geral'
@@ -5093,8 +4975,8 @@ function AppContent() {
               )}
 
             {isSharedLinkMode && (
-              <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-1.5 font-mono text-[11px] text-emerald-300 backdrop-blur-md">
-                <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+              <div className="inline-flex items-center gap-2 rounded-full border border-[#56D0E8]/30 bg-[#56D0E8]/10 px-3.5 py-1.5 font-mono text-[11px] text-[#8BE2EE] backdrop-blur-md">
+                <span className="h-2 w-2 rounded-full bg-[#8BE2EE] animate-pulse" />
                 <span>Sincronizado com a nuvem</span>
                 {lastCloudUpdate && (
                   <span className="text-slate-400">• Última atualização: {lastCloudUpdate}</span>
@@ -5107,12 +4989,12 @@ function AppContent() {
                 type="button"
                 onClick={handleSyncAllToCloud}
                 disabled={isSyncingAll}
-                className="glow-card inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#101217]/80 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-100 backdrop-blur-md transition-colors hover:border-white/35 hover:bg-white/[0.08] disabled:opacity-40 whitespace-nowrap shrink-0"
+                className="glow-card inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#0D1118]/85 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-100 backdrop-blur-md transition-colors hover:border-[#DFC48F]/40 hover:bg-white/[0.07] disabled:opacity-40 whitespace-nowrap shrink-0"
                 title="Sincronizar dados atuais de todas as 5 abas com a nuvem"
               >
                 {isSyncingAll ? (
                   <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#8BE2EE]" />
                     SINCRONIZANDO...
                   </>
                 ) : syncAllSuccess ? (
@@ -5122,7 +5004,7 @@ function AppContent() {
                   </>
                 ) : (
                   <>
-                    <RefreshCw className="h-3.5 w-3.5 text-slate-300" />
+                    <RefreshCw className="h-3.5 w-3.5 text-[#8BE2EE]" />
                     Sincronizar Tudo Agora
                   </>
                 )}
@@ -5146,7 +5028,7 @@ function AppContent() {
                   isSyncingRecCloud ||
                   isSyncingExpCloud
                 }
-                className="glow-card inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#101217]/80 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-100 backdrop-blur-md transition-colors hover:border-white/35 hover:bg-white/[0.08] disabled:opacity-40 whitespace-nowrap shrink-0"
+                className="glow-card inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#0D1118]/85 px-4 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-100 backdrop-blur-md transition-colors hover:border-[#DFC48F]/40 hover:bg-white/[0.07] disabled:opacity-40 whitespace-nowrap shrink-0"
               >
                 {isSyncingCloud ||
                 isSyncingSorterCloud ||
@@ -5154,7 +5036,7 @@ function AppContent() {
                 isSyncingRecCloud ||
                 isSyncingExpCloud ? (
                   <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#8BE2EE]" />
                     PUBLICANDO...
                   </>
                 ) : shareCopied ? (
@@ -5164,12 +5046,21 @@ function AppContent() {
                   </>
                 ) : (
                   <>
-                    <Link2 className="h-3.5 w-3.5 text-slate-300" />
+                    <Link2 className="h-3.5 w-3.5 text-[#DFC48F]" />
                     COMPARTILHAR
                   </>
                 )}
               </button>
             )}
+            <button
+              type="button"
+              onClick={onLockSession}
+              title="Bloquear acesso e retornar à tela de senha"
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#0D1118]/85 px-3.5 py-2 font-mono text-[11px] font-medium tracking-wider text-slate-300 backdrop-blur-md transition-colors hover:border-[#DFC48F]/45 hover:bg-[#DFC48F]/10 hover:text-[#F3E1B9] whitespace-nowrap shrink-0"
+            >
+              <Lock className="h-3.5 w-3.5 text-[#DFC48F]" />
+              <span>Bloquear / Sair</span>
+            </button>
           </div>
         </header>
 
@@ -5185,9 +5076,9 @@ function AppContent() {
                 if (isSharedLinkMode || true) {
                   return (
                     <div className="mx-auto max-w-2xl py-16">
-                      <div className="glow-card rounded-2xl border border-white/[0.08] bg-[#101217]/75 p-8 text-center backdrop-blur-md">
+                      <div className="glow-card rounded-2xl border border-white/[0.08] bg-[#0B0E14]/80 p-8 text-center backdrop-blur-md">
                         <div className="mx-auto mb-4 flex justify-center">
-                          <CeaSymbolBadge bgColor={monthlyTheme.accentHex} sizeClass="h-12 w-12" />
+                          <CeaSymbolBadge bgColor="#121620" sizeClass="h-12 w-12" />
                         </div>
                         <h2 className="text-lg font-bold text-white">
                           Estoque Geral aguardando arquivos
@@ -5199,8 +5090,7 @@ function AppContent() {
                           <button
                             type="button"
                             onClick={() => void handleLoadGeneralStockDemo()}
-                            className="inline-flex items-center gap-2 rounded-xl px-5 py-2.5 font-mono text-xs font-semibold text-white transition hover:opacity-90 shadow-lg"
-                            style={{ backgroundColor: monthlyTheme.accentHex }}
+                            className="inline-flex items-center gap-2 rounded-full border border-white/35 bg-gradient-to-r from-[#E3B868] via-[#E5D3A8] to-[#98E2EC] px-5 py-2.5 font-mono text-xs font-semibold text-[#11151C] shadow-[0_0_20px_rgba(227,184,104,0.22),0_0_24px_rgba(125,224,238,0.18)] transition hover:brightness-105"
                           >
                             <Sparkles className="h-4 w-4" />
                             CARREGAR DADOS DE DEMONSTRAÇÃO
@@ -5208,9 +5098,9 @@ function AppContent() {
                           <button
                             type="button"
                             onClick={() => void refreshSharedFromServer()}
-                            className="inline-flex items-center gap-2 rounded-full border border-white/15 px-5 py-2 font-mono text-xs font-semibold text-slate-200 transition hover:bg-white/10"
+                            className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#0D1118] px-5 py-2 font-mono text-xs font-semibold text-slate-200 transition hover:border-[#DFC48F]/45 hover:bg-white/[0.07]"
                           >
-                            <RefreshCw className="h-3.5 w-3.5" />
+                            <RefreshCw className="h-3.5 w-3.5 text-[#8BE2EE]" />
                             Atualizar painel
                           </button>
                         </div>
@@ -5234,7 +5124,7 @@ function AppContent() {
 
               return (
                 <div className="mx-auto max-w-[1360px] space-y-6">
-                  {/* Shared Seasonal Operation Header Banner */}
+                  {/* Shared Executive Operation Header Banner */}
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <SeasonalBrandLockup variant="header" theme={monthlyTheme} />
 
@@ -5242,11 +5132,7 @@ function AppContent() {
                       <span
                         className={`inline-flex items-center gap-1.5 rounded-full border px-4 py-1.5 font-mono text-[11px] font-semibold tracking-wider backdrop-blur-md ${monthlyTheme.pillBorderClass} ${monthlyTheme.pillBgClass} ${monthlyTheme.pillTextClass}`}
                       >
-                        {monthlyTheme.seasonalIcon === 'christmas' ? (
-                          <Snowflake className="h-3 w-3" />
-                        ) : (
-                          <Sparkles className="h-3 w-3" />
-                        )}
+                        <Sparkles className="h-3 w-3 text-[#8BE2EE]" />
                         {monthlyTheme.monthLabel}
                       </span>
                       <span
@@ -5258,8 +5144,8 @@ function AppContent() {
                   </div>
 
                   {!isSharedLinkMode && isSyncingGeneralCloud && (
-                    <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 px-4 py-2 font-mono text-[11px] text-blue-200 backdrop-blur-md">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                    <div className="flex items-center gap-2.5 rounded-xl border border-[#DFC48F]/25 bg-[#DFC48F]/[0.08] px-4 py-2 font-mono text-[11px] text-[#F3E1B9] backdrop-blur-md">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#8BE2EE]" />
                       <span>Atualizando Estoque Geral no link compartilhado automaticamente...</span>
                     </div>
                   )}
@@ -5279,8 +5165,8 @@ function AppContent() {
                   )}
 
                   {loadingStatus && (
-                    <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/30 bg-blue-500/10 px-4 py-2.5 font-mono text-xs text-blue-200 backdrop-blur-md">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+                    <div className="flex items-center gap-2.5 rounded-xl border border-[#56D0E8]/30 bg-[#56D0E8]/10 px-4 py-2.5 font-mono text-xs text-[#C7F2F9] backdrop-blur-md">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#8BE2EE]" />
                       <span>{loadingStatus}</span>
                     </div>
                   )}
@@ -5396,11 +5282,7 @@ function AppContent() {
                       <span
                         className={`inline-flex items-center gap-1.5 rounded-full border px-4 py-1.5 font-mono text-[11px] font-semibold tracking-wider backdrop-blur-md ${monthlyTheme.pillBorderClass} ${monthlyTheme.pillBgClass} ${monthlyTheme.pillTextClass}`}
                       >
-                        {monthlyTheme.seasonalIcon === 'christmas' ? (
-                          <Snowflake className="h-3 w-3" />
-                        ) : (
-                          <Sparkles className="h-3 w-3" />
-                        )}
+                        <Sparkles className="h-3 w-3 text-[#8BE2EE]" />
                         {monthlyTheme.monthLabel}
                       </span>
                       <span
@@ -5676,11 +5558,7 @@ function AppContent() {
                       <span
                         className={`inline-flex items-center gap-1.5 rounded-full border px-4 py-1.5 font-mono text-[11px] font-semibold tracking-wider backdrop-blur-md ${monthlyTheme.pillBorderClass} ${monthlyTheme.pillBgClass} ${monthlyTheme.pillTextClass}`}
                       >
-                        {monthlyTheme.seasonalIcon === 'christmas' ? (
-                          <Snowflake className="h-3 w-3" />
-                        ) : (
-                          <Sparkles className="h-3 w-3" />
-                        )}
+                        <Sparkles className="h-3 w-3 text-[#8BE2EE]" />
                         {monthlyTheme.monthLabel}
                       </span>
                       <span
@@ -5990,11 +5868,7 @@ function AppContent() {
                     <span
                       className={`inline-flex items-center gap-1.5 rounded-full border px-4 py-1.5 font-mono text-[11px] font-semibold tracking-wider backdrop-blur-md ${monthlyTheme.pillBorderClass} ${monthlyTheme.pillBgClass} ${monthlyTheme.pillTextClass}`}
                     >
-                      {monthlyTheme.seasonalIcon === 'christmas' ? (
-                        <Snowflake className="h-3 w-3" />
-                      ) : (
-                        <Sparkles className="h-3 w-3" />
-                      )}
+                      <Sparkles className="h-3 w-3 text-[#8BE2EE]" />
                       {monthlyTheme.monthLabel}
                     </span>
                     <span

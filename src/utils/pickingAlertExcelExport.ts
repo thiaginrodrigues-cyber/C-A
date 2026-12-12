@@ -6,6 +6,8 @@ export interface PickingAlertExportDetailRow {
   data: string;
   plt: string;
   ilpn: string;
+  commodities?: string;
+  departamento?: string;
   origemC1?: string;
   dataC1?: string;
   quantidade: number;
@@ -48,6 +50,8 @@ interface ConsolidatedRow {
   datas: Set<string>;
   plt: string;
   origensC1: Set<string>;
+  commodities: Set<string>;
+  departamentos: Set<string>;
   ilpns: Set<string>;
   extraIlpnCount: number;
   quantidade: number;
@@ -168,6 +172,8 @@ function buildConsolidatedRows(
         datas: new Set<string>(),
         plt: cleanPlt,
         origensC1: new Set<string>(),
+        commodities: new Set<string>(),
+        departamentos: new Set<string>(),
         ilpns: new Set<string>(),
         extraIlpnCount: 0,
         quantidade: 0,
@@ -181,6 +187,18 @@ function buildConsolidatedRows(
 
     if (includeC1Kardex && isRealC1Origin(row.origemC1)) {
       bucket.origensC1.add(originFormatted);
+    }
+
+    if (row.commodities) {
+      row.commodities.split('\n').forEach((token) => {
+        if (isRealCode(token)) bucket.commodities.add(token.trim());
+      });
+    }
+
+    if (row.departamento) {
+      row.departamento.split('\n').forEach((token) => {
+        if (isRealCode(token)) bucket.departamentos.add(token.trim());
+      });
     }
 
     if (isRealCode(row.ilpn)) {
@@ -412,12 +430,24 @@ export async function exportPickingAlertToExcel(
   });
 
   const compactHeaders = includeC1Kardex
-    ? ['Local', 'Data', 'PLT', 'Origem C1-', 'Qtd ILPNs', 'ILPNs', 'Quantidade']
-    : ['Local', 'Data', 'PLT', 'Qtd ILPNs', 'ILPNs', 'Quantidade'];
+    ? [
+        'Local',
+        'Data',
+        'PLT',
+        'Origem C1-',
+        'Commodities',
+        'Departamento',
+        'Qtd ILPNs',
+        'ILPNs',
+        'Quantidade',
+      ]
+    : ['Local', 'Data', 'PLT', 'Commodities', 'Departamento', 'Qtd ILPNs', 'ILPNs', 'Quantidade'];
 
   const compactColCount = compactHeaders.length;
-  const compactQtdIlpnColIdx = includeC1Kardex ? 5 : 4;
-  const compactIlpnListColIdx = includeC1Kardex ? 6 : 5;
+  const compactCommodityColIdx = includeC1Kardex ? 5 : 4;
+  const compactDepartmentColIdx = includeC1Kardex ? 6 : 5;
+  const compactQtdIlpnColIdx = includeC1Kardex ? 7 : 6;
+  const compactIlpnListColIdx = includeC1Kardex ? 8 : 7;
   const compactQtyColIdx = compactColCount;
 
   const compactSubtitle = `${subtitleBase}  |  ${consolidated.length.toLocaleString('pt-BR')} linhas consolidadas (de ${detailRows.length.toLocaleString('pt-BR')} registros)`;
@@ -436,6 +466,16 @@ export async function exportPickingAlertToExcel(
       ? consolidated.map((item) => {
           const dataLines = Array.from(item.datas);
           const dataLabel = dataLines.length > 0 ? dataLines.join('\n') : '—';
+          const commoditiesList = Array.from(item.commodities).sort((a, b) =>
+            a.localeCompare(b, 'pt-BR', { numeric: true })
+          );
+          const departmentsList = Array.from(item.departamentos).sort((a, b) =>
+            a.localeCompare(b, 'pt-BR', { numeric: true })
+          );
+          const commoditiesDisplay =
+            commoditiesList.length > 0 ? joinWithExcelSafeCap(commoditiesList, '\n') : '—';
+          const departmentsDisplay =
+            departmentsList.length > 0 ? joinWithExcelSafeCap(departmentsList, '\n') : '—';
           const ilpnList = Array.from(item.ilpns);
           const ilpnCount = ilpnList.length + item.extraIlpnCount;
           const ilpnDisplay =
@@ -456,6 +496,8 @@ export async function exportPickingAlertToExcel(
               1,
               dataLines.length,
               originsList.length || 1,
+              commoditiesList.length || 1,
+              departmentsList.length || 1,
               ilpnList.length || 1
             );
             compactRowLineCounts.push(maxLines);
@@ -465,21 +507,40 @@ export async function exportPickingAlertToExcel(
               dataLabel,
               item.plt,
               originDisplay,
+              commoditiesDisplay,
+              departmentsDisplay,
               ilpnCount,
               ilpnDisplay,
               item.quantidade,
             ];
           }
 
-          compactRowLineCounts.push(Math.max(1, dataLines.length, ilpnList.length || 1));
-          return [item.local, dataLabel, item.plt, ilpnCount, ilpnDisplay, item.quantidade];
+          compactRowLineCounts.push(
+            Math.max(
+              1,
+              dataLines.length,
+              commoditiesList.length || 1,
+              departmentsList.length || 1,
+              ilpnList.length || 1
+            )
+          );
+          return [
+            item.local,
+            dataLabel,
+            item.plt,
+            commoditiesDisplay,
+            departmentsDisplay,
+            ilpnCount,
+            ilpnDisplay,
+            item.quantidade,
+          ];
         })
       : (() => {
           compactRowLineCounts.push(1);
           return [
             includeC1Kardex
-              ? ['Nenhum registro', '—', '—', '—', 0, '—', 0]
-              : ['Nenhum registro', '—', '—', 0, '—', 0],
+              ? ['Nenhum registro', '—', '—', '—', '—', '—', 0, '—', 0]
+              : ['Nenhum registro', '—', '—', '—', '—', 0, '—', 0],
           ];
         })();
 
@@ -555,6 +616,14 @@ export async function exportPickingAlertToExcel(
         cell.font = hasOrigin
           ? { name: 'Consolas', size: 9.5, bold: true, color: { argb: 'FF047857' } }
           : { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } };
+      } else if (c === compactCommodityColIdx || c === compactDepartmentColIdx) {
+        // Commodities (Col. G) / Departamento (Col. K)
+        const txt = String(cell.value ?? '');
+        cell.alignment = { vertical: 'top', horizontal: 'left', wrapText: true };
+        cell.font =
+          txt === '—'
+            ? { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } }
+            : { name: 'Calibri', size: 9.5, color: { argb: 'FF1E293B' } };
       } else if (c === compactQtdIlpnColIdx) {
         // Qtd ILPNs
         cell.numFmt = '#,##0';
@@ -588,14 +657,14 @@ export async function exportPickingAlertToExcel(
     ? computeColumnWidths(
         compactHeaders,
         compactTableRows,
-        [15, 13, 15, 28, 12, 26, 14],
-        [22, 16, 20, 34, 15, 30, 18]
+        [15, 13, 15, 28, 18, 18, 12, 26, 14],
+        [22, 16, 20, 34, 28, 28, 15, 30, 18]
       )
     : computeColumnWidths(
         compactHeaders,
         compactTableRows,
-        [15, 13, 15, 12, 26, 14],
-        [22, 16, 20, 15, 30, 18]
+        [15, 13, 15, 18, 18, 12, 26, 14],
+        [22, 16, 20, 28, 28, 15, 30, 18]
       );
   compactWidths.forEach((w, idx) => {
     wsCompact.getColumn(idx + 1).width = w;
@@ -864,10 +933,12 @@ export async function exportPickingAlertToExcel(
   });
 
   const detailHeaders = includeC1Kardex
-    ? ['Local', 'Data', 'PLT', 'ILPN', 'Origem C1-', 'Quantidade']
-    : ['Local', 'Data', 'PLT', 'ILPN', 'Quantidade'];
+    ? ['Local', 'Data', 'PLT', 'ILPN', 'Origem C1-', 'Commodities', 'Departamento', 'Quantidade']
+    : ['Local', 'Data', 'PLT', 'ILPN', 'Commodities', 'Departamento', 'Quantidade'];
 
   const detailColCount = detailHeaders.length;
+  const detailCommodityColIdx = includeC1Kardex ? 6 : 5;
+  const detailDepartmentColIdx = includeC1Kardex ? 7 : 6;
   const qtyColIdx = detailColCount;
 
   applyBanner(
@@ -878,25 +949,44 @@ export async function exportPickingAlertToExcel(
     theme
   );
 
+  const detailRowLineCounts: number[] = [];
   const tableRows: (string | number)[][] =
     detailRows.length > 0
-      ? detailRows.map((row) =>
-          includeC1Kardex
+      ? detailRows.map((row) => {
+          const commVal = row.commodities || '—';
+          const deptVal = row.departamento || '—';
+          detailRowLineCounts.push(
+            Math.max(1, commVal.split('\n').length, deptVal.split('\n').length)
+          );
+          return includeC1Kardex
             ? [
                 row.local,
                 row.data,
                 row.plt || '—',
                 row.ilpn || '—',
                 formatOriginWithDate(row.origemC1, row.dataC1),
+                commVal,
+                deptVal,
                 row.quantidade,
               ]
-            : [row.local, row.data, row.plt || '—', row.ilpn || '—', row.quantidade]
-        )
-      : [
-          includeC1Kardex
-            ? ['Nenhum registro', '—', '—', '—', '—', 0]
-            : ['Nenhum registro', '—', '—', '—', 0],
-        ];
+            : [
+                row.local,
+                row.data,
+                row.plt || '—',
+                row.ilpn || '—',
+                commVal,
+                deptVal,
+                row.quantidade,
+              ];
+        })
+      : (() => {
+          detailRowLineCounts.push(1);
+          return [
+            includeC1Kardex
+              ? ['Nenhum registro', '—', '—', '—', '—', '—', '—', 0]
+              : ['Nenhum registro', '—', '—', '—', '—', '—', 0],
+          ];
+        })();
 
   wsDetail.addTable({
     name: 'Tabela_Base_ILPNs',
@@ -928,9 +1018,11 @@ export async function exportPickingAlertToExcel(
   const firstDataRow = 5;
   const lastDataRow = firstDataRow + tableRows.length - 1;
   for (let r = firstDataRow; r <= lastDataRow; r++) {
+    const dataIdx = r - firstDataRow;
     const row = wsDetail.getRow(r);
-    row.height = 20;
-    const isEvenStripe = (r - firstDataRow) % 2 === 1;
+    const lineCount = detailRowLineCounts[dataIdx] ?? 1;
+    row.height = Math.min(120, Math.max(20, lineCount * 14.5 + 5));
+    const isEvenStripe = dataIdx % 2 === 1;
 
     for (let c = 1; c <= detailColCount; c++) {
       const cell = row.getCell(c);
@@ -961,6 +1053,13 @@ export async function exportPickingAlertToExcel(
         cell.font = hasOrigin
           ? { name: 'Consolas', size: 9.5, bold: true, color: { argb: 'FF047857' } }
           : { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } };
+      } else if (c === detailCommodityColIdx || c === detailDepartmentColIdx) {
+        const txt = String(cell.value ?? '');
+        cell.alignment = { vertical: 'top', horizontal: 'left', wrapText: true };
+        cell.font =
+          txt === '—'
+            ? { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } }
+            : { name: 'Calibri', size: 9.5, color: { argb: 'FF1E293B' } };
       } else if (c === qtyColIdx) {
         cell.numFmt = '#,##0';
         cell.alignment = { vertical: 'middle', horizontal: 'right' };
@@ -975,14 +1074,14 @@ export async function exportPickingAlertToExcel(
     ? computeColumnWidths(
         detailHeaders,
         tableRows,
-        [15, 13, 15, 26, 28, 14],
-        [22, 15, 20, 32, 34, 18]
+        [15, 13, 15, 26, 28, 18, 18, 14],
+        [22, 15, 20, 32, 34, 28, 28, 18]
       )
     : computeColumnWidths(
         detailHeaders,
         tableRows,
-        [15, 13, 15, 26, 14],
-        [22, 15, 20, 32, 18]
+        [15, 13, 15, 26, 18, 18, 14],
+        [22, 15, 20, 32, 28, 28, 18]
       );
   detailWidths.forEach((w, idx) => {
     wsDetail.getColumn(idx + 1).width = w;

@@ -253,7 +253,7 @@ export const SorterHistoryView: React.FC<SorterHistoryViewProps> = ({
               <button
                 type="button"
                 onClick={onRequestUpload}
-                className="inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-semibold text-[#11151C] transition-opacity hover:opacity-90 whitespace-nowrap shrink-0"
                 style={{ backgroundColor: accentHex }}
               >
                 <Upload className="h-3.5 w-3.5" />

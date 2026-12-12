@@ -291,7 +291,7 @@ export const StackedTrendChart: React.FC<StackedTrendChartProps> = ({
                           }}
                           className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 font-mono text-[11px] transition-colors ${
                             active
-                              ? 'font-semibold text-white'
+                              ? 'font-semibold text-[#11151C]'
                               : 'text-slate-200 hover:bg-white/[0.06]'
                           }`}
                           style={active ? { backgroundColor: accentHex } : undefined}

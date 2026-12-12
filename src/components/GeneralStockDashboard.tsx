@@ -20,6 +20,7 @@ import {
   type GeneralStockMappingConfig,
 } from '../types/warehouse';
 import { exportRowsToXlsx, formatPtBrNumber } from '../utils/excelParser';
+import { exportGeneralStockPositionToExcel } from '../utils/generalStockPositionExcelExport';
 import { exportGeneralStockMappingToExcel } from '../utils/tabExcelExport';
 import {
   extractGeneralStockReportAnalytics,
@@ -96,6 +97,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
   const [modalTierKey, setModalTierKey] = useState<ActiveTimeAlertTier | null>(null);
   const [tierModalSearch, setTierModalSearch] = useState('');
   const [tierModalPhaseFilter, setTierModalPhaseFilter] = useState<GeneralStockCategory | 'ALL'>('ALL');
+  const [isExportingPositionExcel, setIsExportingPositionExcel] = useState(false);
 
   const openTierModal = (tierKey: ActiveTimeAlertTier) => {
     setTierModalSearch('');
@@ -434,18 +436,61 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
     exportRowsToXlsx(`estoque_geral_${reportIso}.xlsx`, 'Estoque Geral', rows);
   };
 
+  const handleExportAuditPositionExcel = async () => {
+    if (!auditCategory || !effectiveReport || isExportingPositionExcel) return;
+    setIsExportingPositionExcel(true);
+    try {
+      const filterParts: string[] = [];
+      if (selectedTier !== 'ALL') {
+        filterParts.push(`Prazo: ${TIME_ALERT_TIER_META[selectedTier].title}`);
+      }
+      if (selectedDateKeys.length > 0) {
+        filterParts.push(
+          selectedDateKeys.length === 1
+            ? `Data: ${formatIsoDatePtBr(selectedDateKeys[0])}`
+            : `Datas: ${selectedDateKeys.length} selecionadas`
+        );
+      }
+      if (positionSearch.trim()) {
+        filterParts.push(`Busca: "${positionSearch.trim()}"`);
+      }
+
+      await exportGeneralStockPositionToExcel({
+        category: auditCategory,
+        report: effectiveReport,
+        mapping,
+        viewMode,
+        reportDateLabel: formatIsoDatePtBr(reportIso),
+        headers: analytics?.headers || {
+          pos: 'Posição (Col. C)',
+          colL: 'Coluna L',
+          colM: 'Coluna M',
+          colN: 'Diferença (L − M)',
+        },
+        activeFilterLabel:
+          filterParts.length > 0 ? filterParts.join(' · ') : 'Filtro: Todos os registros',
+        selectedDateKeys,
+        selectedTier,
+      });
+    } catch (err) {
+      console.error('Erro ao exportar relatório de posição para Excel:', err);
+    } finally {
+      setIsExportingPositionExcel(false);
+    }
+  };
+
   return (
     <div className="space-y-8">
       {/* Floating Open Command Bar (No enclosing box) */}
       <div className="relative z-30 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="inline-flex rounded-full border border-white/15 bg-white/[0.04] p-1 font-mono text-[11px]">
+          <div className="inline-flex rounded-full border border-white/15 bg-[#0B0E14]/80 p-1 font-mono text-[11px]">
             <button
               type="button"
               onClick={() => setViewMode('macro')}
-              className={`rounded-full px-4 py-1.5 transition-colors ${
+              className={`rounded-full px-4 py-1.5 transition-all ${
                 viewMode === 'macro'
-                  ? 'bg-blue-600 font-semibold text-white shadow'
+                  ? 'bg-gradient-to-r from-[#E3B868] via-[#E5D3A8] to-[#98E2EC] font-semibold text-[#11151C] shadow-[0_0_16px_rgba(227,184,104,0.22)]'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
@@ -454,9 +499,9 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
             <button
               type="button"
               onClick={() => setViewMode('detailed')}
-              className={`rounded-full px-4 py-1.5 transition-colors ${
+              className={`rounded-full px-4 py-1.5 transition-all ${
                 viewMode === 'detailed'
-                  ? 'bg-blue-600 font-semibold text-white shadow'
+                  ? 'bg-gradient-to-r from-[#E3B868] via-[#E5D3A8] to-[#98E2EC] font-semibold text-[#11151C] shadow-[0_0_16px_rgba(227,184,104,0.22)]'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
@@ -1039,25 +1084,81 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-4 border-b border-white/10 px-6 py-4">
-              <div>
+              <div className="min-w-0">
                 <p className="text-xs text-slate-400">Detalhamento por posição</p>
                 <h3 className="mt-0.5 flex items-center gap-2 font-mono text-lg font-semibold text-white">
                   <span
-                    className="inline-block h-2.5 w-2.5 rounded-full"
+                    className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
                     style={{ backgroundColor: auditCategory.color }}
                   />
-                  {auditCategory.category}
+                  <span className="truncate">{auditCategory.category}</span>
                 </h3>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setAuditCategoryKey(null)}
-                className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 text-slate-400 hover:bg-white/10 hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleExportAuditPositionExcel}
+                  disabled={
+                    isExportingPositionExcel ||
+                    ((auditCategory.variations?.length ?? 0) === 0 &&
+                      (auditCategory.rows?.length ?? 0) === 0)
+                  }
+                  title="Exportar relatório completo desta posição em Excel (ordenado por quantidade do menor para o maior)"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#DFC48F]/35 bg-[#DFC48F]/12 px-3.5 font-mono text-[11px] font-semibold tracking-wider text-[#F3E1B9] transition-colors hover:border-[#DFC48F]/60 hover:bg-[#DFC48F]/20 hover:text-white disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>{isExportingPositionExcel ? 'Gerando Excel...' : 'Exportar Excel'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAuditCategoryKey(null)}
+                  aria-label="Fechar detalhamento"
+                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 text-slate-400 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
+
+            {(() => {
+              const hasRawSheetRows = Boolean(
+                effectiveReport.workbook?.sheets?.[effectiveReport.selectedSheetIndex ?? 0]?.rows
+                  ?.length
+              );
+              const firstPackedLine = effectiveReport.pltIlpnPacked
+                ? effectiveReport.pltIlpnPacked.slice(
+                    0,
+                    effectiveReport.pltIlpnPacked.indexOf('\n') >= 0
+                      ? effectiveReport.pltIlpnPacked.indexOf('\n')
+                      : undefined
+                  )
+                : '';
+              const hasFullPackedIndex = firstPackedLine.split('\t').length >= 10;
+              if (hasRawSheetRows || hasFullPackedIndex) return null;
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DFC48F]/20 bg-[#DFC48F]/[0.07] px-6 py-2.5 text-[11.5px] text-[#F3E1B9]">
+                  <span>
+                    Arquivo importado antes da ativação completa de{' '}
+                    <strong>PLT (P), ILPN (E), Commodities (G) e Departamento (K)</strong>. Reanexe
+                    o relatório para incluí-los no Excel.
+                  </span>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuditCategoryKey(null);
+                        onRequestUploadReport();
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[#DFC48F]/40 bg-[#DFC48F]/15 px-2.5 py-1 font-mono text-[10.5px] font-semibold text-white transition-colors hover:bg-[#DFC48F]/25 whitespace-nowrap shrink-0"
+                    >
+                      <Upload className="h-3 w-3" />
+                      Reanexar Relatório
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="flex-1 space-y-6 overflow-auto p-6">
               <div>

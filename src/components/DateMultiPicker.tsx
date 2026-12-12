@@ -483,7 +483,7 @@ export const DateMultiPicker: React.FC<DateMultiPickerProps> = ({
                           !cell.available
                             ? 'cursor-not-allowed text-slate-700/80'
                             : isSelected
-                              ? 'font-semibold text-white'
+                              ? 'font-semibold text-[#11151C]'
                               : 'text-slate-200 hover:bg-white/[0.08]'
                         }`}
                         style={isSelected ? { backgroundColor: accentHex } : undefined}
@@ -515,7 +515,7 @@ export const DateMultiPicker: React.FC<DateMultiPickerProps> = ({
                       type="button"
                       onClick={() => toggleDateKey(d.key)}
                       className={`rounded px-1.5 py-0.5 font-mono text-[9.5px] ${
-                        isSelected ? 'text-white font-semibold' : 'bg-white/[0.05] text-slate-300'
+                        isSelected ? 'text-[#11151C] font-semibold' : 'bg-white/[0.05] text-slate-300'
                       }`}
                       style={isSelected ? { backgroundColor: accentHex } : undefined}
                     >

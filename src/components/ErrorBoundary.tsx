@@ -28,8 +28,8 @@ export class ErrorBoundary extends React.Component<
   override render() {
     if (this.state.hasError) {
       return (
-        <div className="flex min-h-screen items-center justify-center bg-[#090B10] px-6 text-slate-100">
-          <div className="max-w-md rounded-2xl border border-red-500/30 bg-[#101217] p-6 text-center shadow-2xl">
+        <div className="flex min-h-screen items-center justify-center bg-[#050709] px-6 text-slate-100">
+          <div className="max-w-md rounded-2xl border border-red-500/30 bg-[#0B0E14] p-6 text-center shadow-2xl">
             <h2 className="text-base font-semibold text-white">
               Não foi possível carregar o painel
             </h2>
@@ -39,7 +39,7 @@ export class ErrorBoundary extends React.Component<
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="mt-5 rounded-full bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+              className="mt-5 rounded-full border border-white/35 bg-gradient-to-r from-[#E3B868] via-[#E5D3A8] to-[#98E2EC] px-5 py-2 text-xs font-semibold text-[#11151C] hover:brightness-105"
             >
               Recarregar página
             </button>

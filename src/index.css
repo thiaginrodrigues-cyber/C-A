@@ -4,53 +4,19 @@
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-serif: "Lora", Georgia, serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --font-festive: "Mountains of Christmas", "Lora", Georgia, serif;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
+    background-color: #050709;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 }
 
-.font-festive {
-  font-family: var(--font-festive);
-}
-
 .tabular-nums {
   font-variant-numeric: tabular-nums;
-}
-
-@keyframes snowfall-drift {
-  0% {
-    transform: translate3d(0, -8vh, 0);
-  }
-  50% {
-    transform: translate3d(var(--snow-sway, 14px), 50vh, 0);
-  }
-  100% {
-    transform: translate3d(var(--snow-drift, -8px), 108vh, 0);
-  }
-}
-
-.snow-flake {
-  position: absolute;
-  top: -16px;
-  border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.85);
-  will-change: transform;
-  animation-name: snowfall-drift;
-  animation-timing-function: linear;
-  animation-iteration-count: infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .snow-flake {
-    animation: none;
-    display: none;
-  }
 }
 
 @layer components {
@@ -66,10 +32,10 @@
     padding: 1px;
     background: linear-gradient(
       135deg,
-      var(--beam-color-1, rgba(59, 130, 246, 0.45)) 0%,
+      var(--beam-color-1, rgba(223, 196, 143, 0.5)) 0%,
       transparent 34%,
       transparent 66%,
-      var(--beam-color-2, rgba(34, 211, 238, 0.45)) 100%
+      var(--beam-color-2, rgba(86, 208, 232, 0.46)) 100%
     );
     -webkit-mask:
       linear-gradient(#fff 0 0) content-box,
@@ -89,4 +55,164 @@
   }
 }
 
+@keyframes joel-intro-halo {
+  0% {
+    opacity: 0;
+    transform: scale(0.62);
+  }
+  100% {
+    opacity: 0.78;
+    transform: scale(1);
+  }
+}
 
+@keyframes joel-intro-horizon {
+  0% {
+    opacity: 0;
+    transform: scaleX(0);
+  }
+  45% {
+    opacity: 0.75;
+    transform: scaleX(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scaleX(1.18);
+  }
+}
+
+@keyframes joel-intro-logo {
+  0% {
+    opacity: 0;
+    transform: scale(0.46);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes joel-subtle-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    filter: drop-shadow(0 18px 28px rgba(0, 0, 0, 0.72))
+      drop-shadow(0 0 20px rgba(86, 208, 232, 0.16))
+      drop-shadow(0 0 14px rgba(224, 185, 110, 0.12));
+  }
+  50% {
+    transform: scale(1.018);
+    filter: drop-shadow(0 20px 30px rgba(0, 0, 0, 0.76))
+      drop-shadow(0 0 26px rgba(86, 208, 232, 0.25))
+      drop-shadow(0 0 20px rgba(224, 185, 110, 0.2));
+  }
+}
+
+@keyframes joel-aura-pulse {
+  0%,
+  100% {
+    opacity: 0.78;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.035);
+  }
+}
+
+@keyframes joel-intro-rise {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes joel-intro-fade {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.joel-intro-halo {
+  opacity: 0;
+  animation: joel-intro-halo 1.2s cubic-bezier(0.16, 1, 0.3, 1) 0.05s forwards;
+}
+
+.joel-intro-horizon {
+  opacity: 0;
+  transform-origin: center;
+  animation: joel-intro-horizon 1.05s cubic-bezier(0.16, 1, 0.3, 1) 0.05s forwards;
+}
+
+.joel-intro-logo {
+  opacity: 0;
+  transform-origin: center;
+  will-change: transform, opacity;
+  animation: joel-intro-logo 1.15s cubic-bezier(0.16, 1, 0.3, 1) 0.18s forwards;
+}
+
+.joel-logo-pulse {
+  transform-origin: center;
+  will-change: transform, filter;
+  filter: drop-shadow(0 18px 28px rgba(0, 0, 0, 0.72))
+    drop-shadow(0 0 20px rgba(86, 208, 232, 0.16))
+    drop-shadow(0 0 14px rgba(224, 185, 110, 0.12));
+  animation: joel-subtle-pulse 5.8s ease-in-out 1.45s infinite;
+}
+
+.joel-aura-pulse {
+  transform-origin: center;
+  animation: joel-aura-pulse 5.8s ease-in-out 1.45s infinite;
+}
+
+.joel-intro-sign {
+  opacity: 0;
+  animation: joel-intro-fade 0.65s ease-out 0.95s forwards;
+}
+
+.joel-intro-title {
+  opacity: 0;
+  animation: joel-intro-rise 0.7s cubic-bezier(0.16, 1, 0.3, 1) 1.0s forwards;
+}
+
+.joel-intro-field {
+  opacity: 0;
+  animation: joel-intro-rise 0.7s cubic-bezier(0.16, 1, 0.3, 1) 1.18s forwards;
+}
+
+.joel-intro-cta {
+  opacity: 0;
+  animation: joel-intro-rise 0.65s cubic-bezier(0.16, 1, 0.3, 1) 1.34s forwards;
+}
+
+.joel-intro-footer {
+  opacity: 0;
+  animation: joel-intro-fade 0.7s ease-out 1.5s forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .joel-intro-halo,
+  .joel-intro-logo,
+  .joel-logo-pulse,
+  .joel-aura-pulse,
+  .joel-intro-sign,
+  .joel-intro-title,
+  .joel-intro-field,
+  .joel-intro-cta,
+  .joel-intro-footer {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+
+  .joel-intro-horizon {
+    display: none;
+  }
+}

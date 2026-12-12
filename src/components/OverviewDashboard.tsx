@@ -765,6 +765,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       pltIlpns: Record<string, Record<string, number>>;
       ilpns: Record<string, { qty: number; plt?: string }>;
       ilpnCount: number;
+      commodities: string[];
+      departments: string[];
+      pltMeta: Record<string, { commodities: string[]; departments: string[] }>;
+      ilpnMeta: Record<string, { commodities: string[]; departments: string[] }>;
       color: string;
       sharePct: number;
     }
@@ -805,6 +809,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             plts: Record<string, number>;
             pltIlpns: Record<string, Record<string, number>>;
             ilpns: Record<string, { qty: number; plt?: string }>;
+            commodities: Set<string>;
+            departments: Set<string>;
+            pltMeta: Record<string, { commodities: Set<string>; departments: Set<string> }>;
+            ilpnMeta: Record<string, { commodities: Set<string>; departments: Set<string> }>;
           }
         >;
       }
@@ -858,6 +866,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           plts: {},
           pltIlpns: {},
           ilpns: {},
+          commodities: new Set<string>(),
+          departments: new Set<string>(),
+          pltMeta: {},
+          ilpnMeta: {},
         };
         b.dateLocMap.set(dlKey, dlExisting);
       }
@@ -869,6 +881,33 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
       const cleanPlt = isValidCodeString(rec.plt) ? rec.plt.trim() : undefined;
       const cleanIlpn = isValidCodeString(rec.ilpn) ? rec.ilpn.trim() : undefined;
+      const cleanCommodity = isValidCodeString(rec.commodity) ? rec.commodity.trim() : undefined;
+      const cleanDepartment = isValidCodeString(rec.department) ? rec.department.trim() : undefined;
+
+      if (cleanCommodity) dlExisting.commodities.add(cleanCommodity);
+      if (cleanDepartment) dlExisting.departments.add(cleanDepartment);
+
+      if (cleanPlt && (cleanCommodity || cleanDepartment)) {
+        if (!dlExisting.pltMeta[cleanPlt]) {
+          dlExisting.pltMeta[cleanPlt] = {
+            commodities: new Set<string>(),
+            departments: new Set<string>(),
+          };
+        }
+        if (cleanCommodity) dlExisting.pltMeta[cleanPlt]!.commodities.add(cleanCommodity);
+        if (cleanDepartment) dlExisting.pltMeta[cleanPlt]!.departments.add(cleanDepartment);
+      }
+
+      if (cleanIlpn && (cleanCommodity || cleanDepartment)) {
+        if (!dlExisting.ilpnMeta[cleanIlpn]) {
+          dlExisting.ilpnMeta[cleanIlpn] = {
+            commodities: new Set<string>(),
+            departments: new Set<string>(),
+          };
+        }
+        if (cleanCommodity) dlExisting.ilpnMeta[cleanIlpn]!.commodities.add(cleanCommodity);
+        if (cleanDepartment) dlExisting.ilpnMeta[cleanIlpn]!.departments.add(cleanDepartment);
+      }
 
       if (rec.plts && typeof rec.plts === 'object') {
         for (const [codigoPLT, qtdPlt] of Object.entries(rec.plts)) {
@@ -961,6 +1000,25 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             sortedIlpns[ilpnCode] = info;
           }
 
+          const sortAlpha = (s: Set<string>) =>
+            Array.from(s).sort((x, y) => x.localeCompare(y, 'pt-BR', { numeric: true }));
+
+          const serializedPltMeta: Record<string, { commodities: string[]; departments: string[] }> = {};
+          for (const [k, m] of Object.entries(dl.pltMeta)) {
+            serializedPltMeta[k] = {
+              commodities: sortAlpha(m.commodities),
+              departments: sortAlpha(m.departments),
+            };
+          }
+
+          const serializedIlpnMeta: Record<string, { commodities: string[]; departments: string[] }> = {};
+          for (const [k, m] of Object.entries(dl.ilpnMeta)) {
+            serializedIlpnMeta[k] = {
+              commodities: sortAlpha(m.commodities),
+              departments: sortAlpha(m.departments),
+            };
+          }
+
           return {
             rowNumber: dl.rowNumber,
             rawPosition: dl.rawPosition,
@@ -976,6 +1034,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             pltIlpns: sortedPltIlpns,
             ilpns: sortedIlpns,
             ilpnCount: sortedIlpnsEntries.length,
+            commodities: sortAlpha(dl.commodities),
+            departments: sortAlpha(dl.departments),
+            pltMeta: serializedPltMeta,
+            ilpnMeta: serializedIlpnMeta,
             color: groupColorMap.get(dl.normalizedCode) || FAMILY_COLORS[dl.family],
             sharePct: tierPositive > 0 && dl.quantity > 0 ? (dl.quantity / tierPositive) * 100 : 0,
           };
@@ -1855,8 +1917,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                     style={{ '--beam-delay': `${-(idx * 1.1)}s`, '--beam-speed': '7.5s' } as React.CSSProperties}
                     className={`glow-card group cursor-pointer rounded-2xl border px-4 py-3.5 backdrop-blur-md transition-colors ${
                       isHighlighted
-                        ? 'border-blue-500/70 bg-[#151A24]/75'
-                        : 'border-white/[0.08] bg-[#101217]/55 hover:border-white/[0.22]'
+                        ? 'border-[#DFC48F]/60 bg-[#141822]/85'
+                        : 'border-white/[0.08] bg-[#101217]/55 hover:border-[#DFC48F]/30'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-3">
@@ -2409,6 +2471,25 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                             const recIlpnSet = new Set<string>();
                             let emittedQtyForRec = 0;
 
+                            const resolveRowMeta = (pltCode?: string, ilpnCode?: string) => {
+                              const ilpnM = ilpnCode ? rec.ilpnMeta?.[ilpnCode] : undefined;
+                              const pltM = pltCode ? rec.pltMeta?.[pltCode] : undefined;
+                              const commList =
+                                (ilpnM && ilpnM.commodities.length > 0 ? ilpnM.commodities : undefined) ||
+                                (pltM && pltM.commodities.length > 0 ? pltM.commodities : undefined) ||
+                                rec.commodities ||
+                                [];
+                              const deptList =
+                                (ilpnM && ilpnM.departments.length > 0 ? ilpnM.departments : undefined) ||
+                                (pltM && pltM.departments.length > 0 ? pltM.departments : undefined) ||
+                                rec.departments ||
+                                [];
+                              return {
+                                commodities: commList.length > 0 ? commList.join('\n') : '—',
+                                departamento: deptList.length > 0 ? deptList.join('\n') : '—',
+                              };
+                            };
+
                             if (isDirectIlpnMode) {
                               ilpnEntries.forEach(([ilpnCode, info]) => {
                                 const resolved = resolveIlpnKardex(
@@ -2425,12 +2506,15 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                   allPltSet.add(resolved.plt);
                                 }
                                 const originParts = extractOriginParts(resolved.origin);
+                                const rowMeta = resolveRowMeta(resolved.plt, ilpnCode);
                                 detailRows.push({
                                   prazo: meta.title,
                                   local: rec.normalizedCode,
                                   data: rec.dateLabel,
                                   plt: resolved.plt || '—',
                                   ilpn: ilpnCode,
+                                  commodities: rowMeta.commodities,
+                                  departamento: rowMeta.departamento,
                                   origemC1: originParts.origemC1,
                                   dataC1: originParts.dataC1,
                                   quantidade: info.qty,
@@ -2440,12 +2524,15 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
                               const remainder = rec.quantity - emittedQtyForRec;
                               if (remainder > 0.001) {
+                                const rowMeta = resolveRowMeta();
                                 detailRows.push({
                                   prazo: meta.title,
                                   local: rec.normalizedCode,
                                   data: rec.dateLabel,
                                   plt: '—',
                                   ilpn: 'Sem ILPN',
+                                  commodities: rowMeta.commodities,
+                                  departamento: rowMeta.departamento,
                                   origemC1: NO_C1_HISTORY_LABEL,
                                   dataC1: '—',
                                   quantidade: Number(remainder.toFixed(4)),
@@ -2484,12 +2571,15 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                       const originParts = extractOriginParts(
                                         ilpnResolved.origin || pltOrigin
                                       );
+                                      const rowMeta = resolveRowMeta(pltCode, ilpnCode);
                                       detailRows.push({
                                         prazo: meta.title,
                                         local: rec.normalizedCode,
                                         data: rec.dateLabel,
                                         plt: pltCode,
                                         ilpn: ilpnCode,
+                                        commodities: rowMeta.commodities,
+                                        departamento: rowMeta.departamento,
                                         origemC1: originParts.origemC1,
                                         dataC1: originParts.dataC1,
                                         quantidade: ilpnQty,
@@ -2500,12 +2590,15 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                     const pltRemainder = pltQty - sumChildQty;
                                     if (pltRemainder > 0.001) {
                                       const originParts = extractOriginParts(pltOrigin);
+                                      const rowMeta = resolveRowMeta(pltCode);
                                       detailRows.push({
                                         prazo: meta.title,
                                         local: rec.normalizedCode,
                                         data: rec.dateLabel,
                                         plt: pltCode,
                                         ilpn: 'Sem ILPN',
+                                        commodities: rowMeta.commodities,
+                                        departamento: rowMeta.departamento,
                                         origemC1: originParts.origemC1,
                                         dataC1: originParts.dataC1,
                                         quantidade: Number(pltRemainder.toFixed(4)),
@@ -2519,6 +2612,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                       allIlpnSet.add(ilpnCode);
                                     });
                                     const originParts = extractOriginParts(pltOrigin);
+                                    const rowMeta = resolveRowMeta(pltCode);
                                     detailRows.push({
                                       prazo: meta.title,
                                       local: rec.normalizedCode,
@@ -2528,6 +2622,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                         childIlpnEntries.length === 1
                                           ? childIlpnEntries[0][0]
                                           : `${childIlpnEntries.length} ILPNs`,
+                                      commodities: rowMeta.commodities,
+                                      departamento: rowMeta.departamento,
                                       origemC1: originParts.origemC1,
                                       dataC1: originParts.dataC1,
                                       quantidade: pltQty,
@@ -2536,12 +2632,15 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                   }
                                 } else {
                                   const originParts = extractOriginParts(pltOrigin);
+                                  const rowMeta = resolveRowMeta(pltCode);
                                   detailRows.push({
                                     prazo: meta.title,
                                     local: rec.normalizedCode,
                                     data: rec.dateLabel,
                                     plt: pltCode,
                                     ilpn: '—',
+                                    commodities: rowMeta.commodities,
+                                    departamento: rowMeta.departamento,
                                     origemC1: originParts.origemC1,
                                     dataC1: originParts.dataC1,
                                     quantidade: pltQty,
@@ -2569,12 +2668,15 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                     allPltSet.add(resolved.plt);
                                   }
                                   const originParts = extractOriginParts(resolved.origin);
+                                  const rowMeta = resolveRowMeta(resolved.plt, ilpnCode);
                                   detailRows.push({
                                     prazo: meta.title,
                                     local: rec.normalizedCode,
                                     data: rec.dateLabel,
                                     plt: resolved.plt || '—',
                                     ilpn: ilpnCode,
+                                    commodities: rowMeta.commodities,
+                                    departamento: rowMeta.departamento,
                                     origemC1: originParts.origemC1,
                                     dataC1: originParts.dataC1,
                                     quantidade: info.qty,
@@ -2585,12 +2687,15 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
                               const recRemainder = rec.quantity - emittedQtyForRec;
                               if (recRemainder > 0.001) {
+                                const rowMeta = resolveRowMeta();
                                 detailRows.push({
                                   prazo: meta.title,
                                   local: rec.normalizedCode,
                                   data: rec.dateLabel,
                                   plt: '—',
                                   ilpn: 'Sem identificação',
+                                  commodities: rowMeta.commodities,
+                                  departamento: rowMeta.departamento,
                                   origemC1: NO_C1_HISTORY_LABEL,
                                   dataC1: '—',
                                   quantidade: Number(recRemainder.toFixed(4)),
