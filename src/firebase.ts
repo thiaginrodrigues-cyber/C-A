@@ -6,7 +6,9 @@ import {
   initializeAuth,
 } from 'firebase/auth';
 import {
+  disableNetwork,
   doc,
+  enableNetwork,
   getDocFromServer,
   initializeFirestore,
 } from 'firebase/firestore';
@@ -27,9 +29,41 @@ export const googleProvider = new GoogleAuthProvider();
 
 export const FIRESTORE_QUOTA_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId || '-default-'}/data?openUpgradeDialog=true`;
 
-let quotaExceededFlag = false;
+const QUOTA_PT_DAY_STORAGE_KEY = 'transitolog_firestore_quota_pt_day_v1';
+
+function getCurrentPacificDateKey(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function readStoredQuotaFlag(): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false;
+  try {
+    const storedDay = window.localStorage.getItem(QUOTA_PT_DAY_STORAGE_KEY);
+    if (!storedDay) return false;
+    if (storedDay === getCurrentPacificDateKey()) return true;
+    window.localStorage.removeItem(QUOTA_PT_DAY_STORAGE_KEY);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+let quotaExceededFlag = readStoredQuotaFlag();
 let quotaLoggedOnce = false;
 const quotaListeners = new Set<() => void>();
+
+if (quotaExceededFlag) {
+  void disableNetwork(db).catch(() => {});
+}
 
 export function isQuotaExceededError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error ?? '');
@@ -50,6 +84,15 @@ export function isFirestoreQuotaExceeded(): boolean {
 export function markFirestoreQuotaExceeded(): void {
   if (!quotaExceededFlag) {
     quotaExceededFlag = true;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(QUOTA_PT_DAY_STORAGE_KEY, getCurrentPacificDateKey());
+      }
+    } catch {
+      // ignore storage errors
+    }
+    // Immediately halt Firestore SDK background write retries / exponential backoff spam
+    void disableNetwork(db).catch(() => {});
     for (const listener of quotaListeners) {
       try {
         listener();
@@ -62,6 +105,21 @@ export function markFirestoreQuotaExceeded(): void {
 
 export function resetFirestoreQuotaExceeded(): void {
   quotaExceededFlag = false;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(QUOTA_PT_DAY_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+  void enableNetwork(db).catch(() => {});
+  for (const listener of quotaListeners) {
+    try {
+      listener();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function subscribeQuotaExceeded(listener: () => void): () => void {
@@ -133,6 +191,7 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
+  if (quotaExceededFlag) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {

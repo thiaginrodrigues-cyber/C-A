@@ -138,6 +138,39 @@ function isRealCode(val: string | undefined): boolean {
   );
 }
 
+/**
+ * Extrai a RUA a partir do código de Posição.
+ * Exemplos:
+ * - "C1-A-01-1-P1" -> "Rua A"
+ * - "C1-l-51-2-P2" -> "Rua L"
+ * - "C2-B-02-6-P2" -> "Rua B"
+ * - "RUA A" / "RUA 05" -> "Rua A" / "Rua 05"
+ */
+function extractRuaFromPosition(rawPosition: string | undefined | null): string {
+  if (!rawPosition) return '—';
+  const cleaned = rawPosition
+    .replace(/[\u00A0\u200B\uFEFF]/g, ' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toUpperCase();
+  if (!cleaned || cleaned === '-' || cleaned === '—') return '—';
+
+  // Padrão principal: letra(s) logo após C1- (ou C2-, C3-, etc.), ex: C1-A-01-1-P1 -> Rua A
+  const cMatch = cleaned.match(/^C\d+\s*-\s*([A-Z]+)(?:\b|[-_\s]|$)/);
+  if (cMatch?.[1]) {
+    return `Rua ${cMatch[1]}`;
+  }
+
+  // Padrão alternativo quando a própria posição já começa com RUA
+  const ruaMatch = cleaned.match(/^RUA\s*[-_\s]*([A-Z0-9]+)\b/);
+  if (ruaMatch?.[1]) {
+    return `Rua ${ruaMatch[1]}`;
+  }
+
+  return '—';
+}
+
 function joinWithExcelSafeCap(
   items: string[],
   separator: string,
@@ -820,10 +853,17 @@ export async function exportGeneralStockPositionToExcel(
         a.dateLabel.localeCompare(b.dateLabel, 'pt-BR')
     );
 
+  const uniqueRuasSet = new Set<string>();
+  for (const p of posSummaryAsc) {
+    const rua = extractRuaFromPosition(p.rawPosition);
+    if (rua !== '—') uniqueRuasSet.add(rua);
+  }
+  const uniqueRuasCount = uniqueRuasSet.size;
+
   const subtitleBase = `Exportado em ${formatPtBrTimestamp(now)}  |  Relatório: ${reportDateLabel}  |  ${activeFilterLabel}  |  Ordem: Quantidade (Menor → Maior)  |  Total (${colLTitle}): ${Math.round(totalQtyL).toLocaleString('pt-BR')}`;
 
   // =========================================================================
-  // ABA 1: CONSOLIDADO (Posição + PLT + Commodities + Departamento + ILPNs)
+  // ABA 1: CONSOLIDADO (Posição + RUA + PLT + Commodities + Departamento + ILPNs)
   // =========================================================================
   const wsCompact = workbook.addWorksheet('Consolidado', {
     views: [{ state: 'frozen', ySplit: 4, showGridLines: true }],
@@ -837,6 +877,7 @@ export async function exportGeneralStockPositionToExcel(
 
   const compactHeaders = [
     'Posição',
+    'RUA',
     'Data',
     'PLT',
     'Commodities',
@@ -848,7 +889,7 @@ export async function exportGeneralStockPositionToExcel(
     colNTitle,
   ];
   const compactColCount = compactHeaders.length;
-  const compactSumCols = [6, 8, 9, 10];
+  const compactSumCols = [7, 9, 10, 11];
 
   applyBanner(
     wsCompact,
@@ -879,6 +920,7 @@ export async function exportGeneralStockPositionToExcel(
           const departmentsDisplay =
             departmentsList.length > 0 ? joinWithExcelSafeCap(departmentsList, '\n') : '—';
           const ilpnDisplay = ilpnList.length > 0 ? joinWithExcelSafeCap(ilpnList, '\n') : '—';
+          const ruaLabel = extractRuaFromPosition(item.rawPosition);
 
           compactRowLineCounts.push(
             Math.max(
@@ -892,6 +934,7 @@ export async function exportGeneralStockPositionToExcel(
 
           return [
             item.rawPosition,
+            ruaLabel,
             dataLabel,
             item.plt,
             commoditiesDisplay,
@@ -905,7 +948,7 @@ export async function exportGeneralStockPositionToExcel(
         })
       : (() => {
           compactRowLineCounts.push(1);
-          return [['Nenhum registro', '—', '—', '—', '—', 0, '—', 0, 0, 0]];
+          return [['Nenhum registro', '—', '—', '—', '—', '—', 0, '—', 0, 0, 0]];
         })();
 
   wsCompact.addTable({
@@ -934,6 +977,7 @@ export async function exportGeneralStockPositionToExcel(
 
   styleTableHeaderRow(wsCompact, 4, compactColCount);
   wsCompact.getCell(4, 2).alignment = { vertical: 'middle', horizontal: 'center' };
+  wsCompact.getCell(4, 3).alignment = { vertical: 'middle', horizontal: 'center' };
   compactSumCols.forEach((cIdx) => {
     wsCompact.getCell(4, cIdx).alignment = { vertical: 'middle', horizontal: 'right' };
   });
@@ -961,22 +1005,29 @@ export async function exportGeneralStockPositionToExcel(
       if (c === 1) {
         cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
       } else if (c === 2) {
+        const txt = String(cell.value ?? '');
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        cell.font =
+          txt === '—'
+            ? { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF94A3B8' } }
+            : { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF1E293B' } };
+      } else if (c === 3) {
         cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
         cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' } };
-      } else if (c === 3) {
+      } else if (c === 4) {
         const txt = String(cell.value ?? '');
         cell.font =
           txt === '—'
             ? { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF94A3B8' } }
             : { name: 'Consolas', size: 9.5, bold: true, color: { argb: 'FF0F172A' } };
-      } else if (c === 4 || c === 5) {
+      } else if (c === 5 || c === 6) {
         const txt = String(cell.value ?? '');
         cell.alignment = { vertical: 'top', horizontal: 'left', wrapText: true };
         cell.font =
           txt === '—'
             ? { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } }
             : { name: 'Calibri', size: 9.5, color: { argb: 'FF1E293B' } };
-      } else if (c === 7) {
+      } else if (c === 8) {
         const txt = String(cell.value ?? '');
         cell.alignment = { vertical: 'top', horizontal: 'left', wrapText: true };
         cell.font =
@@ -989,8 +1040,8 @@ export async function exportGeneralStockPositionToExcel(
         cell.font = {
           name: 'Calibri',
           size: 10,
-          bold: c === 8 || c === 10,
-          color: { argb: c === 8 ? 'FF0F172A' : 'FF334155' },
+          bold: c === 9 || c === 11,
+          color: { argb: c === 9 ? 'FF0F172A' : 'FF334155' },
         };
       }
     }
@@ -1001,8 +1052,8 @@ export async function exportGeneralStockPositionToExcel(
   const compactWidths = computeColumnWidths(
     compactHeaders,
     compactTableRows,
-    [18, 13, 18, 18, 18, 12, 26, 15, 15, 16],
-    [28, 16, 24, 28, 28, 15, 34, 20, 20, 22]
+    [18, 12, 13, 18, 18, 18, 12, 26, 15, 15, 16],
+    [28, 16, 16, 24, 28, 28, 15, 34, 20, 20, 22]
   );
   compactWidths.forEach((w, idx) => {
     wsCompact.getColumn(idx + 1).width = w;
@@ -1021,7 +1072,7 @@ export async function exportGeneralStockPositionToExcel(
     },
   });
 
-  const summaryColCount = 7;
+  const summaryColCount = 8;
   applyBanner(
     wsSummary,
     summaryColCount,
@@ -1035,6 +1086,7 @@ export async function exportGeneralStockPositionToExcel(
     { label: colMTitle.toUpperCase(), value: totalQtyM, numFmt: '#,##0' },
     { label: colNTitle.toUpperCase(), value: totalDiff, numFmt: '#,##0' },
     { label: 'POSIÇÕES ATIVAS', value: posSummaryAsc.length, numFmt: '#,##0' },
+    { label: 'RUAS ÚNICAS', value: uniqueRuasCount, numFmt: '#,##0' },
     { label: 'PLTs ÚNICOS (COL. P)', value: uniquePlts, numFmt: '#,##0' },
     { label: 'ILPNs ÚNICOS (COL. E)', value: uniqueIlpns, numFmt: '#,##0' },
     {
@@ -1090,11 +1142,12 @@ export async function exportGeneralStockPositionToExcel(
   sec1.alignment = { vertical: 'middle', horizontal: 'left' };
   wsSummary.getRow(7).height = 22;
 
-  const posHeaders = ['Posição', 'PLTs', 'ILPNs', 'Quantidade', colMTitle, colNTitle, '% na Fase'];
+  const posHeaders = ['Posição', 'RUA', 'PLTs', 'ILPNs', 'Quantidade', colMTitle, colNTitle, '% na Fase'];
   const posTableRows: (string | number)[][] =
     posSummaryAsc.length > 0
       ? posSummaryAsc.map((p) => [
           p.rawPosition,
+          extractRuaFromPosition(p.rawPosition),
           p.pltsCount,
           p.ilpnsCount,
           p.qtyL,
@@ -1102,7 +1155,7 @@ export async function exportGeneralStockPositionToExcel(
           p.diff,
           p.sharePct / 100,
         ])
-      : [['Nenhuma posição', 0, 0, 0, 0, 0, 0]];
+      : [['Nenhuma posição', '—', 0, 0, 0, 0, 0, 0]];
 
   const posTableStart = 8;
   wsSummary.addTable({
@@ -1116,18 +1169,20 @@ export async function exportGeneralStockPositionToExcel(
     },
     columns: [
       { name: posHeaders[0], filterButton: true, totalsRowLabel: 'TOTAL GERAL' },
-      { name: posHeaders[1], filterButton: true, totalsRowFunction: 'sum' },
+      { name: posHeaders[1], filterButton: true },
       { name: posHeaders[2], filterButton: true, totalsRowFunction: 'sum' },
       { name: posHeaders[3], filterButton: true, totalsRowFunction: 'sum' },
       { name: posHeaders[4], filterButton: true, totalsRowFunction: 'sum' },
       { name: posHeaders[5], filterButton: true, totalsRowFunction: 'sum' },
       { name: posHeaders[6], filterButton: true, totalsRowFunction: 'sum' },
+      { name: posHeaders[7], filterButton: true, totalsRowFunction: 'sum' },
     ],
     rows: posTableRows,
   });
 
   styleTableHeaderRow(wsSummary, posTableStart, summaryColCount);
-  for (let c = 2; c <= 7; c++) {
+  wsSummary.getCell(posTableStart, 2).alignment = { vertical: 'middle', horizontal: 'center' };
+  for (let c = 3; c <= 8; c++) {
     wsSummary.getCell(posTableStart, c).alignment = { vertical: 'middle', horizontal: 'right' };
   }
 
@@ -1148,7 +1203,14 @@ export async function exportGeneralStockPositionToExcel(
       if (c === 1) {
         cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
         cell.alignment = { vertical: 'middle', horizontal: 'left' };
-      } else if (c === 7) {
+      } else if (c === 2) {
+        const txt = String(cell.value ?? '');
+        cell.font =
+          txt === '—'
+            ? { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF94A3B8' } }
+            : { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF1E293B' } };
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      } else if (c === 8) {
         cell.numFmt = '0.0%';
         cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' } };
         cell.alignment = { vertical: 'middle', horizontal: 'right' };
@@ -1157,15 +1219,15 @@ export async function exportGeneralStockPositionToExcel(
         cell.font = {
           name: 'Calibri',
           size: 10,
-          bold: c === 4,
-          color: { argb: c === 4 ? 'FF0F172A' : 'FF334155' },
+          bold: c === 5,
+          color: { argb: c === 5 ? 'FF0F172A' : 'FF334155' },
         };
         cell.alignment = { vertical: 'middle', horizontal: 'right' };
       }
     }
   }
   const posTotalRow = posLastData + 1;
-  styleTotalsRow(wsSummary, posTotalRow, summaryColCount, [2, 3, 4, 5, 6], [7]);
+  styleTotalsRow(wsSummary, posTotalRow, summaryColCount, [3, 4, 5, 6, 7], [8]);
 
   // Section 2: Resumo por Posição e Data (quando disponível)
   if (dateSummaryAsc.length > 0) {
@@ -1178,9 +1240,10 @@ export async function exportGeneralStockPositionToExcel(
     sec2.alignment = { vertical: 'middle', horizontal: 'left' };
     wsSummary.getRow(sec2TitleRow).height = 22;
 
-    const dateHeaders = ['Posição', 'Data', 'PLTs', 'ILPNs', 'Quantidade', colMTitle, '% na Fase'];
+    const dateHeaders = ['Posição', 'RUA', 'Data', 'PLTs', 'ILPNs', 'Quantidade', colMTitle, '% na Fase'];
     const dateTableRows: (string | number)[][] = dateSummaryAsc.map((d) => [
       d.rawPosition,
+      extractRuaFromPosition(d.rawPosition),
       d.dateLabel,
       d.pltsCount,
       d.ilpnsCount,
@@ -1202,18 +1265,20 @@ export async function exportGeneralStockPositionToExcel(
       columns: [
         { name: dateHeaders[0], filterButton: true, totalsRowLabel: 'TOTAL GERAL' },
         { name: dateHeaders[1], filterButton: true },
-        { name: dateHeaders[2], filterButton: true, totalsRowFunction: 'sum' },
+        { name: dateHeaders[2], filterButton: true },
         { name: dateHeaders[3], filterButton: true, totalsRowFunction: 'sum' },
         { name: dateHeaders[4], filterButton: true, totalsRowFunction: 'sum' },
         { name: dateHeaders[5], filterButton: true, totalsRowFunction: 'sum' },
         { name: dateHeaders[6], filterButton: true, totalsRowFunction: 'sum' },
+        { name: dateHeaders[7], filterButton: true, totalsRowFunction: 'sum' },
       ],
       rows: dateTableRows,
     });
 
     styleTableHeaderRow(wsSummary, dateTableStart, summaryColCount);
     wsSummary.getCell(dateTableStart, 2).alignment = { vertical: 'middle', horizontal: 'center' };
-    for (let c = 3; c <= 7; c++) {
+    wsSummary.getCell(dateTableStart, 3).alignment = { vertical: 'middle', horizontal: 'center' };
+    for (let c = 4; c <= 8; c++) {
       wsSummary.getCell(dateTableStart, c).alignment = { vertical: 'middle', horizontal: 'right' };
     }
 
@@ -1235,9 +1300,16 @@ export async function exportGeneralStockPositionToExcel(
           cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
           cell.alignment = { vertical: 'middle', horizontal: 'left' };
         } else if (c === 2) {
+          const txt = String(cell.value ?? '');
+          cell.font =
+            txt === '—'
+              ? { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF94A3B8' } }
+              : { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF1E293B' } };
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        } else if (c === 3) {
           cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' } };
           cell.alignment = { vertical: 'middle', horizontal: 'center' };
-        } else if (c === 7) {
+        } else if (c === 8) {
           cell.numFmt = '0.0%';
           cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' } };
           cell.alignment = { vertical: 'middle', horizontal: 'right' };
@@ -1246,22 +1318,22 @@ export async function exportGeneralStockPositionToExcel(
           cell.font = {
             name: 'Calibri',
             size: 10,
-            bold: c === 5,
-            color: { argb: c === 5 ? 'FF0F172A' : 'FF334155' },
+            bold: c === 6,
+            color: { argb: c === 6 ? 'FF0F172A' : 'FF334155' },
           };
           cell.alignment = { vertical: 'middle', horizontal: 'right' };
         }
       }
     }
-    styleTotalsRow(wsSummary, dateLastData + 1, summaryColCount, [3, 4, 5, 6], [7]);
+    styleTotalsRow(wsSummary, dateLastData + 1, summaryColCount, [4, 5, 6, 7], [8]);
   }
 
-  [24, 15, 16, 18, 18, 18, 22].forEach((w, idx) => {
+  [24, 13, 15, 16, 18, 18, 18, 22].forEach((w, idx) => {
     wsSummary.getColumn(idx + 1).width = w;
   });
 
   // =========================================================================
-  // ABA 3: BASE ILPNs (Posição, Data, PLT [P], ILPN [E], Commodities [G], Departamento [K])
+  // ABA 3: BASE ILPNs (Posição, RUA, Data, PLT [P], ILPN [E], Commodities [G], Departamento [K])
   // =========================================================================
   const wsDetail = workbook.addWorksheet('Base ILPNs', {
     views: [{ state: 'frozen', ySplit: 4, showGridLines: true }],
@@ -1275,6 +1347,7 @@ export async function exportGeneralStockPositionToExcel(
 
   const detailHeaders = [
     'Posição',
+    'RUA',
     'Data',
     'PLT',
     'ILPN',
@@ -1285,7 +1358,7 @@ export async function exportGeneralStockPositionToExcel(
     colNTitle,
   ];
   const detailColCount = detailHeaders.length;
-  const detailSumCols = [7, 8, 9];
+  const detailSumCols = [8, 9, 10];
 
   const detailSourceRows: EnrichedPositionRow[] =
     isCompleteRowSet && enrichedRows.length > 0
@@ -1316,6 +1389,7 @@ export async function exportGeneralStockPositionToExcel(
     detailSourceRows.length > 0
       ? detailSourceRows.map((row) => [
           row.rawPosition,
+          extractRuaFromPosition(row.rawPosition),
           row.dateLabel,
           row.plt || '—',
           row.ilpn || '—',
@@ -1325,7 +1399,7 @@ export async function exportGeneralStockPositionToExcel(
           row.qtyM,
           row.diff,
         ])
-      : [['Nenhum registro', '—', '—', '—', '—', '—', 0, 0, 0]];
+      : [['Nenhum registro', '—', '—', '—', '—', '—', '—', 0, 0, 0]];
 
   wsDetail.addTable({
     name: 'Tabela_Base_ILPNs',
@@ -1353,6 +1427,7 @@ export async function exportGeneralStockPositionToExcel(
 
   styleTableHeaderRow(wsDetail, 4, detailColCount);
   wsDetail.getCell(4, 2).alignment = { vertical: 'middle', horizontal: 'center' };
+  wsDetail.getCell(4, 3).alignment = { vertical: 'middle', horizontal: 'center' };
   detailSumCols.forEach((cIdx) => {
     wsDetail.getCell(4, cIdx).alignment = { vertical: 'middle', horizontal: 'right' };
   });
@@ -1378,15 +1453,22 @@ export async function exportGeneralStockPositionToExcel(
       if (c === 1) {
         cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
       } else if (c === 2) {
+        const txt = String(cell.value ?? '');
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        cell.font =
+          txt === '—'
+            ? { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF94A3B8' } }
+            : { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF1E293B' } };
+      } else if (c === 3) {
         cell.alignment = { vertical: 'middle', horizontal: 'center' };
         cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' } };
-      } else if (c === 3 || c === 4) {
+      } else if (c === 4 || c === 5) {
         const txt = String(cell.value ?? '');
         cell.font =
           txt === '—'
             ? { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF94A3B8' } }
-            : { name: 'Consolas', size: 9.5, bold: c === 3, color: { argb: 'FF0F172A' } };
-      } else if (c === 5 || c === 6) {
+            : { name: 'Consolas', size: 9.5, bold: c === 4, color: { argb: 'FF0F172A' } };
+      } else if (c === 6 || c === 7) {
         const txt = String(cell.value ?? '');
         cell.font =
           txt === '—'
@@ -1398,8 +1480,8 @@ export async function exportGeneralStockPositionToExcel(
         cell.font = {
           name: 'Calibri',
           size: 10,
-          bold: c === 7,
-          color: { argb: c === 7 ? 'FF0F172A' : 'FF334155' },
+          bold: c === 8,
+          color: { argb: c === 8 ? 'FF0F172A' : 'FF334155' },
         };
       }
     }
@@ -1410,8 +1492,8 @@ export async function exportGeneralStockPositionToExcel(
   const detailWidths = computeColumnWidths(
     detailHeaders,
     detailTableRows,
-    [18, 13, 18, 26, 18, 18, 15, 15, 16],
-    [28, 16, 24, 34, 28, 28, 20, 20, 22]
+    [18, 12, 13, 18, 26, 18, 18, 15, 15, 16],
+    [28, 16, 16, 24, 34, 28, 28, 20, 20, 22]
   );
   detailWidths.forEach((w, idx) => {
     wsDetail.getColumn(idx + 1).width = w;

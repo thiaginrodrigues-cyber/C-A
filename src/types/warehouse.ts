@@ -288,6 +288,13 @@ export interface GeneralStockCloudSampleRow {
   dl: string; // dateLabel
 }
 
+export interface GeneralStockCloudDetailMeta {
+  docPrefix: string;
+  chunkCount: number;
+  compressed: boolean;
+  sig: string;
+}
+
 export interface GeneralStockFileRecord {
   id: string;
   label: string;
@@ -307,6 +314,8 @@ export interface GeneralStockFileRecord {
   c1HistoryIndex?: SheetC1HistoryIndex;
   /** Compact TSV index preserving Posição (Col C), Data, PLT (Col P), ILPN (Col E) and quantities after compaction */
   pltIlpnPacked?: string;
+  /** Metadata pointer to compressed detail chunks stored in Firestore subcollection */
+  cloudDetailMeta?: GeneralStockCloudDetailMeta;
 }
 
 export interface GeneralStockRowRecord {

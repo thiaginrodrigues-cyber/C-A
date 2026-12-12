@@ -1800,7 +1800,10 @@ export function extractTransientData(
 
     const rawPos = (posCell?.formatted || String(posCell?.raw ?? '')).trim();
     const qty = parseFlexibleNumber(qtyCell?.raw ?? qtyCell?.formatted ?? 0, true);
-    let ilpn = normalizeIlpnCode(ilpnCell) ?? '';
+    let ilpn =
+      normalizeIlpnCode(ilpnCell) ??
+      (ilpnIdx !== 4 ? normalizeIlpnCode(row[4]) : null) ??
+      '';
     const finalPlt = normalizePltCode(pltCell) ?? undefined;
     const commodity = normalizeIlpnCode(row[commodityIdx]) ?? undefined;
     const department = normalizeIlpnCode(row[departmentIdx]) ?? undefined;

@@ -18,6 +18,7 @@ import type {
   C1KardexFileRecord,
   CriteriaConfig,
   GeneralStockCloudBucket,
+  GeneralStockCloudDetailMeta,
   GeneralStockFileRecord,
   GeneralStockMappingConfig,
   GeneralStockMappingRule,
@@ -76,6 +77,17 @@ export function clearSessionReadCache(): void {
   sessionReadCache.clear();
 }
 
+export function cacheCloudBundleRaw(docId: string, raw: unknown): void {
+  if (!docId || !raw) return;
+  const key =
+    docId === DEPARA_DOC_ID
+      ? DEPARA_LOCAL_CACHE_KEY
+      : docId === C1_KARDEX_DOC_ID
+        ? C1_KARDEX_LOCAL_CACHE_KEY
+        : `${LOCAL_CACHE_PREFIX}${docId}`;
+  writeLocalJson(key, raw);
+}
+
 function getUtf8ByteLength(text: string): number {
   try {
     if (typeof TextEncoder !== 'undefined') {
@@ -116,6 +128,7 @@ export interface CloudCompactRecord {
   pltsP?: string; // packed "PLT\tQTY\n..." (zero dynamic Firestore map keys / index entries)
   ilpnsP?: string; // packed "ILPN\tQTY\n..."
   pltIlpnsP?: string; // packed "PLT\tILPN\tQTY\n..."
+  metaP?: string; // packed "G|P|I\t[CODE\t]COMMODITIES\tDEPARTMENTS\n..."
 }
 
 export interface CloudSnapshotDoc {
@@ -138,7 +151,7 @@ export interface CloudSnapshotDoc {
   records: CloudCompactRecord[];
 }
 
-export const SNAPSHOT_BUNDLE_FORMAT_VERSION = 'packed_v4';
+export const SNAPSHOT_BUNDLE_FORMAT_VERSION = 'packed_v5';
 
 export interface CloudTabSnapshotsBundleDoc {
   id: string;
@@ -222,7 +235,10 @@ export interface CloudGeneralStockReportDoc {
   colMHeader: string;
   colNHeader: string;
   buckets: GeneralStockCloudBucket[];
+  detailMeta?: GeneralStockCloudDetailMeta;
 }
+
+export const GENERAL_STOCK_BUNDLE_FORMAT_VERSION = 'general_v3_full_detail';
 
 export interface CloudTabGeneralStockBundleDoc {
   id: string;
@@ -230,6 +246,7 @@ export interface CloudTabGeneralStockBundleDoc {
   tab: 'estoque_geral';
   ownerUid: string;
   isPublished: boolean;
+  formatVersion?: string;
   reports: CloudGeneralStockReportDoc[];
 }
 
@@ -250,6 +267,7 @@ export interface CloudGeneralStockLoadResult {
   exists: boolean;
   isPublished: boolean;
   ownerUid: string | null;
+  formatVersion?: string;
   reports: GeneralStockFileRecord[];
   mapping: GeneralStockMappingConfig | null;
 }
@@ -578,7 +596,7 @@ export function computePickingSnapshotHash(s: SavedSnapshot): string {
   const hashVersion =
     s.criteria?.positionMatchMode === 'recebimento'
       ? 'recebimento_lmn_v5'
-      : 'plts_ilpns_packed_v4';
+      : 'plts_ilpns_packed_v5';
   return [
     hashVersion,
     sanitizeFirestoreId(s.id),
@@ -588,6 +606,7 @@ export function computePickingSnapshotHash(s: SavedSnapshot): string {
     s.isBaseline ? '1' : '0',
     s.workbook.fileName,
     s.workbook.fileSize,
+    s.extractedAtIso || '',
     s.criteria?.positionColLetter || 'C',
     s.criteria?.quantityColLetter || 'L',
     s.criteria?.dateColLetter || 'S',
@@ -762,6 +781,10 @@ export function compactSnapshotForCloud(
       plts: Record<string, number>;
       ilpns: Record<string, number>;
       pltIlpns: Record<string, Record<string, number>>;
+      commodities: Set<string>;
+      departments: Set<string>;
+      pltMeta: Record<string, { commodities: Set<string>; departments: Set<string> }>;
+      ilpnMeta: Record<string, { commodities: Set<string>; departments: Set<string> }>;
     }
   >();
 
@@ -793,6 +816,10 @@ export function compactSnapshotForCloud(
         plts: {},
         ilpns: {},
         pltIlpns: {},
+        commodities: new Set<string>(),
+        departments: new Set<string>(),
+        pltMeta: {},
+        ilpnMeta: {},
       };
       groupedMap.set(groupKey, entry);
     }
@@ -810,6 +837,15 @@ export function compactSnapshotForCloud(
     }
 
     const safeIlpn = isValidPltKey(rec.ilpn) ? nonEmptyTrimmed(rec.ilpn, '', 64) : '';
+    const safeCommodity = isValidPltKey(rec.commodity)
+      ? sanitizePackedToken(rec.commodity, 48)
+      : '';
+    const safeDepartment = isValidPltKey(rec.department)
+      ? sanitizePackedToken(rec.department, 48)
+      : '';
+
+    if (safeCommodity) entry.commodities.add(safeCommodity);
+    if (safeDepartment) entry.departments.add(safeDepartment);
 
     if (rec.plts && typeof rec.plts === 'object') {
       for (const [rawCode, rawQty] of Object.entries(rec.plts)) {
@@ -823,6 +859,13 @@ export function compactSnapshotForCloud(
       const safeCode = nonEmptyTrimmed(rec.plt, '', 64);
       if (safeCode) {
         entry.plts[safeCode] = (entry.plts[safeCode] || 0) + qty;
+        if (safeCommodity || safeDepartment) {
+          if (!entry.pltMeta[safeCode]) {
+            entry.pltMeta[safeCode] = { commodities: new Set(), departments: new Set() };
+          }
+          if (safeCommodity) entry.pltMeta[safeCode]!.commodities.add(safeCommodity);
+          if (safeDepartment) entry.pltMeta[safeCode]!.departments.add(safeDepartment);
+        }
         if (safeIlpn) {
           if (!entry.pltIlpns[safeCode]) entry.pltIlpns[safeCode] = {};
           entry.pltIlpns[safeCode]![safeIlpn] = (entry.pltIlpns[safeCode]![safeIlpn] || 0) + qty;
@@ -831,7 +874,23 @@ export function compactSnapshotForCloud(
     } else if (safeIlpn) {
       entry.ilpns[safeIlpn] = (entry.ilpns[safeIlpn] || 0) + qty;
     }
+
+    if (safeIlpn && (safeCommodity || safeDepartment)) {
+      if (!entry.ilpnMeta[safeIlpn]) {
+        entry.ilpnMeta[safeIlpn] = { commodities: new Set(), departments: new Set() };
+      }
+      if (safeCommodity) entry.ilpnMeta[safeIlpn]!.commodities.add(safeCommodity);
+      if (safeDepartment) entry.ilpnMeta[safeIlpn]!.departments.add(safeDepartment);
+    }
   }
+
+  const joinMetaSet = (set: Set<string>): string => {
+    if (set.size === 0) return '';
+    return Array.from(set)
+      .sort((a, b) => a.localeCompare(b, 'pt-BR'))
+      .join(' / ')
+      .slice(0, 80);
+  };
 
   const records: CloudCompactRecord[] = Array.from(groupedMap.values()).map((entry) => {
     const compactRec: CloudCompactRecord = {
@@ -861,6 +920,30 @@ export function compactSnapshotForCloud(
     const packedPltIlpns = packPltIlpnsMap(entry.pltIlpns);
     if (packedPltIlpns) {
       compactRec.pltIlpnsP = packedPltIlpns;
+    }
+
+    const metaLines: string[] = [];
+    const recC = joinMetaSet(entry.commodities);
+    const recD = joinMetaSet(entry.departments);
+    if (recC || recD) {
+      metaLines.push(`G\t${recC}\t${recD}`);
+    }
+    for (const [code, m] of Object.entries(entry.pltMeta)) {
+      const mc = joinMetaSet(m.commodities);
+      const md = joinMetaSet(m.departments);
+      if ((mc && mc !== recC) || (md && md !== recD)) {
+        metaLines.push(`P\t${code}\t${mc}\t${md}`);
+      }
+    }
+    for (const [code, m] of Object.entries(entry.ilpnMeta)) {
+      const mc = joinMetaSet(m.commodities);
+      const md = joinMetaSet(m.departments);
+      if ((mc && mc !== recC) || (md && md !== recD)) {
+        metaLines.push(`I\t${code}\t${mc}\t${md}`);
+      }
+    }
+    if (metaLines.length > 0) {
+      compactRec.metaP = metaLines.join('\n');
     }
     return compactRec;
   });
@@ -936,9 +1019,40 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   }
   headerRow[dateIdx] = textCell('DATA_SALDO');
   headerRow[4] = textCell('ILPN');
+  headerRow[6] = textCell('COMMODITIES');
+  headerRow[10] = textCell('DEPARTAMENTO');
   headerRow[15] = textCell('Parent LPN ID');
 
   const rows: ParsedCell[][] = [headerRow];
+
+  const parseMetaP = (metaP?: string) => {
+    let recComm = '';
+    let recDept = '';
+    const pltMeta: Record<string, { comm: string; dept: string }> = {};
+    const ilpnMeta: Record<string, { comm: string; dept: string }> = {};
+    if (typeof metaP === 'string' && metaP.trim() !== '' && metaP.trim() !== '-') {
+      for (const line of metaP.split('\n')) {
+        if (!line) continue;
+        const parts = line.split('\t');
+        const kind = parts[0];
+        if (kind === 'G') {
+          recComm = (parts[1] || '').trim();
+          recDept = (parts[2] || '').trim();
+        } else if (kind === 'P' && parts.length >= 3) {
+          const code = (parts[1] || '').trim();
+          if (code) {
+            pltMeta[code] = { comm: (parts[2] || '').trim(), dept: (parts[3] || '').trim() };
+          }
+        } else if (kind === 'I' && parts.length >= 3) {
+          const code = (parts[1] || '').trim();
+          if (code) {
+            ilpnMeta[code] = { comm: (parts[2] || '').trim(), dept: (parts[3] || '').trim() };
+          }
+        }
+      }
+    }
+    return { recComm, recDept, pltMeta, ilpnMeta };
+  };
 
   const buildRow = (
     rec: CloudCompactRecord,
@@ -946,7 +1060,9 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     pltCode?: string,
     ilpnCode?: string,
     allocatedValue?: number,
-    allocatableValue?: number
+    allocatableValue?: number,
+    commodityValue?: string,
+    departmentValue?: string
   ): ParsedCell[] => {
     const row: ParsedCell[] = Array.from({ length: colCount }, () => emptyCell());
     row[posIdx] = isSorterMode ? emptyCell() : textCell(rec.p);
@@ -968,6 +1084,12 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     }
     if (ilpnCode) {
       row[4] = textCell(ilpnCode);
+    }
+    if (commodityValue) {
+      row[6] = textCell(commodityValue);
+    }
+    if (departmentValue) {
+      row[10] = textCell(departmentValue);
     }
     if (pltCode) {
       row[15] = textCell(pltCode);
@@ -991,6 +1113,16 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     const decodedPlts = unpackQtyMap(rec.pltsP, rec.plts);
     const decodedIlpns = unpackQtyMap(rec.ilpnsP, rec.ilpns);
     const decodedPltIlpns = unpackPltIlpnsMap(rec.pltIlpnsP, rec.pltIlpns);
+    const meta = parseMetaP(rec.metaP);
+
+    const resolveMeta = (pltCode?: string, ilpnCode?: string) => {
+      const ilpnM = ilpnCode ? meta.ilpnMeta[ilpnCode] : undefined;
+      const pltM = pltCode ? meta.pltMeta[pltCode] : undefined;
+      return {
+        comm: (ilpnM && ilpnM.comm) || (pltM && pltM.comm) || meta.recComm || undefined,
+        dept: (ilpnM && ilpnM.dept) || (pltM && pltM.dept) || meta.recDept || undefined,
+      };
+    };
 
     const pltEntries = Object.entries(decodedPlts);
     const directIlpnEntries = Object.entries(decodedIlpns);
@@ -1015,16 +1147,22 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
             if (ilpnQty < 0) continue;
             childSum += ilpnQty;
             emittedSum += ilpnQty;
-            rows.push(buildRow(rec, ilpnQty, cleanPlt, ilpnCode.trim()));
+            const cleanIlpn = ilpnCode.trim();
+            const m = resolveMeta(cleanPlt, cleanIlpn);
+            rows.push(buildRow(rec, ilpnQty, cleanPlt, cleanIlpn, undefined, undefined, m.comm, m.dept));
           }
           const pltRemainder = pltQty - childSum;
           if (pltRemainder > 1e-6) {
             emittedSum += pltRemainder;
-            rows.push(buildRow(rec, Number(pltRemainder.toFixed(6)), cleanPlt));
+            const m = resolveMeta(cleanPlt);
+            rows.push(
+              buildRow(rec, Number(pltRemainder.toFixed(6)), cleanPlt, undefined, undefined, undefined, m.comm, m.dept)
+            );
           }
         } else {
           emittedSum += pltQty;
-          rows.push(buildRow(rec, pltQty, cleanPlt));
+          const m = resolveMeta(cleanPlt);
+          rows.push(buildRow(rec, pltQty, cleanPlt, undefined, undefined, undefined, m.comm, m.dept));
         }
       }
 
@@ -1032,22 +1170,21 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
         const ilpnQty = Number.isFinite(ilpnQtyRaw) ? ilpnQtyRaw : 0;
         if (ilpnQty < 0) continue;
         emittedSum += ilpnQty;
-        rows.push(buildRow(rec, ilpnQty, undefined, ilpnCode.trim()));
+        const cleanIlpn = ilpnCode.trim();
+        const m = resolveMeta(undefined, cleanIlpn);
+        rows.push(buildRow(rec, ilpnQty, undefined, cleanIlpn, undefined, undefined, m.comm, m.dept));
       }
 
       const remainder = totalQty - emittedSum;
       if (remainder > 1e-6) {
-        rows.push(buildRow(rec, Number(remainder.toFixed(6))));
+        const m = resolveMeta();
+        rows.push(buildRow(rec, Number(remainder.toFixed(6)), undefined, undefined, undefined, undefined, m.comm, m.dept));
       }
     } else {
-      rows.push(
-        buildRow(
-          rec,
-          totalQty,
-          isValidPltKey(rec.pl) ? rec.pl.trim() : undefined,
-          rec.il || undefined
-        )
-      );
+      const pCode = isValidPltKey(rec.pl) ? rec.pl.trim() : undefined;
+      const iCode = rec.il || undefined;
+      const m = resolveMeta(pCode, iCode);
+      rows.push(buildRow(rec, totalQty, pCode, iCode, undefined, undefined, m.comm, m.dept));
     }
   }
 
@@ -1159,6 +1296,7 @@ function stripIlpnsFromSnapshot(snap: CloudSnapshotDoc): CloudSnapshotDoc {
         pltIlpns: _pltIlpns,
         ilpnsP: _ilpnsP,
         pltIlpnsP: _pltIlpnsP,
+        metaP: _metaP,
         il: _il,
         ...rest
       }) => rest
@@ -1177,6 +1315,7 @@ function stripPltsFromSnapshot(snap: CloudSnapshotDoc): CloudSnapshotDoc {
         pltsP: _pltsP,
         ilpnsP: _ilpnsP,
         pltIlpnsP: _pltIlpnsP,
+        metaP: _metaP,
         pl: _pl,
         il: _il,
         ...rest
@@ -1287,9 +1426,20 @@ function fitSnapshotsBundleUnderLimit(
   };
   if (fits(trimmedBundle)) return trimmedBundle;
 
-  // Step 3.5: If latest snapshot alone still exceeds limit, drop pltIlpns on latest while keeping ALL PLTs and direct PICSHORT ILPNs
-  const latestWithoutPltIlpns = trimmedBundle.snapshots.map((snap, idx) => {
+  // Step 3.4: If latest snapshot alone still exceeds limit, strip optional metaP first while keeping ALL PLTs & ILPNs
+  const latestWithoutMeta = trimmedBundle.snapshots.map((snap, idx) => {
     if (idx !== trimmedBundle.snapshots.length - 1) return snap;
+    return {
+      ...snap,
+      records: snap.records.map(({ metaP: _metaP, ...rest }) => rest),
+    };
+  });
+  const step34Bundle: CloudTabSnapshotsBundleDoc = { ...bundle, snapshots: latestWithoutMeta };
+  if (fits(step34Bundle)) return step34Bundle;
+
+  // Step 3.5: If latest snapshot alone still exceeds limit, drop pltIlpns on latest while keeping ALL PLTs and direct PICSHORT ILPNs
+  const latestWithoutPltIlpns = latestWithoutMeta.map((snap, idx) => {
+    if (idx !== latestWithoutMeta.length - 1) return snap;
     return {
       ...snap,
       records: snap.records.map(
@@ -1424,8 +1574,15 @@ export async function publishSnapshotsToCloud(
     bundle = fitSnapshotsBundleUnderLimit(rawBundle, FALLBACK_MAX_DOC_BYTES);
     writeRes = await writeSingleDocWithStatus(ref, bundle as unknown as Record<string, unknown>);
   }
-  if (!writeRes.ok && !writeRes.quotaExceeded) {
-    throw writeRes.error || new Error(`Falha ao publicar aba ${docId} na nuvem.`);
+  if (!writeRes.ok) {
+    throw (
+      writeRes.error ||
+      new Error(
+        writeRes.quotaExceeded
+          ? 'resource-exhausted'
+          : `Falha ao publicar aba ${docId} na nuvem.`
+      )
+    );
   }
 
   // Update localStorage + sessionReadCache after confirmed write
@@ -1479,6 +1636,7 @@ export function computeSorterSnapshotHash(s: SorterSavedSnapshot): string {
     sheetName,
     s.workbook.fileName,
     s.workbook.fileSize,
+    s.extractedAtIso || '',
     s.criteria.colFLetter,
     s.criteria.colGLetter,
     s.criteria.colHLetter,
@@ -1726,8 +1884,15 @@ export async function publishSorterSnapshotsToCloud(
 
   const ref = doc(db, 'panels', docId);
   const writeRes = await writeSingleDocWithStatus(ref, bundle as unknown as Record<string, unknown>);
-  if (!writeRes.ok && !writeRes.quotaExceeded) {
-    throw writeRes.error || new Error('Falha ao publicar painel Sorter na nuvem.');
+  if (!writeRes.ok) {
+    throw (
+      writeRes.error ||
+      new Error(
+        writeRes.quotaExceeded
+          ? 'resource-exhausted'
+          : 'Falha ao publicar painel Sorter na nuvem.'
+      )
+    );
   }
 
   writeLocalJson(cacheKey, bundle);
@@ -1936,13 +2101,32 @@ export function computeGeneralStockReportHash(
     report.workbook.sheets[report.selectedSheetIndex]?.name ||
     report.workbook.sheets[0]?.name ||
     '';
+  let bucketSig = 'raw';
+  if (Array.isArray(report.cloudBuckets) && report.cloudBuckets.length > 0) {
+    let totalL = 0;
+    let totalM = 0;
+    let posStockL = 0;
+    for (const b of report.cloudBuckets) {
+      const ql = Number.isFinite(b.ql) ? b.ql : 0;
+      const qm = Number.isFinite(b.qm) ? b.qm : 0;
+      totalL += ql;
+      totalM += qm;
+      if ((b.c || '').trim() === 'Posição de estoque') {
+        posStockL += ql;
+      }
+    }
+    bucketSig = `${Math.round(totalL)}_${Math.round(totalM)}_${Math.round(posStockL)}`;
+  }
   return [
+    GENERAL_STOCK_BUNDLE_FORMAT_VERSION,
     sanitizeFirestoreId(report.id),
     getGeneralStockReportDateKey(report),
     sheetName,
     report.selectedSheetIndex,
     report.workbook.fileName,
     report.workbook.fileSize,
+    report.uploadedAtIso || '',
+    bucketSig,
     computeGeneralStockMappingHash(mapping),
   ].join(':');
 }
@@ -1955,7 +2139,7 @@ function aggregateGeneralBucketsByDateAndCategory(
   for (const b of buckets) {
     const cat = (b.c || '').trim();
     const posLabel =
-      cat === 'Sem Endereço'
+      cat.toLowerCase() === 'sem endereço'
         ? '(Coluna C vazia)'
         : cat === 'Importado'
           ? 'Importado'
@@ -2069,6 +2253,9 @@ export function rehydrateCloudGeneralStockReport(
       colN: data.colNHeader || 'Diferença',
     },
     isCloudCompact: true,
+    ...(data.detailMeta && data.detailMeta.chunkCount > 0
+      ? { cloudDetailMeta: data.detailMeta }
+      : {}),
   };
 }
 
@@ -2097,6 +2284,7 @@ export function hydrateGeneralBundle(
     exists: true,
     isPublished: Boolean(bundle.isPublished ?? true),
     ownerUid: bundle.ownerUid || null,
+    formatVersion: bundle.formatVersion,
     reports: sortGeneralStockFilesChronologically(deduped),
     mapping,
   };
@@ -2187,6 +2375,196 @@ export async function loadCloudGeneralStock(
   return hydrated;
 }
 
+const DETAIL_CHUNK_MAX_CHARS = 300_000;
+const DETAIL_MAX_CHUNKS_PER_REPORT = 2;
+const DETAIL_UPLOADED_MANIFEST_KEY = 'transitolog_general_detail_manifest_v1';
+const generalDetailSessionCache = new Map<
+  string,
+  { buckets: GeneralStockCloudBucket[]; pltIlpnPacked?: string }
+>();
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const slice = bytes.subarray(i, Math.min(i + step, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function compressUtf8ToBase64(
+  text: string
+): Promise<{ b64: string; compressed: boolean }> {
+  const encoded = new TextEncoder().encode(text);
+  if (typeof CompressionStream !== 'undefined') {
+    try {
+      const cs = new CompressionStream('gzip');
+      const writer = cs.writable.getWriter();
+      const writePromise = writer.write(encoded).then(() => writer.close());
+      const compressedBuf = await new Response(cs.readable).arrayBuffer();
+      await writePromise;
+      return { b64: uint8ToBase64(new Uint8Array(compressedBuf)), compressed: true };
+    } catch {
+      // Fallback to uncompressed base64
+    }
+  }
+  return { b64: uint8ToBase64(encoded), compressed: false };
+}
+
+async function decompressBase64ToUtf8(b64: string, compressed: boolean): Promise<string> {
+  const bytes = base64ToUint8(b64);
+  if (compressed && typeof DecompressionStream !== 'undefined') {
+    const ds = new DecompressionStream('gzip');
+    const writer = ds.writable.getWriter();
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const writePromise = writer.write(copy).then(() => writer.close());
+    const decompressedBuf = await new Response(ds.readable).arrayBuffer();
+    await writePromise;
+    return new TextDecoder().decode(decompressedBuf);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+async function uploadGeneralReportDetailChunks(
+  docId: string,
+  repId: string,
+  detailSig: string,
+  buckets: GeneralStockCloudBucket[],
+  pltIlpnPacked?: string
+): Promise<GeneralStockCloudDetailMeta | undefined> {
+  if (isFirestoreQuotaExceeded()) return undefined;
+
+  const manifest =
+    readLocalJson<Record<string, GeneralStockCloudDetailMeta>>(DETAIL_UPLOADED_MANIFEST_KEY) || {};
+  const existing = manifest[repId];
+  if (existing && existing.sig === detailSig && existing.chunkCount > 0) {
+    return existing;
+  }
+
+  let payloadJson = JSON.stringify({
+    v: 1,
+    buckets,
+    pltIlpnPacked: pltIlpnPacked || '',
+  });
+  let { b64, compressed } = await compressUtf8ToBase64(payloadJson);
+
+  // Guardrail: keep compressed detail strictly within 2 chunks (<= 600 KB total) to protect
+  // Firestore Enterprise free daily write-unit quota (1 write unit = 1 KiB).
+  // If full PLT/ILPN exceeds budget, fall back to compressed per-position buckets (~30-45 KB).
+  if (Math.ceil(b64.length / DETAIL_CHUNK_MAX_CHARS) > DETAIL_MAX_CHUNKS_PER_REPORT) {
+    payloadJson = JSON.stringify({ v: 1, buckets, pltIlpnPacked: '' });
+    ({ b64, compressed } = await compressUtf8ToBase64(payloadJson));
+  }
+
+  const chunkCount = Math.ceil(b64.length / DETAIL_CHUNK_MAX_CHARS);
+  if (chunkCount <= 0 || chunkCount > DETAIL_MAX_CHUNKS_PER_REPORT) {
+    return undefined;
+  }
+
+  const chunks: string[] = [];
+  for (let i = 0; i < chunkCount; i++) {
+    chunks.push(b64.slice(i * DETAIL_CHUNK_MAX_CHARS, (i + 1) * DETAIL_CHUNK_MAX_CHARS));
+  }
+
+  // Write chunks in parallel batches of 3 (each chunk <= 600 KB base64)
+  for (let i = 0; i < chunks.length; i += 3) {
+    const batch = chunks.slice(i, i + 3);
+    const results = await Promise.all(
+      batch.map((chunkData, offset) => {
+        const chunkIdx = i + offset;
+        const chunkRef = doc(db, 'panels', docId, 'report_details', `${repId}__c${chunkIdx}`);
+        return writeSingleDocWithStatus(chunkRef, {
+          i: chunkIdx,
+          total: chunks.length,
+          sig: detailSig,
+          compressed,
+          data: chunkData,
+        });
+      })
+    );
+    if (results.some((r) => !r.ok)) {
+      return undefined;
+    }
+  }
+
+  const meta: GeneralStockCloudDetailMeta = {
+    docPrefix: repId,
+    chunkCount: chunks.length,
+    compressed,
+    sig: detailSig,
+  };
+  manifest[repId] = meta;
+  writeLocalJson(DETAIL_UPLOADED_MANIFEST_KEY, manifest);
+  generalDetailSessionCache.set(`${repId}::${detailSig}`, {
+    buckets,
+    ...(pltIlpnPacked ? { pltIlpnPacked } : {}),
+  });
+  return meta;
+}
+
+export async function loadCloudGeneralStockReportDetail(
+  report: GeneralStockFileRecord,
+  panelId: string = DEFAULT_PANEL_ID
+): Promise<{ buckets: GeneralStockCloudBucket[]; pltIlpnPacked?: string } | null> {
+  const meta = report.cloudDetailMeta;
+  if (!meta || !meta.docPrefix || !meta.chunkCount || meta.chunkCount <= 0) {
+    return null;
+  }
+  const cacheKey = `${meta.docPrefix}::${meta.sig}`;
+  if (generalDetailSessionCache.has(cacheKey)) {
+    return generalDetailSessionCache.get(cacheKey) || null;
+  }
+  if (isFirestoreQuotaExceeded()) return null;
+
+  const docId = getTabDocIdForGeneralStock(panelId);
+  const snaps = await Promise.all(
+    Array.from({ length: meta.chunkCount }, (_, idx) => {
+      const chunkRef = doc(db, 'panels', docId, 'report_details', `${meta.docPrefix}__c${idx}`);
+      return readSingleDocQuietly(chunkRef, false);
+    })
+  );
+
+  const parts: string[] = [];
+  for (const snap of snaps) {
+    if (!snap || !snap.exists()) return null;
+    const d = snap.data() as { data?: string; sig?: string };
+    if (!d || typeof d.data !== 'string' || d.data === '-') return null;
+    if (meta.sig && d.sig && d.sig !== meta.sig) return null;
+    parts.push(d.data);
+  }
+
+  try {
+    const jsonStr = await decompressBase64ToUtf8(parts.join(''), Boolean(meta.compressed));
+    const parsed = JSON.parse(jsonStr) as {
+      buckets?: GeneralStockCloudBucket[];
+      pltIlpnPacked?: string;
+    };
+    if (!parsed || !Array.isArray(parsed.buckets)) return null;
+    const result = {
+      buckets: parsed.buckets,
+      ...(typeof parsed.pltIlpnPacked === 'string' && parsed.pltIlpnPacked.trim() !== ''
+        ? { pltIlpnPacked: parsed.pltIlpnPacked }
+        : {}),
+    };
+    generalDetailSessionCache.set(cacheKey, result);
+    return result;
+  } catch (err) {
+    console.warn('Falha ao descomprimir detalhamento do Estoque Geral:', err);
+    return null;
+  }
+}
+
 export async function publishGeneralStockToCloud(
   panelId: string,
   reports: GeneralStockFileRecord[],
@@ -2207,17 +2585,46 @@ export async function publishGeneralStockToCloud(
     await saveCloudDeParaMapping(mapping, safeOwnerUid);
   }
 
-  // 2. Save Estoque Geral consolidated summaries in 1 single doc for the tab
+  // 2. Save Estoque Geral consolidated summaries in 1 single doc + compressed detail chunks for latest reports
   const ordered = deduplicateGeneralStockFilesByReportDate(reports);
   const reportHashes = new Map<string, string>();
   const compactReports: CloudGeneralStockReportDoc[] = [];
 
-  for (const rep of ordered) {
+  for (let idx = 0; idx < ordered.length; idx++) {
+    const rep = ordered[idx]!;
     const repId = sanitizeFirestoreId(rep.id);
-    reportHashes.set(repId, computeGeneralStockReportHash(rep, mapping));
-    compactReports.push(
-      compactGeneralStockReportForCloud(rep, mapping, safePanelId, safeOwnerUid)
+    const repHash = computeGeneralStockReportHash(rep, mapping);
+    reportHashes.set(repId, repHash);
+
+    const payloadData = buildGeneralStockCloudPayloadData(rep, mapping);
+    const summaryBuckets = aggregateGeneralBucketsByDateAndCategory(payloadData.buckets);
+    const compactDoc = compactGeneralStockReportForCloud(rep, mapping, safePanelId, safeOwnerUid);
+
+    const isRecentForFullDetail = idx === ordered.length - 1;
+    const hasRichLocalDetail = Boolean(
+      (payloadData.pltIlpnPacked && payloadData.pltIlpnPacked.trim() !== '') ||
+        payloadData.buckets.length > summaryBuckets.length
     );
+
+    if (isRecentForFullDetail && hasRichLocalDetail) {
+      const detailSig = `${repHash}::b${payloadData.buckets.length}::p${payloadData.pltIlpnPacked?.length || 0}`;
+      const uploadedMeta = await uploadGeneralReportDetailChunks(
+        docId,
+        repId,
+        detailSig,
+        payloadData.buckets,
+        payloadData.pltIlpnPacked
+      );
+      if (uploadedMeta) {
+        compactDoc.detailMeta = uploadedMeta;
+      } else if (rep.cloudDetailMeta) {
+        compactDoc.detailMeta = rep.cloudDetailMeta;
+      }
+    } else if (rep.cloudDetailMeta) {
+      compactDoc.detailMeta = rep.cloudDetailMeta;
+    }
+
+    compactReports.push(compactDoc);
   }
 
   const bundle = fitGeneralBundleUnderLimit({
@@ -2226,13 +2633,21 @@ export async function publishGeneralStockToCloud(
     tab: 'estoque_geral',
     ownerUid: safeOwnerUid,
     isPublished: true,
+    formatVersion: GENERAL_STOCK_BUNDLE_FORMAT_VERSION,
     reports: compactReports,
   });
 
   const ref = doc(db, 'panels', docId);
   const writeRes = await writeSingleDocWithStatus(ref, bundle as unknown as Record<string, unknown>);
-  if (!writeRes.ok && !writeRes.quotaExceeded) {
-    throw writeRes.error || new Error('Falha ao publicar Estoque Geral na nuvem.');
+  if (!writeRes.ok) {
+    throw (
+      writeRes.error ||
+      new Error(
+        writeRes.quotaExceeded
+          ? 'resource-exhausted'
+          : 'Falha ao publicar Estoque Geral na nuvem.'
+      )
+    );
   }
 
   writeLocalJson(cacheKey, bundle);

@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -8,6 +8,7 @@ import {
   Download,
   Eye,
   FileSpreadsheet,
+  Loader2,
   Search,
   ShieldAlert,
   Upload,
@@ -52,6 +53,8 @@ interface GeneralStockDashboardProps {
   onSelectReport: (reportId: string) => void;
   onRequestUploadReport: () => void;
   onRequestUploadMapping: () => void;
+  onEnsureReportDetail?: (report: GeneralStockFileRecord) => Promise<GeneralStockFileRecord | null>;
+  isLoadingReportDetail?: boolean;
   readOnly?: boolean;
   accentHex?: string;
   accentSoftHex?: string;
@@ -79,6 +82,8 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
   onSelectReport,
   onRequestUploadReport,
   onRequestUploadMapping,
+  onEnsureReportDetail,
+  isLoadingReportDetail = false,
   readOnly = false,
   accentHex = '#3B82F6',
   accentSoftHex = '#60A5FA',
@@ -117,6 +122,37 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
   const effectiveReport = useMemo(() => {
     return activeReport || (reports && reports.length > 0 ? reports[reports.length - 1] : null);
   }, [activeReport, reports]);
+
+  const onEnsureReportDetailRef = useRef(onEnsureReportDetail);
+  onEnsureReportDetailRef.current = onEnsureReportDetail;
+  const attemptedDetailSigRef = useRef<string>('');
+
+  useEffect(() => {
+    const ensureFn = onEnsureReportDetailRef.current;
+    if (!effectiveReport || !ensureFn) return;
+    if (!effectiveReport.cloudDetailMeta || effectiveReport.cloudDetailMeta.chunkCount <= 0) return;
+    const hasRawSheetRows = Boolean(
+      effectiveReport.workbook?.sheets?.[effectiveReport.selectedSheetIndex ?? 0]?.rows?.length
+    );
+    const firstPackedLine = effectiveReport.pltIlpnPacked
+      ? effectiveReport.pltIlpnPacked.slice(
+          0,
+          effectiveReport.pltIlpnPacked.indexOf('\n') >= 0
+            ? effectiveReport.pltIlpnPacked.indexOf('\n')
+            : undefined
+        )
+      : '';
+    const hasFullPackedIndex = firstPackedLine.split('\t').length >= 10;
+    if (hasRawSheetRows || hasFullPackedIndex) return;
+    const attemptKey = `${effectiveReport.id}::${effectiveReport.cloudDetailMeta.sig}`;
+    if (attemptedDetailSigRef.current === attemptKey) return;
+    attemptedDetailSigRef.current = attemptKey;
+    void ensureFn(effectiveReport);
+  }, [
+    effectiveReport?.id,
+    effectiveReport?.cloudDetailMeta?.sig,
+    effectiveReport?.pltIlpnPacked,
+  ]);
 
   const reportKey = effectiveReport?.id || '';
   const [dateSelectionState, setDateSelectionState] = useState<{
@@ -455,9 +491,22 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
         filterParts.push(`Busca: "${positionSearch.trim()}"`);
       }
 
+      let reportForExport = effectiveReport;
+      if (
+        onEnsureReportDetail &&
+        effectiveReport.cloudDetailMeta &&
+        effectiveReport.cloudDetailMeta.chunkCount > 0 &&
+        !effectiveReport.pltIlpnPacked
+      ) {
+        const hydrated = await onEnsureReportDetail(effectiveReport);
+        if (hydrated) {
+          reportForExport = hydrated;
+        }
+      }
+
       await exportGeneralStockPositionToExcel({
         category: auditCategory,
-        report: effectiveReport,
+        report: reportForExport,
         mapping,
         viewMode,
         reportDateLabel: formatIsoDatePtBr(reportIso),
@@ -1136,6 +1185,17 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                 : '';
               const hasFullPackedIndex = firstPackedLine.split('\t').length >= 10;
               if (hasRawSheetRows || hasFullPackedIndex) return null;
+              if (isLoadingReportDetail) {
+                return (
+                  <div className="flex items-center gap-2.5 border-b border-[#56D0E8]/20 bg-[#56D0E8]/[0.07] px-6 py-2.5 text-[11.5px] text-[#8BE2EE]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    <span>
+                      Carregando detalhamento completo das posições,{' '}
+                      <strong>PLT (P), ILPN (E), Commodities (G) e Departamento (K)</strong>...
+                    </span>
+                  </div>
+                );
+              }
               return (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DFC48F]/20 bg-[#DFC48F]/[0.07] px-6 py-2.5 text-[11.5px] text-[#F3E1B9]">
                   <span>

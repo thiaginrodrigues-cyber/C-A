@@ -363,11 +363,30 @@ export function exportTransientTabToExcel(params: {
     const bucket = tierBuckets[key];
     const sortedPos = Array.from(bucket.positions.values()).sort((a, b) => b.qty - a.qty);
     for (const p of sortedPos) {
+      const grpComms = Array.from(
+        new Set(
+          p.records
+            .flatMap((rec) => (rec.commodity ? rec.commodity.split(/\s*\/\s*|\n/) : []))
+            .map((v) => v.trim())
+            .filter(Boolean)
+        )
+      ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+      const grpDepts = Array.from(
+        new Set(
+          p.records
+            .flatMap((rec) => (rec.department ? rec.department.split(/\s*\/\s*|\n/) : []))
+            .map((v) => v.trim())
+            .filter(Boolean)
+        )
+      ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+
       const parentRow: Record<string, string | number> = {
         'Faixa de Alerta': bucket.label,
         'Posição / Local': p.position,
         ILPN: '—',
         PLT: '—',
+        Commodities: grpComms.length > 0 ? grpComms.join(' / ') : '—',
+        Departamento: grpDepts.length > 0 ? grpDepts.join(' / ') : '—',
         Local: p.position,
         Data: '—',
       };
@@ -384,6 +403,8 @@ export function exportTransientTabToExcel(params: {
           'Posição / Local': rec.rawPosition,
           ILPN: rec.ilpn?.trim() ? rec.ilpn : '-',
           PLT: rec.plt?.trim() ? rec.plt : '-',
+          Commodities: rec.commodity?.trim() ? rec.commodity.trim() : '-',
+          Departamento: rec.department?.trim() ? rec.department.trim() : '-',
           Local: p.position,
           Data: rec.dateLabel,
         };
@@ -418,6 +439,8 @@ export function exportTransientTabToExcel(params: {
         'Posição Original': r.rawPosition,
         ILPN: r.ilpn?.trim() ? r.ilpn : '-',
         PLT: r.plt?.trim() ? r.plt : '-',
+        Commodities: r.commodity?.trim() ? r.commodity.trim() : '-',
+        Departamento: r.department?.trim() ? r.department.trim() : '-',
         'Posição Normalizada': r.normalizedCode,
       };
       if (includePickingFamilies) row['Família'] = r.family;

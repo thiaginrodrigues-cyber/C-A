@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -91,6 +91,7 @@ interface OverviewDashboardProps {
   accentSoftHex?: string;
   generalStockFiles?: GeneralStockFileRecord[];
   c1KardexFiles?: C1KardexFileRecord[];
+  onEnsureGeneralDetail?: (report: GeneralStockFileRecord) => Promise<unknown>;
 }
 
 interface LocationCardItem {
@@ -209,6 +210,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   accentSoftHex = '#60A5FA',
   generalStockFiles = [],
   c1KardexFiles = [],
+  onEnsureGeneralDetail,
 }) => {
   const uid = useId();
   const [highlightedCode, setHighlightedCode] = useState<string | null>(null);
@@ -229,6 +231,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   const [tierModalLocFilter, setTierModalLocFilter] = useState<string>('ALL');
   const [isExportingTierExcel, setIsExportingTierExcel] = useState(false);
   const [expandedPltKeys, setExpandedPltKeys] = useState<Record<string, boolean>>({});
+  const attemptedGeneralDetailSigRef = useRef<string>('');
 
   const openTierModal = (tierKey: ActiveTimeAlertTier) => {
     setTierModalSearch('');
@@ -245,6 +248,25 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
   }, [modalTierKey]);
+
+  // Se o link compartilhado abriu diretamente nos Cards dos Prazos do Picking antes de abrir Estoque Geral,
+  // hidrata o detalhe compacto (somente leitura) do Estoque Geral para cruzar ILPN (Coluna E) -> Commodities (G) / Depto (K).
+  useEffect(() => {
+    if ((!modalTierKey && !auditLocation) || !onEnsureGeneralDetail) return;
+    if (!generalStockFiles || generalStockFiles.length === 0) return;
+    const latestWithCloudDetail = [...generalStockFiles]
+      .reverse()
+      .find(
+        (r) =>
+          Boolean(r.cloudDetailMeta && r.cloudDetailMeta.chunkCount > 0) &&
+          !r.pltIlpnPacked
+      );
+    if (!latestWithCloudDetail) return;
+    const sig = `${latestWithCloudDetail.id}::${latestWithCloudDetail.cloudDetailMeta?.sig || ''}`;
+    if (attemptedGeneralDetailSigRef.current === sig) return;
+    attemptedGeneralDetailSigRef.current = sig;
+    void onEnsureGeneralDetail(latestWithCloudDetail);
+  }, [modalTierKey, auditLocation, generalStockFiles, onEnsureGeneralDetail]);
 
   const {
     orderedSnapshots,
@@ -403,7 +425,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       uploadedAtIso: string;
       preIndexed?: SheetC1HistoryIndex;
       sheet?: ParsedSheetData;
+      pltIlpnPacked?: string;
       allowTransientFallback?: boolean;
+    }
+
+    interface ExternalMetaSets {
+      commodities: Set<string>;
+      departments: Set<string>;
     }
 
     const normalizeToIsoDate = (raw?: string): string => {
@@ -421,12 +449,114 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       return '';
     };
 
+    const isCleanMetaToken = (val: string | undefined | null): val is string => {
+      if (!val) return false;
+      const t = val.trim();
+      if (!t) return false;
+      const u = t.toUpperCase();
+      return (
+        t !== '-' &&
+        t !== '—' &&
+        t !== '–' &&
+        u !== 'N/A' &&
+        u !== 'NA' &&
+        u !== 'NULL' &&
+        u !== 'UNDEFINED'
+      );
+    };
+
+    const splitCleanMetaTokens = (raw: string | undefined | null): string[] => {
+      if (!isCleanMetaToken(raw)) return [];
+      return raw
+        .split(/\s*\/\s*|\n/)
+        .map((s) => s.trim())
+        .filter((s) => isCleanMetaToken(s));
+    };
+
     const byPlt = new Map<string, C1PltOrigin[]>();
     const byIlpn = new Map<string, C1IlpnOrigin[]>();
+    // Índice cruzado pela referência ILPN (Coluna E) e PLT (Coluna P) -> Commodities (Coluna G) e Departamento (Coluna K)
+    const metaByIlpn = new Map<string, ExternalMetaSets>();
+    const metaByPlt = new Map<string, ExternalMetaSets>();
     // Fallback somente leitura para exibir ILPNs caso o snapshot atual de PICKING tenha sido salvo antes da persistência de ILPNs
     const fallbackPltIlpnsByLocDate = new Map<string, Record<string, number>>();
     const fallbackPltIlpnsGlobal = new Map<string, Record<string, number>>();
     const fallbackLocDateIlpns = new Map<string, Record<string, { qty: number; plt?: string }>>();
+
+    const ingestMetaForKey = (
+      targetMap: Map<string, ExternalMetaSets>,
+      rawCode: string | undefined | null,
+      commTokens: string[],
+      deptTokens: string[],
+      allowNumericAlias = false
+    ) => {
+      if (!isCleanMetaToken(rawCode) || (commTokens.length === 0 && deptTokens.length === 0)) {
+        return;
+      }
+      const upper = rawCode.trim().toUpperCase();
+      const register = (key: string) => {
+        let entry = targetMap.get(key);
+        if (!entry) {
+          entry = { commodities: new Set<string>(), departments: new Set<string>() };
+          targetMap.set(key, entry);
+        }
+        for (const c of commTokens) entry.commodities.add(c);
+        for (const d of deptTokens) entry.departments.add(d);
+      };
+      register(upper);
+      if (allowNumericAlias && /^0+\d+$/.test(upper)) {
+        const stripped = upper.replace(/^0+/, '');
+        if (stripped && stripped !== upper) register(stripped);
+      }
+    };
+
+    const lookupMetaByIlpnOrPlt = (
+      ilpnCode?: string,
+      pltCode?: string
+    ): { commodities: string[]; departments: string[] } => {
+      const commSet = new Set<string>();
+      const deptSet = new Set<string>();
+
+      const addFrom = (entry: ExternalMetaSets | undefined) => {
+        if (!entry) return;
+        for (const c of entry.commodities) commSet.add(c);
+        for (const d of entry.departments) deptSet.add(d);
+      };
+
+      // Prioridade 1: referência direta pelo ILPN da Coluna E
+      if (isCleanMetaToken(ilpnCode)) {
+        const upper = ilpnCode.trim().toUpperCase();
+        const exact = metaByIlpn.get(upper);
+        if (exact) {
+          addFrom(exact);
+        } else if (/^0+\d+$/.test(upper)) {
+          addFrom(metaByIlpn.get(upper.replace(/^0+/, '')));
+        }
+      }
+
+      // Prioridade 2: fallback pelo PLT (Coluna P) apenas para o que não veio pelo ILPN
+      if ((commSet.size === 0 || deptSet.size === 0) && isCleanMetaToken(pltCode)) {
+        const pltUpper = pltCode.trim().toUpperCase();
+        const pltEntry = metaByPlt.get(pltUpper);
+        if (pltEntry) {
+          if (commSet.size === 0) {
+            for (const c of pltEntry.commodities) commSet.add(c);
+          }
+          if (deptSet.size === 0) {
+            for (const d of pltEntry.departments) deptSet.add(d);
+          }
+        }
+      }
+
+      return {
+        commodities: Array.from(commSet).sort((a, b) =>
+          a.localeCompare(b, 'pt-BR', { numeric: true })
+        ),
+        departments: Array.from(deptSet).sort((a, b) =>
+          a.localeCompare(b, 'pt-BR', { numeric: true })
+        ),
+      };
+    };
 
     if (!isPickingC1KardexEnabled) {
       return {
@@ -436,6 +566,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         fallbackPltIlpnsByLocDate,
         fallbackPltIlpnsGlobal,
         fallbackLocDateIlpns,
+        lookupMetaByIlpnOrPlt,
       };
     }
 
@@ -450,13 +581,17 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       const sheet =
         report.workbook?.sheets[report.selectedSheetIndex ?? 0] || report.workbook?.sheets[0];
       const preIndexed = report.c1HistoryIndex || sheet?.c1HistoryIndex;
-      if (!preIndexed && (!sheet || !sheet.rows || sheet.rows.length === 0)) continue;
+      const pltIlpnPacked = report.pltIlpnPacked;
+      if (!preIndexed && !pltIlpnPacked && (!sheet || !sheet.rows || sheet.rows.length === 0)) {
+        continue;
+      }
       sources.push({
         reportDateIso,
         reportDateLabel,
         uploadedAtIso: report.uploadedAtIso || '',
         preIndexed,
         sheet,
+        pltIlpnPacked,
         allowTransientFallback: true,
       });
     }
@@ -505,6 +640,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         fallbackPltIlpnsByLocDate,
         fallbackPltIlpnsGlobal,
         fallbackLocDateIlpns,
+        lookupMetaByIlpnOrPlt,
       };
     }
 
@@ -587,7 +723,14 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     let capturedLatestTransientFallback = false;
 
     for (const src of sources) {
-      const { reportDateIso, reportDateLabel, preIndexed, sheet, allowTransientFallback } = src;
+      const {
+        reportDateIso,
+        reportDateLabel,
+        preIndexed,
+        sheet,
+        pltIlpnPacked,
+        allowTransientFallback,
+      } = src;
 
       // 1) Ingestão instantânea a partir do índice C1- preservado no arquivo/IndexedDB
       if (preIndexed) {
@@ -619,6 +762,25 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         }
       }
 
+      // 1.5) Ingestão do índice compacto do Estoque Geral (pltIlpnPacked):
+      // Cruza ILPN (Coluna E) e PLT (Coluna P) -> Commodities (Coluna G) e Departamento (Coluna K)
+      if (typeof pltIlpnPacked === 'string' && pltIlpnPacked.length > 0) {
+        const lines = pltIlpnPacked.split('\n');
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          if (!line) continue;
+          const parts = line.split('\t');
+          if (parts.length < 9) continue;
+          const packedPlt = parts[3];
+          const packedIlpn = parts[4];
+          const commTokens = splitCleanMetaTokens(parts[8]);
+          const deptTokens = splitCleanMetaTokens(parts[9]);
+          if (commTokens.length === 0 && deptTokens.length === 0) continue;
+          ingestMetaForKey(metaByIlpn, packedIlpn, commTokens, deptTokens, true);
+          ingestMetaForKey(metaByPlt, packedPlt, commTokens, deptTokens, false);
+        }
+      }
+
       // 2) Varredura das linhas brutas (rows) caso o arquivo tenha a planilha completa carregada
       if (!sheet || !sheet.rows || sheet.rows.length === 0) continue;
 
@@ -630,15 +792,25 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         const row = sheet.rows[r];
         if (!row || row.every((c) => (c?.formatted ?? '').trim() === '')) continue;
 
+        // Indexa sempre a referência ILPN (Coluna E) e PLT (Coluna P) -> Commodities (G) e Departamento (K)
+        const rowIlpn =
+          normalizeIlpnCode(row[ilpnIdx]) ||
+          (ilpnIdx !== 4 ? normalizeIlpnCode(row[4]) : null);
+        const rowPlt = normalizePltCode(row[pltIdx]);
+        const rowCommTokens = splitCleanMetaTokens(normalizeIlpnCode(row[6]));
+        const rowDeptTokens = splitCleanMetaTokens(normalizeIlpnCode(row[10]));
+        if (rowCommTokens.length > 0 || rowDeptTokens.length > 0) {
+          ingestMetaForKey(metaByIlpn, rowIlpn, rowCommTokens, rowDeptTokens, true);
+          ingestMetaForKey(metaByPlt, rowPlt, rowCommTokens, rowDeptTokens, false);
+        }
+
         const rawPos = (row[2]?.formatted || String(row[2]?.raw ?? '')).trim(); // Coluna C = Location ID
         if (!rawPos) continue;
 
         // Antes de ignorar posições "C1-", indexar no Kardex somente leitura
         if (isC1Position(rawPos)) {
-          const pltCode = normalizePltCode(row[pltIdx]);
-          const ilpnCode = normalizeIlpnCode(row[ilpnIdx]);
-          const cleanPlt = pltCode ? pltCode.trim().toUpperCase() : undefined;
-          const cleanIlpn = ilpnCode ? ilpnCode.trim().toUpperCase() : undefined;
+          const cleanPlt = rowPlt ? rowPlt.trim().toUpperCase() : undefined;
+          const cleanIlpn = rowIlpn ? rowIlpn.trim().toUpperCase() : undefined;
 
           if (cleanPlt) {
             ingestPltC1(cleanPlt, rawPos.trim(), reportDateIso, reportDateLabel);
@@ -678,10 +850,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
           reportHadTransientRows = true;
 
-          const ilpnCode = normalizeIlpnCode(row[ilpnIdx]);
+          const ilpnCode = rowIlpn;
           if (!ilpnCode) continue;
 
-          const pltCode = normalizePltCode(row[pltIdx]) ?? undefined;
+          const pltCode = rowPlt ?? undefined;
           const parsedColS = parseFlexibleDate(row[18]);
           const dateKey = parsedColS.isCalendarDate ? parsedColS.key : reportDateIso;
 
@@ -731,6 +903,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       fallbackPltIlpnsByLocDate,
       fallbackPltIlpnsGlobal,
       fallbackLocDateIlpns,
+      lookupMetaByIlpnOrPlt,
     };
   }, [
     generalStockFiles,
@@ -881,32 +1054,42 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
       const cleanPlt = isValidCodeString(rec.plt) ? rec.plt.trim() : undefined;
       const cleanIlpn = isValidCodeString(rec.ilpn) ? rec.ilpn.trim() : undefined;
-      const cleanCommodity = isValidCodeString(rec.commodity) ? rec.commodity.trim() : undefined;
-      const cleanDepartment = isValidCodeString(rec.department) ? rec.department.trim() : undefined;
+      const commodityTokens = isValidCodeString(rec.commodity)
+        ? rec.commodity
+            .split(/\s*\/\s*|\n/)
+            .map((t) => t.trim())
+            .filter((t) => isValidCodeString(t))
+        : [];
+      const departmentTokens = isValidCodeString(rec.department)
+        ? rec.department
+            .split(/\s*\/\s*|\n/)
+            .map((t) => t.trim())
+            .filter((t) => isValidCodeString(t))
+        : [];
 
-      if (cleanCommodity) dlExisting.commodities.add(cleanCommodity);
-      if (cleanDepartment) dlExisting.departments.add(cleanDepartment);
+      for (const token of commodityTokens) dlExisting.commodities.add(token);
+      for (const token of departmentTokens) dlExisting.departments.add(token);
 
-      if (cleanPlt && (cleanCommodity || cleanDepartment)) {
+      if (cleanPlt && (commodityTokens.length > 0 || departmentTokens.length > 0)) {
         if (!dlExisting.pltMeta[cleanPlt]) {
           dlExisting.pltMeta[cleanPlt] = {
             commodities: new Set<string>(),
             departments: new Set<string>(),
           };
         }
-        if (cleanCommodity) dlExisting.pltMeta[cleanPlt]!.commodities.add(cleanCommodity);
-        if (cleanDepartment) dlExisting.pltMeta[cleanPlt]!.departments.add(cleanDepartment);
+        for (const token of commodityTokens) dlExisting.pltMeta[cleanPlt]!.commodities.add(token);
+        for (const token of departmentTokens) dlExisting.pltMeta[cleanPlt]!.departments.add(token);
       }
 
-      if (cleanIlpn && (cleanCommodity || cleanDepartment)) {
+      if (cleanIlpn && (commodityTokens.length > 0 || departmentTokens.length > 0)) {
         if (!dlExisting.ilpnMeta[cleanIlpn]) {
           dlExisting.ilpnMeta[cleanIlpn] = {
             commodities: new Set<string>(),
             departments: new Set<string>(),
           };
         }
-        if (cleanCommodity) dlExisting.ilpnMeta[cleanIlpn]!.commodities.add(cleanCommodity);
-        if (cleanDepartment) dlExisting.ilpnMeta[cleanIlpn]!.departments.add(cleanDepartment);
+        for (const token of commodityTokens) dlExisting.ilpnMeta[cleanIlpn]!.commodities.add(token);
+        for (const token of departmentTokens) dlExisting.ilpnMeta[cleanIlpn]!.departments.add(token);
       }
 
       if (rec.plts && typeof rec.plts === 'object') {
@@ -998,6 +1181,116 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           const sortedIlpns: Record<string, { qty: number; plt?: string }> = {};
           for (const [ilpnCode, info] of sortedIlpnsEntries) {
             sortedIlpns[ilpnCode] = info;
+          }
+
+          const ensurePltMeta = (code: string) => {
+            if (!dl.pltMeta[code]) {
+              dl.pltMeta[code] = {
+                commodities: new Set<string>(),
+                departments: new Set<string>(),
+              };
+            }
+            return dl.pltMeta[code]!;
+          };
+
+          const ensureIlpnMeta = (code: string) => {
+            if (!dl.ilpnMeta[code]) {
+              dl.ilpnMeta[code] = {
+                commodities: new Set<string>(),
+                departments: new Set<string>(),
+              };
+            }
+            return dl.ilpnMeta[code]!;
+          };
+
+          // Enriquecimento automático pela referência ILPN (Coluna E) -> Commodities (G) e Departamento (K)
+          if (isPickingC1KardexEnabled) {
+            // 1) ILPNs diretos na data
+            for (const [ilpnCode, info] of sortedIlpnsEntries) {
+              const existing = dl.ilpnMeta[ilpnCode];
+              const missingComm = !existing || existing.commodities.size === 0;
+              const missingDept = !existing || existing.departments.size === 0;
+              if (missingComm || missingDept) {
+                const ext = c1KardexData.lookupMetaByIlpnOrPlt(ilpnCode, info.plt);
+                if (ext.commodities.length > 0 || ext.departments.length > 0) {
+                  const target = ensureIlpnMeta(ilpnCode);
+                  if (missingComm) {
+                    for (const c of ext.commodities) {
+                      target.commodities.add(c);
+                      dl.commodities.add(c);
+                      if (info.plt) ensurePltMeta(info.plt).commodities.add(c);
+                    }
+                  }
+                  if (missingDept) {
+                    for (const d of ext.departments) {
+                      target.departments.add(d);
+                      dl.departments.add(d);
+                      if (info.plt) ensurePltMeta(info.plt).departments.add(d);
+                    }
+                  }
+                }
+              }
+            }
+
+            // 2) PLTs e seus ILPNs filhos (Coluna E)
+            for (const [pltCode] of sortedEntries) {
+              const childMap = sortedPltIlpns[pltCode];
+              if (childMap) {
+                for (const ilpnCode of Object.keys(childMap)) {
+                  const existingIlpn = dl.ilpnMeta[ilpnCode];
+                  const missingComm = !existingIlpn || existingIlpn.commodities.size === 0;
+                  const missingDept = !existingIlpn || existingIlpn.departments.size === 0;
+                  if (missingComm || missingDept) {
+                    const ext = c1KardexData.lookupMetaByIlpnOrPlt(ilpnCode);
+                    if (ext.commodities.length > 0 || ext.departments.length > 0) {
+                      const targetIlpn = ensureIlpnMeta(ilpnCode);
+                      const targetPlt = ensurePltMeta(pltCode);
+                      if (missingComm) {
+                        for (const c of ext.commodities) {
+                          targetIlpn.commodities.add(c);
+                          targetPlt.commodities.add(c);
+                          dl.commodities.add(c);
+                        }
+                      }
+                      if (missingDept) {
+                        for (const d of ext.departments) {
+                          targetIlpn.departments.add(d);
+                          targetPlt.departments.add(d);
+                          dl.departments.add(d);
+                        }
+                      }
+                    }
+                  } else if (existingIlpn) {
+                    const targetPlt = ensurePltMeta(pltCode);
+                    for (const c of existingIlpn.commodities) targetPlt.commodities.add(c);
+                    for (const d of existingIlpn.departments) targetPlt.departments.add(d);
+                  }
+                }
+              }
+
+              // Fallback por PLT caso o PLT não tenha ILPNs filhos ou algum campo ainda falte
+              const existingPlt = dl.pltMeta[pltCode];
+              const missingPltComm = !existingPlt || existingPlt.commodities.size === 0;
+              const missingPltDept = !existingPlt || existingPlt.departments.size === 0;
+              if (missingPltComm || missingPltDept) {
+                const extPlt = c1KardexData.lookupMetaByIlpnOrPlt(undefined, pltCode);
+                if (extPlt.commodities.length > 0 || extPlt.departments.length > 0) {
+                  const targetPlt = ensurePltMeta(pltCode);
+                  if (missingPltComm) {
+                    for (const c of extPlt.commodities) {
+                      targetPlt.commodities.add(c);
+                      dl.commodities.add(c);
+                    }
+                  }
+                  if (missingPltDept) {
+                    for (const d of extPlt.departments) {
+                      targetPlt.departments.add(d);
+                      dl.departments.add(d);
+                    }
+                  }
+                }
+              }
+            }
           }
 
           const sortAlpha = (s: Set<string>) =>
@@ -2043,7 +2336,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             >
               <div
                 className={`flex h-full w-full flex-col border-l border-white/10 bg-[#101217] text-slate-100 shadow-2xl ${
-                  isPickingC1KardexEnabled ? 'max-w-4xl' : 'max-w-2xl'
+                  isPickingC1KardexEnabled ? 'max-w-5xl' : 'max-w-2xl'
                 }`}
                 onClick={(e) => e.stopPropagation()}
               >
@@ -2092,6 +2385,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                             <th className="py-2 px-3 font-medium">ILPN</th>
                             <th className="py-2 px-3 font-medium">PLT</th>
                             <th className="py-2 px-3 font-medium">Origem C1-</th>
+                            <th className="py-2 px-3 font-medium">Commodities</th>
+                            <th className="py-2 px-3 font-medium">Departamento</th>
                           </>
                         )}
                         <th className="py-2 px-3 font-medium">Dia</th>
@@ -2143,6 +2438,40 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                       {NO_C1_HISTORY_LABEL}
                                     </span>
                                   )}
+                                </td>
+                                <td
+                                  className="max-w-[160px] truncate py-2 px-3 font-mono text-[11px] text-amber-200/90"
+                                  title={
+                                    rec.commodity ||
+                                    c1KardexData
+                                      .lookupMetaByIlpnOrPlt(kardex.ilpn, kardex.plt)
+                                      .commodities.join(' · ') ||
+                                    ''
+                                  }
+                                >
+                                  {rec.commodity ||
+                                    c1KardexData
+                                      .lookupMetaByIlpnOrPlt(kardex.ilpn, kardex.plt)
+                                      .commodities.join(', ') || (
+                                      <span className="text-slate-500">—</span>
+                                    )}
+                                </td>
+                                <td
+                                  className="max-w-[160px] truncate py-2 px-3 font-mono text-[11px] text-violet-200/90"
+                                  title={
+                                    rec.department ||
+                                    c1KardexData
+                                      .lookupMetaByIlpnOrPlt(kardex.ilpn, kardex.plt)
+                                      .departments.join(' · ') ||
+                                    ''
+                                  }
+                                >
+                                  {rec.department ||
+                                    c1KardexData
+                                      .lookupMetaByIlpnOrPlt(kardex.ilpn, kardex.plt)
+                                      .departments.join(', ') || (
+                                      <span className="text-slate-500">—</span>
+                                    )}
                                 </td>
                               </>
                             )}
@@ -2306,13 +2635,90 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             );
           };
 
+          const hasAnyCommodityOrDept = tierRecords.some(
+            (r) =>
+              r.commodities.length > 0 ||
+              r.departments.length > 0 ||
+              Object.values(r.pltMeta || {}).some(
+                (m) => m.commodities.length > 0 || m.departments.length > 0
+              ) ||
+              Object.values(r.ilpnMeta || {}).some(
+                (m) => m.commodities.length > 0 || m.departments.length > 0
+              )
+          );
+
+          const resolveUiRowMeta = (
+            rec: (typeof tierRecords)[number],
+            pltCode?: string,
+            ilpnCode?: string
+          ) => {
+            const ilpnM = ilpnCode ? rec.ilpnMeta?.[ilpnCode] : undefined;
+            const pltM = pltCode ? rec.pltMeta?.[pltCode] : undefined;
+            const commodities =
+              (ilpnM && ilpnM.commodities.length > 0 ? ilpnM.commodities : undefined) ||
+              (pltM && pltM.commodities.length > 0 ? pltM.commodities : undefined) ||
+              rec.commodities ||
+              [];
+            const departments =
+              (ilpnM && ilpnM.departments.length > 0 ? ilpnM.departments : undefined) ||
+              (pltM && pltM.departments.length > 0 ? pltM.departments : undefined) ||
+              rec.departments ||
+              [];
+            return { commodities, departments };
+          };
+
+          const renderMetaListCell = (
+            values: string[],
+            tone: 'amber' | 'violet',
+            compact = false
+          ) => {
+            if (!values || values.length === 0) {
+              return <span className="text-slate-500">—</span>;
+            }
+            const fullText = values.join(' · ');
+            const preview = values.slice(0, 2).join(', ');
+            const extraCount = values.length - 2;
+            const textClass =
+              tone === 'amber'
+                ? compact
+                  ? 'text-amber-200/80'
+                  : 'text-amber-200/95'
+                : compact
+                  ? 'text-violet-200/80'
+                  : 'text-violet-200/95';
+            const badgeClass =
+              tone === 'amber'
+                ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                : 'border-violet-500/30 bg-violet-500/10 text-violet-200';
+            return (
+              <span
+                className="inline-flex max-w-[200px] items-center gap-1.5"
+                title={fullText}
+              >
+                <span className={`truncate ${textClass}`}>{preview}</span>
+                {extraCount > 0 && (
+                  <span
+                    className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${badgeClass}`}
+                  >
+                    +{extraCount}
+                  </span>
+                )}
+              </span>
+            );
+          };
+
+          const listMatchesQuery = (values: string[] | undefined, query: string) =>
+            Boolean(values && values.some((v) => v.toLowerCase().includes(query)));
+
           const q = tierModalSearch.trim().toLowerCase();
           const recordMatchesQuery = (rec: (typeof tierRecords)[number]) => {
             if (!q) return true;
             if (
               rec.rawPosition.toLowerCase().includes(q) ||
               rec.normalizedCode.toLowerCase().includes(q) ||
-              rec.dateLabel.toLowerCase().includes(q)
+              rec.dateLabel.toLowerCase().includes(q) ||
+              listMatchesQuery(rec.commodities, q) ||
+              listMatchesQuery(rec.departments, q)
             ) {
               return true;
             }
@@ -2320,6 +2726,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             if (
               Object.keys(rec.plts).some((pltCode) => {
                 if (pltCode.toLowerCase().includes(q)) return true;
+                const pltM = rec.pltMeta?.[pltCode];
+                if (
+                  listMatchesQuery(pltM?.commodities, q) ||
+                  listMatchesQuery(pltM?.departments, q)
+                ) {
+                  return true;
+                }
                 const childIlpns = rec.pltIlpns[pltCode];
                 if (isPickingC1KardexEnabled) {
                   const pltOrigin = resolvePltOrigin(pltCode, childIlpns, recCutoffIso);
@@ -2328,6 +2741,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 if (childIlpns) {
                   return Object.keys(childIlpns).some((ilpnCode) => {
                     if (ilpnCode.toLowerCase().includes(q)) return true;
+                    const ilpnM = rec.ilpnMeta?.[ilpnCode];
+                    if (
+                      listMatchesQuery(ilpnM?.commodities, q) ||
+                      listMatchesQuery(ilpnM?.departments, q)
+                    ) {
+                      return true;
+                    }
                     if (isPickingC1KardexEnabled) {
                       const ilpnRes = resolveIlpnKardex(ilpnCode, pltCode, recCutoffIso);
                       if (formatC1OriginText(ilpnRes.origin).toLowerCase().includes(q)) return true;
@@ -2342,6 +2762,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             }
             return Object.entries(rec.ilpns).some(([ilpnCode, info]) => {
               if (ilpnCode.toLowerCase().includes(q)) return true;
+              const ilpnM = rec.ilpnMeta?.[ilpnCode];
+              if (
+                listMatchesQuery(ilpnM?.commodities, q) ||
+                listMatchesQuery(ilpnM?.departments, q)
+              ) {
+                return true;
+              }
               const resolved = resolveIlpnKardex(ilpnCode, info.plt, recCutoffIso);
               if (resolved.plt && resolved.plt.toLowerCase().includes(q)) return true;
               if (
@@ -2395,8 +2822,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                       onChange={(e) => setTierModalSearch(e.target.value)}
                       placeholder={
                         isPickingC1KardexEnabled
-                          ? 'Buscar posição, ILPN, PLT, Origem C1- ou data...'
-                          : 'Buscar posição, PLT, local ou data...'
+                          ? 'Buscar posição, ILPN, PLT, Commodities, Depto, C1- ou data...'
+                          : 'Buscar posição, PLT, Commodities, Depto ou data...'
                       }
                       className="h-9 w-64 rounded-lg border border-white/[0.1] bg-white/[0.04] pl-8 pr-8 text-xs text-white placeholder:text-slate-500 focus:border-white/25 focus:outline-none sm:w-80"
                     />
@@ -2874,6 +3301,16 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 )}
               </div>
 
+              {tierRecords.length > 0 && !hasAnyCommodityOrDept && (
+                <div className="border-b border-amber-500/20 bg-amber-500/[0.07] px-6 py-2.5 text-xs text-amber-200/90 shrink-0">
+                  Os arquivos atuais de Picking e Estoque Geral foram importados antes da captura das
+                  colunas <strong className="text-amber-100">G (Commodities)</strong> e{' '}
+                  <strong className="text-amber-100">K (Departamento)</strong>. Reanexe o relatório
+                  do Picking ou do Estoque Geral para cruzar automaticamente pela{' '}
+                  <strong className="text-amber-100">ILPN (Coluna E)</strong>.
+                </div>
+              )}
+
               {tierModalLocFilter !== 'ALL' && (
                 <div className="border-b border-white/[0.06] bg-white/[0.02] px-6 py-2.5 flex items-center justify-between text-xs shrink-0">
                   <span className="font-mono text-slate-300">
@@ -2905,6 +3342,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                         {isPickingC1KardexEnabled && (
                           <th className="py-3 px-4 font-medium">Origem C1-</th>
                         )}
+                        <th className="py-3 px-4 font-medium">Commodities</th>
+                        <th className="py-3 px-4 font-medium">Departamento</th>
                         <th className="py-3 px-4 font-medium">Local</th>
                         <th className="py-3 px-4 font-medium">Data</th>
                         <th className="py-3 px-4 text-right font-medium">Quantidade</th>
@@ -2924,6 +3363,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                           const childRecords = locRecords.filter((r) => recordMatchesQuery(r));
                           const groupPltCount = locRecords.reduce((acc, r) => acc + r.pltCount, 0);
                           const groupIlpnCount = locRecords.reduce((acc, r) => acc + r.ilpnCount, 0);
+                          const groupCommodities = Array.from(
+                            new Set(locRecords.flatMap((r) => r.commodities || []))
+                          ).sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true }));
+                          const groupDepartments = Array.from(
+                            new Set(locRecords.flatMap((r) => r.departments || []))
+                          ).sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true }));
 
                           return (
                             <React.Fragment key={grp.code}>
@@ -2968,6 +3413,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                 {isPickingC1KardexEnabled && (
                                   <td className="py-3 px-4 text-slate-400">—</td>
                                 )}
+                                <td className="py-3 px-4 font-mono text-xs font-normal">
+                                  {renderMetaListCell(groupCommodities, 'amber')}
+                                </td>
+                                <td className="py-3 px-4 font-mono text-xs font-normal">
+                                  {renderMetaListCell(groupDepartments, 'violet')}
+                                </td>
                                 <td className="py-3 px-4 text-slate-300">{grp.code}</td>
                                 <td className="py-3 px-4 text-slate-400">—</td>
                                 <td className="py-3 px-4 text-right tabular-nums text-white">
@@ -3004,6 +3455,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                           info.plt,
                                           recCutoffIso
                                         );
+                                        const rowMeta = resolveUiRowMeta(rec, res.plt, ilpnCode);
+                                        if (
+                                          listMatchesQuery(rowMeta.commodities, q) ||
+                                          listMatchesQuery(rowMeta.departments, q)
+                                        ) {
+                                          return true;
+                                        }
                                         if (res.plt && res.plt.toLowerCase().includes(q)) return true;
                                         return formatC1OriginText(res.origin)
                                           .toLowerCase()
@@ -3016,6 +3474,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                     ? allPltEntries
                                     : allPltEntries.filter(([pltCode]) => {
                                         if (pltCode.toLowerCase().includes(q)) return true;
+                                        const pltRowMeta = resolveUiRowMeta(rec, pltCode);
+                                        if (
+                                          listMatchesQuery(pltRowMeta.commodities, q) ||
+                                          listMatchesQuery(pltRowMeta.departments, q)
+                                        ) {
+                                          return true;
+                                        }
                                         const childIlpns = rec.pltIlpns[pltCode];
                                         if (isPickingC1KardexEnabled) {
                                           const pltOrigin = resolvePltOrigin(
@@ -3030,6 +3495,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                         if (childIlpns) {
                                           return Object.keys(childIlpns).some((ilpnCode) => {
                                             if (ilpnCode.toLowerCase().includes(q)) return true;
+                                            const ilpnRowMeta = resolveUiRowMeta(rec, pltCode, ilpnCode);
+                                            if (
+                                              listMatchesQuery(ilpnRowMeta.commodities, q) ||
+                                              listMatchesQuery(ilpnRowMeta.departments, q)
+                                            ) {
+                                              return true;
+                                            }
                                             if (isPickingC1KardexEnabled) {
                                               const ilpnRes = resolveIlpnKardex(
                                                 ilpnCode,
@@ -3063,6 +3535,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                             info.plt,
                                             recCutoffIso
                                           );
+                                          const rowMeta = resolveUiRowMeta(rec, res.plt, ilpnCode);
+                                          if (
+                                            listMatchesQuery(rowMeta.commodities, q) ||
+                                            listMatchesQuery(rowMeta.departments, q)
+                                          ) {
+                                            return true;
+                                          }
                                           if (res.plt && res.plt.toLowerCase().includes(q)) {
                                             return true;
                                           }
@@ -3113,6 +3592,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                       {isPickingC1KardexEnabled && (
                                         <td className="py-2.5 px-4 font-mono text-slate-500">—</td>
                                       )}
+                                      <td className="py-2.5 px-4 font-mono text-xs">
+                                        {renderMetaListCell(rec.commodities, 'amber')}
+                                      </td>
+                                      <td className="py-2.5 px-4 font-mono text-xs">
+                                        {renderMetaListCell(rec.departments, 'violet')}
+                                      </td>
                                       <td className="py-2.5 px-4 font-mono text-slate-300">
                                         {rec.normalizedCode}
                                       </td>
@@ -3132,6 +3617,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                           info.plt,
                                           recCutoffIso
                                         );
+                                        const ilpnRowMeta = resolveUiRowMeta(rec, resolved.plt, ilpnCode);
                                         return (
                                           <tr
                                             key={`${rec.rowNumber}-${rec.normalizedCode}-${rec.dateKey}-ilpn-${ilpnCode}-${iIdx}`}
@@ -3154,6 +3640,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                             </td>
                                             <td className="py-2 px-4 font-mono text-xs">
                                               {renderC1OriginCell(resolved.origin)}
+                                            </td>
+                                            <td className="py-2 px-4 font-mono text-xs">
+                                              {renderMetaListCell(ilpnRowMeta.commodities, 'amber')}
+                                            </td>
+                                            <td className="py-2 px-4 font-mono text-xs">
+                                              {renderMetaListCell(ilpnRowMeta.departments, 'violet')}
                                             </td>
                                             <td className="py-2 px-4 font-mono text-slate-400">
                                               {rec.normalizedCode}
@@ -3179,28 +3671,42 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                           childIlpnMap,
                                           recCutoffIso
                                         );
+                                        const pltRowMeta = resolveUiRowMeta(rec, pltCode);
                                         const hasChildIlpns =
                                           isPickingC1KardexEnabled && allChildIlpns.length > 0;
+
+                                        const pltMatchesSelf =
+                                          pltCode.toLowerCase().includes(q) ||
+                                          formatC1OriginText(pltOrigin).toLowerCase().includes(q) ||
+                                          listMatchesQuery(pltRowMeta.commodities, q) ||
+                                          listMatchesQuery(pltRowMeta.departments, q);
 
                                         const queryMatchesChildIlpn =
                                           Boolean(q) &&
                                           hasChildIlpns &&
                                           !dateRowMatchesDirectly &&
-                                          !pltCode.toLowerCase().includes(q) &&
-                                          !formatC1OriginText(pltOrigin).toLowerCase().includes(q);
+                                          !pltMatchesSelf;
 
                                         const isExpanded =
                                           hasChildIlpns &&
                                           (Boolean(expandedPltKeys[pltRowKey]) || queryMatchesChildIlpn);
 
                                         const visibleChildIlpns =
-                                          !q ||
-                                          dateRowMatchesDirectly ||
-                                          pltCode.toLowerCase().includes(q) ||
-                                          formatC1OriginText(pltOrigin).toLowerCase().includes(q)
+                                          !q || dateRowMatchesDirectly || pltMatchesSelf
                                             ? allChildIlpns
                                             : allChildIlpns.filter(([ilpnCode]) => {
                                                 if (ilpnCode.toLowerCase().includes(q)) return true;
+                                                const childRowMeta = resolveUiRowMeta(
+                                                  rec,
+                                                  pltCode,
+                                                  ilpnCode
+                                                );
+                                                if (
+                                                  listMatchesQuery(childRowMeta.commodities, q) ||
+                                                  listMatchesQuery(childRowMeta.departments, q)
+                                                ) {
+                                                  return true;
+                                                }
                                                 const ilpnRes = resolveIlpnKardex(
                                                   ilpnCode,
                                                   pltCode,
@@ -3276,6 +3782,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                                   {renderC1OriginCell(pltOrigin)}
                                                 </td>
                                               )}
+                                              <td className="py-2 px-4 font-mono text-xs">
+                                                {renderMetaListCell(pltRowMeta.commodities, 'amber')}
+                                              </td>
+                                              <td className="py-2 px-4 font-mono text-xs">
+                                                {renderMetaListCell(pltRowMeta.departments, 'violet')}
+                                              </td>
                                               <td className="py-2 px-4 font-mono text-slate-400">
                                                 {rec.normalizedCode}
                                               </td>
@@ -3293,6 +3805,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                                   ilpnCode,
                                                   pltCode,
                                                   recCutoffIso
+                                                );
+                                                const childRowMeta = resolveUiRowMeta(
+                                                  rec,
+                                                  pltCode,
+                                                  ilpnCode
                                                 );
                                                 return (
                                                   <tr
@@ -3316,6 +3833,20 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                                         )}
                                                       </td>
                                                     )}
+                                                    <td className="py-1.5 px-4 font-mono text-[11.5px]">
+                                                      {renderMetaListCell(
+                                                        childRowMeta.commodities,
+                                                        'amber',
+                                                        true
+                                                      )}
+                                                    </td>
+                                                    <td className="py-1.5 px-4 font-mono text-[11.5px]">
+                                                      {renderMetaListCell(
+                                                        childRowMeta.departments,
+                                                        'violet',
+                                                        true
+                                                      )}
+                                                    </td>
                                                     <td className="py-1.5 px-4 font-mono text-[11.5px] text-slate-500">
                                                       {rec.normalizedCode}
                                                     </td>
@@ -3339,6 +3870,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                           info.plt,
                                           recCutoffIso
                                         );
+                                        const orphanRowMeta = resolveUiRowMeta(
+                                          rec,
+                                          resolved.plt,
+                                          ilpnCode
+                                        );
                                         return (
                                           <tr
                                             key={`${rec.rowNumber}-${rec.normalizedCode}-${rec.dateKey}-orphan-ilpn-${ilpnCode}-${oIdx}`}
@@ -3361,6 +3897,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                             </td>
                                             <td className="py-2 px-4 font-mono text-xs">
                                               {renderC1OriginCell(resolved.origin)}
+                                            </td>
+                                            <td className="py-2 px-4 font-mono text-xs">
+                                              {renderMetaListCell(orphanRowMeta.commodities, 'amber')}
+                                            </td>
+                                            <td className="py-2 px-4 font-mono text-xs">
+                                              {renderMetaListCell(orphanRowMeta.departments, 'violet')}
                                             </td>
                                             <td className="py-2 px-4 font-mono text-slate-400">
                                               {rec.normalizedCode}
