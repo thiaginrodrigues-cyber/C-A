@@ -50,6 +50,7 @@ interface ConsolidatedRow {
   datas: Set<string>;
   plt: string;
   origensC1: Set<string>;
+  ruas: Set<string>;
   commodities: Set<string>;
   departamentos: Set<string>;
   ilpns: Set<string>;
@@ -126,6 +127,51 @@ function formatOriginWithDate(origemC1?: string, dataC1?: string): string {
   return cleanDate ? `${cleanOrigin} (${cleanDate})` : cleanOrigin;
 }
 
+/**
+ * Extrai a RUA a partir de uma posição (ex.: "C1-A-01-1-P1" -> "Rua A", "RUA 05" -> "Rua 05").
+ */
+export function extractRuaFromPosition(rawPosition: string | undefined | null): string {
+  if (!rawPosition) return '—';
+  const cleaned = rawPosition
+    .replace(/[\u00A0\u200B\uFEFF]/g, ' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toUpperCase();
+  if (!cleaned || cleaned === '-' || cleaned === '—' || cleaned === NO_C1_HISTORY_LABEL.toUpperCase()) {
+    return '—';
+  }
+
+  // Padrão principal: letra(s) logo após C1- (ou C2-, etc.), ex.: C1-A-01-1-P1 -> Rua A
+  const cMatch = cleaned.match(/^C\d+\s*-\s*([A-Z]+)(?:\b|[-_\s]|$)/);
+  if (cMatch?.[1]) {
+    return `Rua ${cMatch[1]}`;
+  }
+
+  // Padrão alternativo quando a própria posição já começa com RUA
+  const ruaMatch = cleaned.match(/^RUA\s*[-_\s]*([A-Z0-9]+)\b/);
+  if (ruaMatch?.[1]) {
+    return `Rua ${ruaMatch[1]}`;
+  }
+
+  return '—';
+}
+
+/**
+ * Resolve a RUA no Picking: prioriza a Origem C1- (ex.: C1-A-01-1-P1 -> Rua A)
+ * e faz fallback para o próprio Local/Posição caso seja um endereço C1- ou RUA.
+ */
+export function resolvePickingRua(
+  origemC1: string | undefined | null,
+  local?: string | undefined | null
+): string {
+  if (isRealC1Origin(origemC1 ?? undefined)) {
+    const fromOrigin = extractRuaFromPosition(origemC1);
+    if (fromOrigin !== '—') return fromOrigin;
+  }
+  return extractRuaFromPosition(local);
+}
+
 function joinWithExcelSafeCap(
   items: string[],
   separator: string,
@@ -172,6 +218,7 @@ function buildConsolidatedRows(
         datas: new Set<string>(),
         plt: cleanPlt,
         origensC1: new Set<string>(),
+        ruas: new Set<string>(),
         commodities: new Set<string>(),
         departamentos: new Set<string>(),
         ilpns: new Set<string>(),
@@ -187,6 +234,11 @@ function buildConsolidatedRows(
 
     if (includeC1Kardex && isRealC1Origin(row.origemC1)) {
       bucket.origensC1.add(originFormatted);
+    }
+
+    const rowRua = resolvePickingRua(includeC1Kardex ? row.origemC1 : undefined, row.local);
+    if (rowRua !== '—') {
+      bucket.ruas.add(rowRua);
     }
 
     if (row.commodities) {
@@ -435,19 +487,33 @@ export async function exportPickingAlertToExcel(
         'Data',
         'PLT',
         'Origem C1-',
+        'RUA',
         'Commodities',
         'Departamento',
         'Qtd ILPNs',
         'ILPNs',
         'Quantidade',
       ]
-    : ['Local', 'Data', 'PLT', 'Commodities', 'Departamento', 'Qtd ILPNs', 'ILPNs', 'Quantidade'];
+    : [
+        'Local',
+        'RUA',
+        'Data',
+        'PLT',
+        'Commodities',
+        'Departamento',
+        'Qtd ILPNs',
+        'ILPNs',
+        'Quantidade',
+      ];
 
   const compactColCount = compactHeaders.length;
-  const compactCommodityColIdx = includeC1Kardex ? 5 : 4;
-  const compactDepartmentColIdx = includeC1Kardex ? 6 : 5;
-  const compactQtdIlpnColIdx = includeC1Kardex ? 7 : 6;
-  const compactIlpnListColIdx = includeC1Kardex ? 8 : 7;
+  const compactDataColIdx = includeC1Kardex ? 2 : 3;
+  const compactPltColIdx = includeC1Kardex ? 3 : 4;
+  const compactRuaColIdx = includeC1Kardex ? 5 : 2;
+  const compactCommodityColIdx = includeC1Kardex ? 6 : 5;
+  const compactDepartmentColIdx = includeC1Kardex ? 7 : 6;
+  const compactQtdIlpnColIdx = includeC1Kardex ? 8 : 7;
+  const compactIlpnListColIdx = includeC1Kardex ? 9 : 8;
   const compactQtyColIdx = compactColCount;
 
   const compactSubtitle = `${subtitleBase}  |  ${consolidated.length.toLocaleString('pt-BR')} linhas consolidadas (de ${detailRows.length.toLocaleString('pt-BR')} registros)`;
@@ -466,6 +532,11 @@ export async function exportPickingAlertToExcel(
       ? consolidated.map((item) => {
           const dataLines = Array.from(item.datas);
           const dataLabel = dataLines.length > 0 ? dataLines.join('\n') : '—';
+          const ruasList = Array.from(item.ruas).sort((a, b) =>
+            a.localeCompare(b, 'pt-BR', { numeric: true })
+          );
+          const ruasDisplay =
+            ruasList.length > 0 ? joinWithExcelSafeCap(ruasList, '\n') : '—';
           const commoditiesList = Array.from(item.commodities).sort((a, b) =>
             a.localeCompare(b, 'pt-BR', { numeric: true })
           );
@@ -496,6 +567,7 @@ export async function exportPickingAlertToExcel(
               1,
               dataLines.length,
               originsList.length || 1,
+              ruasList.length || 1,
               commoditiesList.length || 1,
               departmentsList.length || 1,
               ilpnList.length || 1
@@ -507,6 +579,7 @@ export async function exportPickingAlertToExcel(
               dataLabel,
               item.plt,
               originDisplay,
+              ruasDisplay,
               commoditiesDisplay,
               departmentsDisplay,
               ilpnCount,
@@ -519,6 +592,7 @@ export async function exportPickingAlertToExcel(
             Math.max(
               1,
               dataLines.length,
+              ruasList.length || 1,
               commoditiesList.length || 1,
               departmentsList.length || 1,
               ilpnList.length || 1
@@ -526,6 +600,7 @@ export async function exportPickingAlertToExcel(
           );
           return [
             item.local,
+            ruasDisplay,
             dataLabel,
             item.plt,
             commoditiesDisplay,
@@ -539,8 +614,8 @@ export async function exportPickingAlertToExcel(
           compactRowLineCounts.push(1);
           return [
             includeC1Kardex
-              ? ['Nenhum registro', '—', '—', '—', '—', '—', 0, '—', 0]
-              : ['Nenhum registro', '—', '—', '—', '—', 0, '—', 0],
+              ? ['Nenhum registro', '—', '—', '—', '—', '—', '—', 0, '—', 0]
+              : ['Nenhum registro', '—', '—', '—', '—', '—', 0, '—', 0],
           ];
         })();
 
@@ -569,7 +644,8 @@ export async function exportPickingAlertToExcel(
   });
 
   styleTableHeaderRow(wsCompact, 4, compactColCount);
-  wsCompact.getCell(4, 2).alignment = { vertical: 'middle', horizontal: 'center' };
+  wsCompact.getCell(4, compactDataColIdx).alignment = { vertical: 'middle', horizontal: 'center' };
+  wsCompact.getCell(4, compactRuaColIdx).alignment = { vertical: 'middle', horizontal: 'center' };
   wsCompact.getCell(4, compactQtdIlpnColIdx).alignment = { vertical: 'middle', horizontal: 'right' };
   wsCompact.getCell(4, compactQtyColIdx).alignment = { vertical: 'middle', horizontal: 'right' };
 
@@ -597,11 +673,11 @@ export async function exportPickingAlertToExcel(
       if (c === 1) {
         // Local
         cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
-      } else if (c === 2) {
+      } else if (c === compactDataColIdx) {
         // Data
         cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
         cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' } };
-      } else if (c === 3) {
+      } else if (c === compactPltColIdx) {
         // PLT
         const txt = String(cell.value ?? '');
         cell.font =
@@ -616,6 +692,14 @@ export async function exportPickingAlertToExcel(
         cell.font = hasOrigin
           ? { name: 'Consolas', size: 9.5, bold: true, color: { argb: 'FF047857' } }
           : { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } };
+      } else if (c === compactRuaColIdx) {
+        // RUA extraída da Origem C1- (ou do Local)
+        const txt = String(cell.value ?? '');
+        cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+        cell.font =
+          txt === '—'
+            ? { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } }
+            : { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
       } else if (c === compactCommodityColIdx || c === compactDepartmentColIdx) {
         // Commodities (Col. G) / Departamento (Col. K)
         const txt = String(cell.value ?? '');
@@ -657,14 +741,14 @@ export async function exportPickingAlertToExcel(
     ? computeColumnWidths(
         compactHeaders,
         compactTableRows,
-        [15, 13, 15, 28, 18, 18, 12, 26, 14],
-        [22, 16, 20, 34, 28, 28, 15, 30, 18]
+        [15, 13, 15, 28, 12, 18, 18, 12, 26, 14],
+        [22, 16, 20, 34, 18, 28, 28, 15, 30, 18]
       )
     : computeColumnWidths(
         compactHeaders,
         compactTableRows,
-        [15, 13, 15, 18, 18, 12, 26, 14],
-        [22, 16, 20, 28, 28, 15, 30, 18]
+        [15, 12, 13, 15, 18, 18, 12, 26, 14],
+        [22, 18, 16, 20, 28, 28, 15, 30, 18]
       );
   compactWidths.forEach((w, idx) => {
     wsCompact.getColumn(idx + 1).width = w;
@@ -933,12 +1017,16 @@ export async function exportPickingAlertToExcel(
   });
 
   const detailHeaders = includeC1Kardex
-    ? ['Local', 'Data', 'PLT', 'ILPN', 'Origem C1-', 'Commodities', 'Departamento', 'Quantidade']
-    : ['Local', 'Data', 'PLT', 'ILPN', 'Commodities', 'Departamento', 'Quantidade'];
+    ? ['Local', 'Data', 'PLT', 'ILPN', 'Origem C1-', 'RUA', 'Commodities', 'Departamento', 'Quantidade']
+    : ['Local', 'RUA', 'Data', 'PLT', 'ILPN', 'Commodities', 'Departamento', 'Quantidade'];
 
   const detailColCount = detailHeaders.length;
-  const detailCommodityColIdx = includeC1Kardex ? 6 : 5;
-  const detailDepartmentColIdx = includeC1Kardex ? 7 : 6;
+  const detailDataColIdx = includeC1Kardex ? 2 : 3;
+  const detailPltColIdx = includeC1Kardex ? 3 : 4;
+  const detailIlpnColIdx = includeC1Kardex ? 4 : 5;
+  const detailRuaColIdx = includeC1Kardex ? 6 : 2;
+  const detailCommodityColIdx = includeC1Kardex ? 7 : 6;
+  const detailDepartmentColIdx = includeC1Kardex ? 8 : 7;
   const qtyColIdx = detailColCount;
 
   applyBanner(
@@ -955,6 +1043,7 @@ export async function exportPickingAlertToExcel(
       ? detailRows.map((row) => {
           const commVal = row.commodities || '—';
           const deptVal = row.departamento || '—';
+          const ruaVal = resolvePickingRua(includeC1Kardex ? row.origemC1 : undefined, row.local);
           detailRowLineCounts.push(
             Math.max(1, commVal.split('\n').length, deptVal.split('\n').length)
           );
@@ -965,12 +1054,14 @@ export async function exportPickingAlertToExcel(
                 row.plt || '—',
                 row.ilpn || '—',
                 formatOriginWithDate(row.origemC1, row.dataC1),
+                ruaVal,
                 commVal,
                 deptVal,
                 row.quantidade,
               ]
             : [
                 row.local,
+                ruaVal,
                 row.data,
                 row.plt || '—',
                 row.ilpn || '—',
@@ -983,8 +1074,8 @@ export async function exportPickingAlertToExcel(
           detailRowLineCounts.push(1);
           return [
             includeC1Kardex
-              ? ['Nenhum registro', '—', '—', '—', '—', '—', '—', 0]
-              : ['Nenhum registro', '—', '—', '—', '—', '—', 0],
+              ? ['Nenhum registro', '—', '—', '—', '—', '—', '—', '—', 0]
+              : ['Nenhum registro', '—', '—', '—', '—', '—', '—', 0],
           ];
         })();
 
@@ -1012,7 +1103,8 @@ export async function exportPickingAlertToExcel(
   });
 
   styleTableHeaderRow(wsDetail, 4, detailColCount);
-  wsDetail.getCell(4, 2).alignment = { vertical: 'middle', horizontal: 'center' };
+  wsDetail.getCell(4, detailDataColIdx).alignment = { vertical: 'middle', horizontal: 'center' };
+  wsDetail.getCell(4, detailRuaColIdx).alignment = { vertical: 'middle', horizontal: 'center' };
   wsDetail.getCell(4, qtyColIdx).alignment = { vertical: 'middle', horizontal: 'right' };
 
   const firstDataRow = 5;
@@ -1038,10 +1130,10 @@ export async function exportPickingAlertToExcel(
 
       if (c === 1) {
         cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
-      } else if (c === 2) {
+      } else if (c === detailDataColIdx) {
         cell.alignment = { vertical: 'middle', horizontal: 'center' };
         cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' } };
-      } else if (c === 3 || c === 4) {
+      } else if (c === detailPltColIdx || c === detailIlpnColIdx) {
         const txt = String(cell.value ?? '');
         cell.font =
           txt === '—' || txt.startsWith('Sem ')
@@ -1053,6 +1145,13 @@ export async function exportPickingAlertToExcel(
         cell.font = hasOrigin
           ? { name: 'Consolas', size: 9.5, bold: true, color: { argb: 'FF047857' } }
           : { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } };
+      } else if (c === detailRuaColIdx) {
+        const txt = String(cell.value ?? '');
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        cell.font =
+          txt === '—'
+            ? { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF94A3B8' } }
+            : { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
       } else if (c === detailCommodityColIdx || c === detailDepartmentColIdx) {
         const txt = String(cell.value ?? '');
         cell.alignment = { vertical: 'top', horizontal: 'left', wrapText: true };
@@ -1074,14 +1173,14 @@ export async function exportPickingAlertToExcel(
     ? computeColumnWidths(
         detailHeaders,
         tableRows,
-        [15, 13, 15, 26, 28, 18, 18, 14],
-        [22, 15, 20, 32, 34, 28, 28, 18]
+        [15, 13, 15, 26, 28, 12, 18, 18, 14],
+        [22, 15, 20, 32, 34, 18, 28, 28, 18]
       )
     : computeColumnWidths(
         detailHeaders,
         tableRows,
-        [15, 13, 15, 26, 18, 18, 14],
-        [22, 15, 20, 32, 28, 28, 18]
+        [15, 12, 13, 15, 26, 18, 18, 14],
+        [22, 18, 15, 20, 32, 28, 28, 18]
       );
   detailWidths.forEach((w, idx) => {
     wsDetail.getColumn(idx + 1).width = w;

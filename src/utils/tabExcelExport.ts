@@ -5,6 +5,7 @@ import type {
   TransientRecord,
 } from '../types/warehouse';
 import type { SorterAnalyticsResult } from './sorterEngine';
+import { extractRuaFromPosition } from './pickingAlertExcelExport';
 import { classifyCalendarDateTier } from './timeAlertTiers';
 
 function sanitizeFilePart(raw: string): string {
@@ -383,6 +384,7 @@ export function exportTransientTabToExcel(params: {
       const parentRow: Record<string, string | number> = {
         'Faixa de Alerta': bucket.label,
         'Posição / Local': p.position,
+        RUA: extractRuaFromPosition(p.position),
         ILPN: '—',
         PLT: '—',
         Commodities: grpComms.length > 0 ? grpComms.join(' / ') : '—',
@@ -398,9 +400,14 @@ export function exportTransientTabToExcel(params: {
       alertRows.push(parentRow);
 
       for (const rec of p.records) {
+        const childRua =
+          extractRuaFromPosition(rec.rawPosition) !== '—'
+            ? extractRuaFromPosition(rec.rawPosition)
+            : extractRuaFromPosition(p.position);
         const childRow: Record<string, string | number> = {
           'Faixa de Alerta': '',
           'Posição / Local': rec.rawPosition,
+          RUA: childRua,
           ILPN: rec.ilpn?.trim() ? rec.ilpn : '-',
           PLT: rec.plt?.trim() ? rec.plt : '-',
           Commodities: rec.commodity?.trim() ? rec.commodity.trim() : '-',
@@ -433,10 +440,15 @@ export function exportTransientTabToExcel(params: {
             : tier === 'adjustable_over_7d'
               ? 'Passivo de Ajuste (> 1 Semana)'
               : 'Sem data';
+      const ruaVal =
+        extractRuaFromPosition(r.rawPosition) !== '—'
+          ? extractRuaFromPosition(r.rawPosition)
+          : extractRuaFromPosition(r.normalizedCode);
       const row: Record<string, string | number> = {
         Linha: r.rowNumber,
         Data: r.dateLabel,
         'Posição Original': r.rawPosition,
+        RUA: ruaVal,
         ILPN: r.ilpn?.trim() ? r.ilpn : '-',
         PLT: r.plt?.trim() ? r.plt : '-',
         Commodities: r.commodity?.trim() ? r.commodity.trim() : '-',

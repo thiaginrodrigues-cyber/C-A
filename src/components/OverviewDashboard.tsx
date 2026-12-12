@@ -16,6 +16,8 @@ import {
 } from 'lucide-react';
 import {
   exportPickingAlertToExcel,
+  extractRuaFromPosition,
+  resolvePickingRua,
   type PickingAlertExportDateSummary,
   type PickingAlertExportDetailRow,
   type PickingAlertExportLocalSummary,
@@ -2385,6 +2387,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                             <th className="py-2 px-3 font-medium">ILPN</th>
                             <th className="py-2 px-3 font-medium">PLT</th>
                             <th className="py-2 px-3 font-medium">Origem C1-</th>
+                            <th className="py-2 px-3 font-medium">RUA</th>
                             <th className="py-2 px-3 font-medium">Commodities</th>
                             <th className="py-2 px-3 font-medium">Departamento</th>
                           </>
@@ -2404,6 +2407,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                         const kardex = isPickingC1KardexEnabled
                           ? resolveAuditRecordKardex(rec)
                           : null;
+                        const auditRua = kardex
+                          ? resolvePickingRua(
+                              kardex.origin?.position,
+                              rec.rawPosition || rec.normalizedCode
+                            )
+                          : '—';
                         return (
                           <tr key={`${rec.rowNumber}-${idx}`} className="hover:bg-white/[0.04]">
                             <td className="py-2 pr-3 font-mono text-slate-500 tabular-nums">
@@ -2437,6 +2446,15 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                     <span className="text-slate-500 italic">
                                       {NO_C1_HISTORY_LABEL}
                                     </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-3 font-mono text-[11px] whitespace-nowrap">
+                                  {auditRua !== '—' ? (
+                                    <span className="font-semibold text-emerald-200">
+                                      {auditRua}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">—</span>
                                   )}
                                 </td>
                                 <td
@@ -2707,15 +2725,37 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             );
           };
 
+          const renderRuaCell = (rua: string, compact = false) => {
+            if (!rua || rua === '—') {
+              return <span className="text-slate-500">—</span>;
+            }
+            return (
+              <span
+                className={
+                  compact
+                    ? 'font-mono font-medium text-emerald-200/80 whitespace-nowrap'
+                    : 'font-mono font-semibold text-emerald-200 whitespace-nowrap'
+                }
+              >
+                {rua}
+              </span>
+            );
+          };
+
           const listMatchesQuery = (values: string[] | undefined, query: string) =>
             Boolean(values && values.some((v) => v.toLowerCase().includes(query)));
 
           const q = tierModalSearch.trim().toLowerCase();
           const recordMatchesQuery = (rec: (typeof tierRecords)[number]) => {
             if (!q) return true;
+            const recRua =
+              extractRuaFromPosition(rec.rawPosition) !== '—'
+                ? extractRuaFromPosition(rec.rawPosition)
+                : extractRuaFromPosition(rec.normalizedCode);
             if (
               rec.rawPosition.toLowerCase().includes(q) ||
               rec.normalizedCode.toLowerCase().includes(q) ||
+              recRua.toLowerCase().includes(q) ||
               rec.dateLabel.toLowerCase().includes(q) ||
               listMatchesQuery(rec.commodities, q) ||
               listMatchesQuery(rec.departments, q)
@@ -2737,6 +2777,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 if (isPickingC1KardexEnabled) {
                   const pltOrigin = resolvePltOrigin(pltCode, childIlpns, recCutoffIso);
                   if (formatC1OriginText(pltOrigin).toLowerCase().includes(q)) return true;
+                  if (
+                    resolvePickingRua(pltOrigin?.position, rec.normalizedCode)
+                      .toLowerCase()
+                      .includes(q)
+                  ) {
+                    return true;
+                  }
                 }
                 if (childIlpns) {
                   return Object.keys(childIlpns).some((ilpnCode) => {
@@ -2751,6 +2798,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                     if (isPickingC1KardexEnabled) {
                       const ilpnRes = resolveIlpnKardex(ilpnCode, pltCode, recCutoffIso);
                       if (formatC1OriginText(ilpnRes.origin).toLowerCase().includes(q)) return true;
+                      if (
+                        resolvePickingRua(ilpnRes.origin?.position, rec.normalizedCode)
+                          .toLowerCase()
+                          .includes(q)
+                      ) {
+                        return true;
+                      }
                     }
                     return false;
                   });
@@ -2771,11 +2825,17 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               }
               const resolved = resolveIlpnKardex(ilpnCode, info.plt, recCutoffIso);
               if (resolved.plt && resolved.plt.toLowerCase().includes(q)) return true;
-              if (
-                isPickingC1KardexEnabled &&
-                formatC1OriginText(resolved.origin).toLowerCase().includes(q)
-              ) {
-                return true;
+              if (isPickingC1KardexEnabled) {
+                if (formatC1OriginText(resolved.origin).toLowerCase().includes(q)) {
+                  return true;
+                }
+                if (
+                  resolvePickingRua(resolved.origin?.position, rec.normalizedCode)
+                    .toLowerCase()
+                    .includes(q)
+                ) {
+                  return true;
+                }
               }
               return false;
             });
@@ -2822,8 +2882,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                       onChange={(e) => setTierModalSearch(e.target.value)}
                       placeholder={
                         isPickingC1KardexEnabled
-                          ? 'Buscar posição, ILPN, PLT, Commodities, Depto, C1- ou data...'
-                          : 'Buscar posição, PLT, Commodities, Depto ou data...'
+                          ? 'Buscar posição, RUA, ILPN, PLT, Commodities, Depto, C1- ou data...'
+                          : 'Buscar posição, RUA, PLT, Commodities, Depto ou data...'
                       }
                       className="h-9 w-64 rounded-lg border border-white/[0.1] bg-white/[0.04] pl-8 pr-8 text-xs text-white placeholder:text-slate-500 focus:border-white/25 focus:outline-none sm:w-80"
                     />
@@ -3342,6 +3402,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                         {isPickingC1KardexEnabled && (
                           <th className="py-3 px-4 font-medium">Origem C1-</th>
                         )}
+                        <th className="py-3 px-4 font-medium">RUA</th>
                         <th className="py-3 px-4 font-medium">Commodities</th>
                         <th className="py-3 px-4 font-medium">Departamento</th>
                         <th className="py-3 px-4 font-medium">Local</th>
@@ -3414,6 +3475,9 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                   <td className="py-3 px-4 text-slate-400">—</td>
                                 )}
                                 <td className="py-3 px-4 font-mono text-xs font-normal">
+                                  {renderRuaCell(extractRuaFromPosition(grp.code))}
+                                </td>
+                                <td className="py-3 px-4 font-mono text-xs font-normal">
                                   {renderMetaListCell(groupCommodities, 'amber')}
                                 </td>
                                 <td className="py-3 px-4 font-mono text-xs font-normal">
@@ -3439,10 +3503,15 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                   isPickingC1KardexEnabled &&
                                   allIlpnEntries.length > 0 &&
                                   (rec.family === 'PICSHORT' || allPltEntries.length === 0);
+                                const recBaseRua =
+                                  extractRuaFromPosition(rec.rawPosition) !== '—'
+                                    ? extractRuaFromPosition(rec.rawPosition)
+                                    : extractRuaFromPosition(rec.normalizedCode);
                                 const dateRowMatchesDirectly =
                                   !q ||
                                   rec.rawPosition.toLowerCase().includes(q) ||
                                   rec.normalizedCode.toLowerCase().includes(q) ||
+                                  recBaseRua.toLowerCase().includes(q) ||
                                   rec.dateLabel.toLowerCase().includes(q);
 
                                 const visibleIlpnEntries = isDirectIlpnMode
@@ -3463,6 +3532,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                           return true;
                                         }
                                         if (res.plt && res.plt.toLowerCase().includes(q)) return true;
+                                        if (
+                                          resolvePickingRua(res.origin?.position, rec.normalizedCode)
+                                            .toLowerCase()
+                                            .includes(q)
+                                        ) {
+                                          return true;
+                                        }
                                         return formatC1OriginText(res.origin)
                                           .toLowerCase()
                                           .includes(q);
@@ -3491,6 +3567,16 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                           if (formatC1OriginText(pltOrigin).toLowerCase().includes(q)) {
                                             return true;
                                           }
+                                          if (
+                                            resolvePickingRua(
+                                              pltOrigin?.position,
+                                              rec.normalizedCode
+                                            )
+                                              .toLowerCase()
+                                              .includes(q)
+                                          ) {
+                                            return true;
+                                          }
                                         }
                                         if (childIlpns) {
                                           return Object.keys(childIlpns).some((ilpnCode) => {
@@ -3510,6 +3596,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                               );
                                               if (
                                                 formatC1OriginText(ilpnRes.origin)
+                                                  .toLowerCase()
+                                                  .includes(q) ||
+                                                resolvePickingRua(
+                                                  ilpnRes.origin?.position,
+                                                  rec.normalizedCode
+                                                )
                                                   .toLowerCase()
                                                   .includes(q)
                                               ) {
@@ -3543,6 +3635,16 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                             return true;
                                           }
                                           if (res.plt && res.plt.toLowerCase().includes(q)) {
+                                            return true;
+                                          }
+                                          if (
+                                            resolvePickingRua(
+                                              res.origin?.position,
+                                              rec.normalizedCode
+                                            )
+                                              .toLowerCase()
+                                              .includes(q)
+                                          ) {
                                             return true;
                                           }
                                           return formatC1OriginText(res.origin)
@@ -3593,6 +3695,9 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                         <td className="py-2.5 px-4 font-mono text-slate-500">—</td>
                                       )}
                                       <td className="py-2.5 px-4 font-mono text-xs">
+                                        {renderRuaCell(recBaseRua)}
+                                      </td>
+                                      <td className="py-2.5 px-4 font-mono text-xs">
                                         {renderMetaListCell(rec.commodities, 'amber')}
                                       </td>
                                       <td className="py-2.5 px-4 font-mono text-xs">
@@ -3618,6 +3723,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                           recCutoffIso
                                         );
                                         const ilpnRowMeta = resolveUiRowMeta(rec, resolved.plt, ilpnCode);
+                                        const ilpnRua = resolvePickingRua(
+                                          resolved.origin?.position,
+                                          rec.normalizedCode
+                                        );
                                         return (
                                           <tr
                                             key={`${rec.rowNumber}-${rec.normalizedCode}-${rec.dateKey}-ilpn-${ilpnCode}-${iIdx}`}
@@ -3640,6 +3749,9 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                             </td>
                                             <td className="py-2 px-4 font-mono text-xs">
                                               {renderC1OriginCell(resolved.origin)}
+                                            </td>
+                                            <td className="py-2 px-4 font-mono text-xs">
+                                              {renderRuaCell(ilpnRua)}
                                             </td>
                                             <td className="py-2 px-4 font-mono text-xs">
                                               {renderMetaListCell(ilpnRowMeta.commodities, 'amber')}
@@ -3671,6 +3783,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                           childIlpnMap,
                                           recCutoffIso
                                         );
+                                        const pltRua = resolvePickingRua(
+                                          isPickingC1KardexEnabled ? pltOrigin?.position : undefined,
+                                          rec.normalizedCode
+                                        );
                                         const pltRowMeta = resolveUiRowMeta(rec, pltCode);
                                         const hasChildIlpns =
                                           isPickingC1KardexEnabled && allChildIlpns.length > 0;
@@ -3678,6 +3794,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                         const pltMatchesSelf =
                                           pltCode.toLowerCase().includes(q) ||
                                           formatC1OriginText(pltOrigin).toLowerCase().includes(q) ||
+                                          pltRua.toLowerCase().includes(q) ||
                                           listMatchesQuery(pltRowMeta.commodities, q) ||
                                           listMatchesQuery(pltRowMeta.departments, q);
 
@@ -3712,6 +3829,16 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                                   pltCode,
                                                   recCutoffIso
                                                 );
+                                                if (
+                                                  resolvePickingRua(
+                                                    (ilpnRes.origin || pltOrigin)?.position,
+                                                    rec.normalizedCode
+                                                  )
+                                                    .toLowerCase()
+                                                    .includes(q)
+                                                ) {
+                                                  return true;
+                                                }
                                                 return formatC1OriginText(ilpnRes.origin)
                                                   .toLowerCase()
                                                   .includes(q);
@@ -3783,6 +3910,9 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                                 </td>
                                               )}
                                               <td className="py-2 px-4 font-mono text-xs">
+                                                {renderRuaCell(pltRua)}
+                                              </td>
+                                              <td className="py-2 px-4 font-mono text-xs">
                                                 {renderMetaListCell(pltRowMeta.commodities, 'amber')}
                                               </td>
                                               <td className="py-2 px-4 font-mono text-xs">
@@ -3806,6 +3936,13 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                                   pltCode,
                                                   recCutoffIso
                                                 );
+                                                const childOrigin = ilpnRes.origin || pltOrigin;
+                                                const childRua = resolvePickingRua(
+                                                  isPickingC1KardexEnabled
+                                                    ? childOrigin?.position
+                                                    : undefined,
+                                                  rec.normalizedCode
+                                                );
                                                 const childRowMeta = resolveUiRowMeta(
                                                   rec,
                                                   pltCode,
@@ -3828,11 +3965,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                                     </td>
                                                     {isPickingC1KardexEnabled && (
                                                       <td className="py-1.5 px-4 font-mono text-[11.5px]">
-                                                        {renderC1OriginCell(
-                                                          ilpnRes.origin || pltOrigin
-                                                        )}
+                                                        {renderC1OriginCell(childOrigin)}
                                                       </td>
                                                     )}
+                                                    <td className="py-1.5 px-4 font-mono text-[11.5px]">
+                                                      {renderRuaCell(childRua, true)}
+                                                    </td>
                                                     <td className="py-1.5 px-4 font-mono text-[11.5px]">
                                                       {renderMetaListCell(
                                                         childRowMeta.commodities,
@@ -3870,6 +4008,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                           info.plt,
                                           recCutoffIso
                                         );
+                                        const orphanRua = resolvePickingRua(
+                                          resolved.origin?.position,
+                                          rec.normalizedCode
+                                        );
                                         const orphanRowMeta = resolveUiRowMeta(
                                           rec,
                                           resolved.plt,
@@ -3897,6 +4039,9 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                             </td>
                                             <td className="py-2 px-4 font-mono text-xs">
                                               {renderC1OriginCell(resolved.origin)}
+                                            </td>
+                                            <td className="py-2 px-4 font-mono text-xs">
+                                              {renderRuaCell(orphanRua)}
                                             </td>
                                             <td className="py-2 px-4 font-mono text-xs">
                                               {renderMetaListCell(orphanRowMeta.commodities, 'amber')}
