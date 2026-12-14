@@ -61,7 +61,7 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
               : isRecebimento
                 ? 'RECEBIMENTO · ON HAND, ALLOCATED E QTY ALOCÁVEL'
                 : isExpedicao
-                  ? `${sectorName} · HISTÓRICO DIÁRIO E COMPARATIVO`
+                  ? 'EXPEDIÇÃO · PEÇAS (J), OLPN (B), SKU (C) E PLT (D)'
                   : 'PICKING · POSIÇÕES TRANSITÓRIAS (C, L E S)'}
         </p>
         <h1 className="mt-2 text-2xl font-semibold tracking-tight text-white sm:text-3xl [text-wrap:balance]">
@@ -72,7 +72,7 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
               : isRecebimento
                 ? 'Painel de Recebimento · Saldos por Setor e Alertas de Prazo'
                 : isSector
-                  ? 'Painel de Expedição e Comparativo de Extrações'
+                  ? 'Painel de Expedição · Visão Geral e Vínculo PLT → OLPN → SKU'
                   : 'Painel de Posições Transitórias e Comparativo de Extrações'}
         </h1>
         <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-400">
@@ -101,9 +101,12 @@ export const FileDropZone: React.FC<FileDropZoneProps> = ({
             </>
           ) : isExpedicao ? (
             <>
-              Anexe suas planilhas diárias de <span className="text-slate-200">{sectorName}</span> em qualquer extensão Excel ou CSV. O painel identifica automaticamente posição/setor, quantidade e data, gravando o{' '}
-              <span className="text-slate-200">Histórico Diário</span> e o comparativo de{' '}
-              <span className="text-slate-200">Recuperados e Pendentes</span> entre extrações.
+              Anexe sua planilha de <span className="text-slate-200">{sectorName}</span> em qualquer extensão Excel ou CSV. O painel lê automaticamente a soma de{' '}
+              <span className="font-mono text-slate-200">Peças (Col. J)</span> e a contagem única (sem duplicadas) de{' '}
+              <span className="font-mono text-slate-200">OLPN (Col. B)</span>,{' '}
+              <span className="font-mono text-slate-200">SKUs (Col. C)</span> e{' '}
+              <span className="font-mono text-slate-200">Pallets / PLT (Col. D)</span>, vinculando{' '}
+              <span className="text-slate-200">PLT → OLPN → SKU</span>.
             </>
           ) : (
             <>

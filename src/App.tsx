@@ -39,6 +39,7 @@ import {
   subscribeQuotaExceeded,
 } from './firebase';
 import { DateMultiPicker, type AvailableDateOption } from './components/DateMultiPicker';
+import { ExpedicaoDashboard } from './components/ExpedicaoDashboard';
 import { FileDropZone } from './components/FileDropZone';
 import { GeneralStockDashboard } from './components/GeneralStockDashboard';
 import {
@@ -53,6 +54,7 @@ import { SorterDashboard, type SorterSubTab } from './components/SorterDashboard
 import type {
   C1KardexFileRecord,
   CriteriaConfig,
+  ExpedicaoCloudSummary,
   GeneralStockFileRecord,
   GeneralStockMappingConfig,
   GlobalFilterState,
@@ -73,11 +75,16 @@ import {
   extractTransientData,
   filterExtractionResult,
   findBestInventorySheetIndex,
-  findBestSectorSheetIndex,
   formatPtBrNumber,
   getSheetColumns,
   parseSpreadsheetFile,
 } from './utils/excelParser';
+import {
+  exportExpedicaoToExcel,
+  extractExpedicaoFromSheet,
+  findBestExpedicaoSheetIndex,
+  getExpedicaoSummaryFromSnapshot,
+} from './utils/expedicaoEngine';
 import {
   applyOngoingDayCutoff,
   extractTransientDataForSnapshot,
@@ -334,7 +341,7 @@ function computeSectorSnapshotDerived(
         positionMatchMode: defaultPositionMode,
       };
   const activeSheet = workbook?.sheets[selectedSheetIndex] || null;
-  if (!computeExtraction) {
+  if (!computeExtraction || defaultPositionMode === 'expedicao') {
     return {
       orderedSnapshots,
       latestSnapshot,
@@ -2234,11 +2241,11 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     }
   };
 
-  // Auto-sync only when a cloud tab has never been published yet (prevents mount write-storms on Enterprise write-unit quota)
+  // Auto-sync PICKING whenever local data or bundle format version differs from cloud (deterministic hash = 0 writes on reload)
   useEffect(() => {
     if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
     if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.picking) return;
-    if (!needsCloudPublish || isSyncingCloud || hasCloudPanel) return;
+    if (!needsCloudPublish || isSyncingCloud) return;
     const ownerUid = getEffectiveOwnerUid(cloudPanelOwnerUid);
     const attemptKey = `${ownerUid}::${snapshotSyncSignature}`;
     if (lastAutoSyncKeyRef.current === attemptKey) return;
@@ -2251,16 +2258,15 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     storageReady,
     currentUser,
     needsCloudPublish,
-    hasCloudPanel,
     snapshotSyncSignature,
     quotaExceeded,
   ]);
 
-  // Auto-sync compact C1- Kardex history only when cloud Kardex is empty
+  // Auto-sync compact C1- Kardex history whenever signature differs from cloud (deterministic sig = 0 writes on reload)
   useEffect(() => {
     if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
     if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.c1Kardex) return;
-    if (!needsC1KardexPublish || isSyncingC1Kardex || Boolean(cloudC1KardexSig)) return;
+    if (!needsC1KardexPublish || isSyncingC1Kardex) return;
     const ownerUid = getEffectiveOwnerUid(cloudPanelOwnerUid);
     const attemptKey = `${ownerUid}::${c1KardexSyncSignature}`;
     if (lastAutoC1SyncKeyRef.current === attemptKey) return;
@@ -2278,11 +2284,11 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     quotaExceeded,
   ]);
 
-  // Auto-sync SORTER only when cloud tab is empty
+  // Auto-sync SORTER whenever local data differs from cloud (deterministic hash = 0 writes on reload)
   useEffect(() => {
     if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
     if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.sorter) return;
-    if (!needsSorterCloudPublish || isSyncingSorterCloud || hasSorterCloudPanel) return;
+    if (!needsSorterCloudPublish || isSyncingSorterCloud) return;
     const ownerUid = getEffectiveOwnerUid(sorterCloudOwnerUid);
     const attemptKey = `${ownerUid}::${sorterSyncSignature}`;
     if (lastAutoSorterSyncKeyRef.current === attemptKey) return;
@@ -2295,16 +2301,15 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     storageReady,
     currentUser,
     needsSorterCloudPublish,
-    hasSorterCloudPanel,
     sorterSyncSignature,
     quotaExceeded,
   ]);
 
-  // Auto-sync ESTOQUE GERAL only when cloud tab is empty
+  // Auto-sync ESTOQUE GERAL whenever local reports, De/Para mapping, or bundle format version differs from cloud
   useEffect(() => {
     if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
     if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.general) return;
-    if (!needsGeneralCloudPublish || isSyncingGeneralCloud || hasGeneralCloudPanel) return;
+    if (!needsGeneralCloudPublish || isSyncingGeneralCloud) return;
     const ownerUid = getEffectiveOwnerUid(generalCloudOwnerUid);
     const attemptKey = `${ownerUid}::${generalSyncSignature}`;
     if (lastAutoGeneralSyncKeyRef.current === attemptKey) return;
@@ -2317,7 +2322,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     storageReady,
     currentUser,
     needsGeneralCloudPublish,
-    hasGeneralCloudPanel,
+    generalCloudHashes,
     generalSyncSignature,
     quotaExceeded,
   ]);
@@ -2372,11 +2377,11 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     }
   };
 
-  // Auto-sync RECEBIMENTO only when cloud tab is empty
+  // Auto-sync RECEBIMENTO whenever local data or bundle format version differs from cloud
   useEffect(() => {
     if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
     if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.rec) return;
-    if (!needsRecCloudPublish || isSyncingRecCloud || hasRecCloudPanel) return;
+    if (!needsRecCloudPublish || isSyncingRecCloud) return;
     const ownerUid = getEffectiveOwnerUid(recCloudOwnerUid);
     const attemptKey = `${ownerUid}::${recSyncSignature}`;
     if (lastAutoRecSyncKeyRef.current === attemptKey) return;
@@ -2389,16 +2394,15 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     storageReady,
     currentUser,
     needsRecCloudPublish,
-    hasRecCloudPanel,
     recSyncSignature,
     quotaExceeded,
   ]);
 
-  // Auto-sync EXPEDIÇÃO only when cloud tab is empty
+  // Auto-sync EXPEDIÇÃO whenever local data or bundle format version differs from cloud
   useEffect(() => {
     if (isSharedLinkMode || isFirestoreQuotaExceeded() || quotaExceeded) return;
     if (!bootstrapDone || !storageReady || !cloudBootstrapOkRef.current.exp) return;
-    if (!needsExpCloudPublish || isSyncingExpCloud || hasExpCloudPanel) return;
+    if (!needsExpCloudPublish || isSyncingExpCloud) return;
     const ownerUid = getEffectiveOwnerUid(expCloudOwnerUid);
     const attemptKey = `${ownerUid}::${expSyncSignature}`;
     if (lastAutoExpSyncKeyRef.current === attemptKey) return;
@@ -2411,7 +2415,6 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     storageReady,
     currentUser,
     needsExpCloudPublish,
-    hasExpCloudPanel,
     expSyncSignature,
     quotaExceeded,
   ]);
@@ -2440,7 +2443,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
         expAfterId,
         expSection,
         expFilter,
-        'all_positions',
+        'expedicao',
         activeModuleTab === 'expedicao'
       ),
     [expSnapshots, expActiveId, expBeforeId, expAfterId, expSection, expFilter, activeModuleTab]
@@ -3026,7 +3029,12 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
 
   const addAndPersistSectorSnapshotsBatch = async (
     sector: 'recebimento' | 'expedicao',
-    items: { wb: ParsedWorkbookData; sheetIdx: number; criteria: CriteriaConfig }[],
+    items: {
+      wb: ParsedWorkbookData;
+      sheetIdx: number;
+      criteria: CriteriaConfig;
+      expedicaoData?: ExpedicaoCloudSummary;
+    }[],
     keepCurrentSection = false
   ) => {
     if (items.length === 0) return;
@@ -3040,7 +3048,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
       const sheet = item.wb.sheets[item.sheetIdx];
       const detectedDate =
         detectIsoDateFromFilename(item.wb.fileName) ||
-        detectMaxCalendarDateFromSheet(sheet, item.criteria) ||
+        (sector === 'expedicao' ? null : detectMaxCalendarDateFromSheet(sheet, item.criteria)) ||
         getTodayIsoDate();
       return { ...item, detectedDate, idx: i };
     });
@@ -3061,8 +3069,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     for (let i = 0; i < prepared.length; i++) {
       const prep = prepared[i];
       if (!prep) continue;
-      const { wb, sheetIdx, criteria: snapCriteria, detectedDate } = prep;
-      const sheet = wb.sheets[sheetIdx];
+      const { wb, sheetIdx, criteria: snapCriteria, detectedDate, expedicaoData } = prep;
       const baseName = wb.fileName.replace(/\.[^.]+$/, '');
       const label = `${baseName} (${formatIsoDatePtBr(detectedDate)})`;
       const isBaseSector =
@@ -3089,6 +3096,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
         selectedSheetIndex: sheetIdx,
         criteria: snapCriteria,
         isBaseline: isBaseSector ? true : undefined,
+        expedicaoData,
       };
       const sectorPanelId = getSectorCloudPanelId(panelId, sector);
       const ownerUid = getEffectiveOwnerUid(
@@ -3104,6 +3112,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
         ...rehydrateCloudSnapshot(compactPayload),
         extractedDate: detectedDate,
         isBaseline: isBaseSector ? true : undefined,
+        expedicaoData: expedicaoData || compactPayload.expedicaoData,
       };
       await saveSnapshot(newSnap, sector);
       createdSnapshots.push(newSnap);
@@ -3161,9 +3170,17 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
           ? `Arquivo "${firstCreated.workbook.fileName}" lido em ${sectorLabel} (Relatório ${formatIsoDatePtBr(
               getSnapshotReportDateKey(firstCreated)
             )})`
-          : `Arquivo "${firstCreated.workbook.fileName}" lido em ${sectorLabel} (Relatório ${formatIsoDatePtBr(
-              getSnapshotReportDateKey(firstCreated)
-            )} · Corte D-1: até ${formatIsoDatePtBr(getSnapshotCutoffDateKey(firstCreated))})`
+          : firstCreated.expedicaoData
+            ? `Arquivo "${firstCreated.workbook.fileName}" lido em ${sectorLabel} (${formatPtBrNumber(
+                firstCreated.expedicaoData.totalPecas
+              )} peças · ${formatPtBrNumber(
+                firstCreated.expedicaoData.uniqueOlpns
+              )} OLPNs · ${formatPtBrNumber(
+                firstCreated.expedicaoData.uniqueSkus
+              )} SKUs · ${formatPtBrNumber(firstCreated.expedicaoData.uniquePlts)} PLTs)`
+            : `Arquivo "${firstCreated.workbook.fileName}" lido em ${sectorLabel} (Relatório ${formatIsoDatePtBr(
+                getSnapshotReportDateKey(firstCreated)
+              )})`
         : `${createdSnapshots.length} arquivos lidos em ${sectorLabel} (Datas do Relatório: ${uniqueDates})`;
 
     const ok = await syncSectorSnapshotsToCloud(sector, nextList, ownerUid);
@@ -3398,6 +3415,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
           wb: ParsedWorkbookData;
           sheetIdx: number;
           criteria: CriteriaConfig;
+          expedicaoData: ExpedicaoCloudSummary;
         }[] = [];
 
         for (let idx = 0; idx < filesToParse.length; idx++) {
@@ -3412,7 +3430,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
 
           const parsed = await parseSpreadsheetFile(file, {
             keepAllRows: true,
-            maxRows: 100000,
+            maxRows: 300000,
           });
           if (parsed.sheets.length === 0 || parsed.sheets.every((s) => s.rowCount === 0)) {
             throw new Error(
@@ -3420,48 +3438,49 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
             );
           }
 
-          const baseSectorCriteria: CriteriaConfig = {
-            ...DEFAULT_CRITERIA,
-            positionMatchMode: 'all_positions',
-          };
-          const bestSheetIdx = findBestSectorSheetIndex(parsed.sheets, baseSectorCriteria);
+          const bestSheetIdx = findBestExpedicaoSheetIndex(parsed.sheets);
           const chosenSheet = parsed.sheets[bestSheetIdx];
           if (!chosenSheet) {
             throw new Error(`Nenhuma aba legível encontrada em "${file.name}".`);
           }
 
-          const detected = detectDefaultSectorCriteria(chosenSheet, baseSectorCriteria);
-          const checkExt = extractTransientData(chosenSheet, detected);
-          if (checkExt.records.length === 0) {
+          const expedicaoData = extractExpedicaoFromSheet(chosenSheet);
+          if (expedicaoData.totalRows === 0) {
             throw new Error(
-              `Nenhum registro quantitativo foi encontrado em "${file.name}" (Col. ${detected.positionColLetter}=Posição, Col. ${detected.quantityColLetter}=Quantidade). Verifique as colunas da planilha.`
+              `Nenhum dado válido de EXPEDIÇÃO foi encontrado em "${file.name}". Verifique se a planilha possui Coluna B (OLPN), Coluna C (SKU), Coluna D (PLT) e Coluna J (Peças/Quantidade).`
             );
           }
 
-          const finalSheet =
-            chosenSheet.rows.length > 1500
-              ? compactSheetForInventory(
-                  chosenSheet,
-                  detected.dateColLetter,
-                  detected.positionColLetter,
-                  'all_positions'
-                )
-              : chosenSheet;
+          const expCriteria: CriteriaConfig = {
+            ...DEFAULT_CRITERIA,
+            positionColLetter: 'D',
+            quantityColLetter: 'J',
+            dateColLetter: 'S',
+            hasHeaderRow: chosenSheet.hasDetectedHeader,
+            positionMatchMode: 'expedicao',
+          };
+
+          const compactLightSheet = {
+            ...chosenSheet,
+            rows: chosenSheet.rows.slice(0, 1),
+            isCloudCompact: true,
+          };
 
           const prunedWorkbook: ParsedWorkbookData = {
             ...parsed,
             sheets: parsed.sheets.map((s, sIdx) =>
-              sIdx === bestSheetIdx ? finalSheet : { ...s, rows: [] }
+              sIdx === bestSheetIdx ? compactLightSheet : { ...s, rows: [] }
             ),
           };
           parsedSectorItems.push({
             wb: prunedWorkbook,
             sheetIdx: bestSheetIdx,
-            criteria: detected,
+            criteria: expCriteria,
+            expedicaoData,
           });
         }
 
-        setLoadingStatus(`Salvando histórico de ${sectorLabel}...`);
+        setLoadingStatus(`Salvando visão de ${sectorLabel}...`);
         await addAndPersistSectorSnapshotsBatch('expedicao', parsedSectorItems, true);
         return;
       }
@@ -4040,7 +4059,11 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
       return Boolean(recDerived.filteredExtraction || recDerived.extraction);
     }
     if (activeModuleTab === 'expedicao') {
-      return Boolean(expDerived.filteredExtraction || expDerived.extraction);
+      return Boolean(
+        getExpedicaoSummaryFromSnapshot(expDerived.activeSnapshot) ||
+          expDerived.filteredExtraction ||
+          expDerived.extraction
+      );
     }
     return false;
   }, [
@@ -4052,6 +4075,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     activeSorterSnapshot,
     recDerived.filteredExtraction,
     recDerived.extraction,
+    expDerived.activeSnapshot,
     expDerived.filteredExtraction,
     expDerived.extraction,
   ]);
@@ -4208,6 +4232,11 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     }
 
     if (activeModuleTab === 'expedicao') {
+      const expSummary = getExpedicaoSummaryFromSnapshot(expDerived.activeSnapshot);
+      if (expSummary) {
+        exportExpedicaoToExcel(expSummary, expDerived.activeSnapshot?.label || 'expedicao');
+        return;
+      }
       const src = expDerived.filteredExtraction || expDerived.extraction;
       if (!src) return;
       exportTransientTabToExcel({
@@ -5775,13 +5804,18 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
               const hasActiveSectorFilter =
                 sectorFilter.selectedDateKeys.length > 0 || sectorFilter.position !== 'ALL';
 
-              if (
-                !sectorDerived.activeSnapshot ||
-                !sectorDerived.workbook ||
-                !sectorDerived.activeSheet ||
-                !sectorDerived.extraction ||
-                !sectorDerived.filteredExtraction
-              ) {
+              const hasSectorData =
+                sector === 'expedicao'
+                  ? Boolean(sectorDerived.activeSnapshot && sectorDerived.workbook)
+                  : Boolean(
+                      sectorDerived.activeSnapshot &&
+                        sectorDerived.workbook &&
+                        sectorDerived.activeSheet &&
+                        sectorDerived.extraction &&
+                        sectorDerived.filteredExtraction
+                    );
+
+              if (!hasSectorData) {
                 if (isSharedLinkMode) {
                   return (
                     <div className="mx-auto max-w-2xl py-16">
@@ -5840,7 +5874,8 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
                     </div>
                   </div>
 
-                  {/* Global Filter Strip */}
+                  {/* Global Filter Strip (Recebimento only; Expedição uses its dedicated PLT/OLPN/SKU filter) */}
+                  {sector !== 'expedicao' && (
                   <div className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-1 py-0.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center gap-1 font-mono text-[10px] tracking-wider text-slate-500">
@@ -5898,6 +5933,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
                       )}
                     </div>
                   </div>
+                  )}
 
                   {!isSharedLinkMode && isSyncingSector && (
                     <div className="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/10 px-4 py-2 font-mono text-[11px] text-blue-200 backdrop-blur-md">
@@ -6014,70 +6050,25 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
 
                   {sector === 'recebimento' ? (
                     <RecebimentoDashboard
-                      key={`recebimento_${sectorDerived.activeSnapshot.id}`}
-                      extraction={sectorDerived.filteredExtraction}
-                      activeSnapshot={sectorDerived.activeSnapshot}
+                      key={`recebimento_${sectorDerived.activeSnapshot!.id}`}
+                      extraction={sectorDerived.filteredExtraction!}
+                      activeSnapshot={sectorDerived.activeSnapshot!}
                       readOnly={!canManageFiles}
                       onRequestUpload={() => fileInputRef.current?.click()}
                     />
                   ) : (
-                    <>
-                      {sectorSection === 'overview' && (
-                        <OverviewDashboard
-                          key={`${sector}_${sectorDerived.baselineSnapshot?.id || 'none'}_${
-                            sectorDerived.latestSnapshot?.id || sectorDerived.activeSnapshot.id
-                          }`}
-                          moduleKind={sector}
-                          extraction={sectorDerived.filteredExtraction}
-                          criteria={sectorDerived.criteria}
-                          columns={sectorDerived.columns}
-                          snapshots={sectorDerived.orderedSnapshots}
-                          baselineSnapshotId={sectorDerived.baselineSnapshot?.id || ''}
-                          afterSnapshotId={
-                            sectorDerived.latestSnapshot?.id || sectorDerived.afterSnap?.id || ''
-                          }
-                          globalFilter={sectorFilter}
-                          readOnly={!canManageFiles}
-                          onUpdateSectorCriteria={
-                            sector === 'expedicao'
-                              ? (nextCriteria) => {
-                                  void updateActiveSectorSnapshot('expedicao', (s) => ({
-                                    ...s,
-                                    criteria: nextCriteria,
-                                  }));
-                                }
-                              : undefined
-                          }
-                          onRequestUpload={() => fileInputRef.current?.click()}
-                          onOpenDetailedHistory={() => setSectorSection('recovered')}
-                          accentHex={monthlyTheme.accentHex}
-                          accentSoftHex={monthlyTheme.accentSoftHex}
-                          generalStockFiles={generalStockFiles}
-                          c1KardexFiles={c1KardexFiles}
-                          onEnsureGeneralDetail={ensureGeneralReportDetail}
-                        />
-                      )}
-
-                      {sectorSection === 'recovered' && (
-                        <SnapshotCompareView
-                          key={`${sector}_${sectorDerived.baselineSnapshot?.id || 'none'}_${
-                            sectorDerived.latestSnapshot?.id || sectorDerived.afterSnap?.id || ''
-                          }`}
-                          moduleKind={sector}
-                          snapshots={sectorDerived.orderedSnapshots}
-                          baselineSnapshotId={sectorDerived.baselineSnapshot?.id || ''}
-                          beforeSnapshotId={sectorDerived.beforeSnap?.id || ''}
-                          afterSnapshotId={
-                            sectorDerived.latestSnapshot?.id || sectorDerived.afterSnap?.id || ''
-                          }
-                          globalFilter={sectorFilter}
-                          accentHex={monthlyTheme.accentHex}
-                          accentSoftHex={monthlyTheme.accentSoftHex}
-                          readOnly={!canManageFiles}
-                          onRequestUpload={() => fileInputRef.current?.click()}
-                        />
-                      )}
-                    </>
+                    <ExpedicaoDashboard
+                      key={`expedicao_${sectorDerived.activeSnapshot!.id}_${sectorSection}`}
+                      activeSnapshot={sectorDerived.activeSnapshot}
+                      snapshots={sectorDerived.orderedSnapshots}
+                      section={sectorSection === 'recovered' ? 'recovered' : 'overview'}
+                      readOnly={!canManageFiles}
+                      onRequestUpload={() => fileInputRef.current?.click()}
+                      onSelectSnapshot={(id) => {
+                        setExpActiveId(id);
+                        setExpSection('overview');
+                      }}
+                    />
                   )}
                 </div>
               );

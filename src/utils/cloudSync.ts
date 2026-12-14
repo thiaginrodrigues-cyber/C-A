@@ -17,6 +17,7 @@ import {
 import type {
   C1KardexFileRecord,
   CriteriaConfig,
+  ExpedicaoCloudSummary,
   GeneralStockCloudBucket,
   GeneralStockCloudDetailMeta,
   GeneralStockFileRecord,
@@ -36,6 +37,10 @@ import {
   extractC1HistoryIndexFromSheet,
   extractTransientData,
 } from './excelParser';
+import {
+  getExpedicaoSummaryFromSnapshot,
+  trimExpedicaoSummaryToCharLimit,
+} from './expedicaoEngine';
 import {
   buildGeneralStockCloudPayloadData,
   getReportDefaultIsoDate,
@@ -64,8 +69,8 @@ export const DEFAULT_PANEL_ID = 'principal';
 export const DEPARA_DOC_ID = 'depara_mapa';
 export const C1_KARDEX_DOC_ID = 'c1_kardex';
 
-const MAX_DOC_BYTES = 720_000;
-const FALLBACK_MAX_DOC_BYTES = 460_000;
+const MAX_DOC_BYTES = 860_000;
+const FALLBACK_MAX_DOC_BYTES = 640_000;
 const LOCAL_CACHE_PREFIX = 'transitolog_tab_cache_v3_';
 const DEPARA_LOCAL_CACHE_KEY = 'transitolog_depara_cloud_cache_v3';
 const C1_KARDEX_LOCAL_CACHE_KEY = 'transitolog_c1_kardex_cloud_cache_v1';
@@ -149,9 +154,10 @@ export interface CloudSnapshotDoc {
   quantityColLetter: string;
   dateColLetter: string;
   records: CloudCompactRecord[];
+  expedicaoData?: ExpedicaoCloudSummary;
 }
 
-export const SNAPSHOT_BUNDLE_FORMAT_VERSION = 'packed_v5';
+export const SNAPSHOT_BUNDLE_FORMAT_VERSION = 'packed_v6';
 
 export interface CloudTabSnapshotsBundleDoc {
   id: string;
@@ -238,7 +244,7 @@ export interface CloudGeneralStockReportDoc {
   detailMeta?: GeneralStockCloudDetailMeta;
 }
 
-export const GENERAL_STOCK_BUNDLE_FORMAT_VERSION = 'general_v3_full_detail';
+export const GENERAL_STOCK_BUNDLE_FORMAT_VERSION = 'general_v4_full_plt_ilpn';
 
 export interface CloudTabGeneralStockBundleDoc {
   id: string;
@@ -595,14 +601,15 @@ export function computePickingSnapshotHash(s: SavedSnapshot): string {
   const sheetName = sheet?.name || '';
   const hashVersion =
     s.criteria?.positionMatchMode === 'recebimento'
-      ? 'recebimento_lmn_v5'
-      : 'plts_ilpns_packed_v5';
+      ? 'recebimento_lmn_v6'
+      : s.expedicaoData || s.criteria?.positionMatchMode === 'expedicao'
+        ? 'expedicao_bcdjgk_v5'
+        : 'plts_ilpns_packed_v6';
   return [
     hashVersion,
     sanitizeFirestoreId(s.id),
     getSnapshotReportDateKey(s),
     sheetName,
-    String(sheet?.rowCount ?? 0),
     s.isBaseline ? '1' : '0',
     s.workbook.fileName,
     s.workbook.fileSize,
@@ -760,6 +767,38 @@ export function compactSnapshotForCloud(
   const isRecebimentoMode =
     snapshot.criteria?.positionMatchMode === 'recebimento' ||
     String(panelId || '').toLowerCase().includes('recebimento');
+
+  const isExpedicaoMode =
+    snapshot.criteria?.positionMatchMode === 'expedicao' ||
+    Boolean(snapshot.expedicaoData) ||
+    String(panelId || '').toLowerCase().includes('expedicao');
+
+  if (isExpedicaoMode) {
+    const expedicaoSummary = getExpedicaoSummaryFromSnapshot(snapshot);
+    if (expedicaoSummary) {
+      const rawFileSize = Number(snapshot.workbook.fileSize);
+      return {
+        id: sanitizeFirestoreId(snapshot.id),
+        panelId: sanitizeFirestoreId(panelId).slice(0, 64),
+        ownerUid: sanitizeFirestoreId(ownerUid),
+        isPublished: true,
+        label: nonEmptyTrimmed(snapshot.label || snapshot.workbook.fileName, 'Expedição', 200),
+        fileName: nonEmptyTrimmed(snapshot.workbook.fileName, 'expedicao.xlsx', 200),
+        fileSize: Number.isFinite(rawFileSize) && rawFileSize >= 0 ? rawFileSize : 0,
+        extension: nonEmptyTrimmed(snapshot.workbook.extension, 'xlsx', 20),
+        sheetName: nonEmptyTrimmed(sheet?.name, 'Planilha1', 120),
+        hasDetectedHeader: Boolean(sheet?.hasDetectedHeader ?? true),
+        extractedDate: canonicalDateKey,
+        extractedAtIso: nonEmptyTrimmed(snapshot.extractedAtIso, new Date().toISOString(), 50),
+        isBaseline: isBase,
+        positionColLetter: 'D',
+        quantityColLetter: 'J',
+        dateColLetter: 'S',
+        records: [],
+        expedicaoData: expedicaoSummary,
+      };
+    }
+  }
 
   // Agrupa 100% das linhas por Local (Coluna C) + Data (Coluna S),
   // acumulando TODOS os PLTs distintos da Coluna P (Parent LPN ID) e todas as ILPNs da Coluna E
@@ -1225,7 +1264,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     positionMatchMode: isRecebimentoPanel
       ? 'recebimento'
       : isExpedicaoPanel
-        ? 'all_positions'
+        ? 'expedicao'
         : isSorterMode
           ? 'empty_col_c'
           : 'transient',
@@ -1260,6 +1299,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     selectedSheetIndex: 0,
     criteria,
     isBaseline: data.isBaseline || undefined,
+    expedicaoData: data.expedicaoData,
   };
 }
 
@@ -1381,6 +1421,53 @@ function fitSnapshotsBundleUnderLimit(
   const fits = (candidate: CloudTabSnapshotsBundleDoc) =>
     fitsWithinByteLimit(candidate, limitBytes);
   if (fits(bundle)) return bundle;
+
+  // Special handling for EXPEDIÇÃO snapshots carrying packed PLT -> OLPN -> SKU detail
+  if (bundle.tab === 'expedicao' && bundle.snapshots.some((s) => Boolean(s.expedicaoData))) {
+    const latestIdxExp = bundle.snapshots.length - 1;
+    // Step E1: Keep KPI totals on older snapshots, strip their packedRows/pltMetaPacked so latest keeps 100% detail
+    const latestDetailOnly = bundle.snapshots.map((snap, idx) =>
+      idx === latestIdxExp || !snap.expedicaoData
+        ? snap
+        : {
+            ...snap,
+            expedicaoData: {
+              ...snap.expedicaoData,
+              packedRows: '',
+              ...(snap.expedicaoData.pltMetaPacked !== undefined ? { pltMetaPacked: '' } : {}),
+            },
+          }
+    );
+    const expStep1: CloudTabSnapshotsBundleDoc = { ...bundle, snapshots: latestDetailOnly };
+    if (fits(expStep1)) return expStep1;
+
+    // Step E2: Trim latest snapshot's packedRows to fit budget while preserving 100% exact KPI totals
+    const overheadBytes = getUtf8ByteLength(
+      JSON.stringify({
+        ...expStep1,
+        snapshots: latestDetailOnly.map((s) =>
+          s.expedicaoData ? { ...s, expedicaoData: { ...s.expedicaoData, packedRows: '' } } : s
+        ),
+      })
+    );
+    const maxChars = Math.max(0, Math.floor((limitBytes - overheadBytes - 8_000) * 0.85));
+    const trimmedLatest = latestDetailOnly.map((snap, idx) =>
+      idx === latestIdxExp && snap.expedicaoData
+        ? {
+            ...snap,
+            expedicaoData: trimExpedicaoSummaryToCharLimit(snap.expedicaoData, maxChars),
+          }
+        : snap
+    );
+    const expStep2: CloudTabSnapshotsBundleDoc = { ...bundle, snapshots: trimmedLatest };
+    if (fits(expStep2)) return expStep2;
+
+    // Step E3: Keep only latest snapshot if needed
+    const latestOnly = trimmedLatest[latestIdxExp];
+    if (latestOnly) {
+      return { ...bundle, snapshots: [latestOnly] };
+    }
+  }
 
   // Step 0.5: Drop ILPN detail ONLY from non-latest snapshots (keep latest 100% intact with PLTs + ILPNs)
   const latestIdx = bundle.snapshots.length - 1;
@@ -1765,15 +1852,11 @@ export function hydrateSorterBundle(bundle: CloudTabSorterBundleDoc | null): Clo
 }
 
 function fitSorterBundleUnderLimit(
-  bundle: CloudTabSorterBundleDoc
+  bundle: CloudTabSorterBundleDoc,
+  limitBytes: number = MAX_DOC_BYTES
 ): CloudTabSorterBundleDoc {
-  const fits = (candidate: CloudTabSorterBundleDoc) => {
-    try {
-      return JSON.stringify(candidate).length <= MAX_DOC_BYTES;
-    } catch {
-      return false;
-    }
-  };
+  const fits = (candidate: CloudTabSorterBundleDoc) =>
+    fitsWithinByteLimit(candidate, limitBytes);
   if (fits(bundle)) return bundle;
 
   // Compact buckets by (sorter, dateKey) keeping setor/es/v
@@ -2375,9 +2458,9 @@ export async function loadCloudGeneralStock(
   return hydrated;
 }
 
-const DETAIL_CHUNK_MAX_CHARS = 300_000;
-const DETAIL_MAX_CHUNKS_PER_REPORT = 2;
-const DETAIL_UPLOADED_MANIFEST_KEY = 'transitolog_general_detail_manifest_v1';
+const DETAIL_CHUNK_MAX_CHARS = 550_000;
+const DETAIL_MAX_CHUNKS_PER_REPORT = 12;
+const DETAIL_UPLOADED_MANIFEST_KEY = 'transitolog_general_detail_manifest_v2';
 const generalDetailSessionCache = new Map<
   string,
   { buckets: GeneralStockCloudBucket[]; pltIlpnPacked?: string }
@@ -2452,17 +2535,26 @@ async function uploadGeneralReportDetailChunks(
     return existing;
   }
 
+  // Sort packed lines before gzip so repeated positions/PLTs/commodities/departments compress much better
+  const sortedPltIlpn =
+    pltIlpnPacked && pltIlpnPacked.trim() !== ''
+      ? pltIlpnPacked.split('\n').sort().join('\n')
+      : '';
+
+  let effectiveSig = detailSig;
+  let includedPltIlpn = Boolean(sortedPltIlpn);
   let payloadJson = JSON.stringify({
     v: 1,
     buckets,
-    pltIlpnPacked: pltIlpnPacked || '',
+    pltIlpnPacked: sortedPltIlpn,
   });
   let { b64, compressed } = await compressUtf8ToBase64(payloadJson);
 
-  // Guardrail: keep compressed detail strictly within 2 chunks (<= 600 KB total) to protect
-  // Firestore Enterprise free daily write-unit quota (1 write unit = 1 KiB).
-  // If full PLT/ILPN exceeds budget, fall back to compressed per-position buckets (~30-45 KB).
+  // Safety cap: up to 12 chunks (~6.6 MB base64 ≈ 5 MB gzipped ≈ 50+ MB raw TSV).
+  // Only fall back to per-position buckets if an extraordinarily massive file exceeds the safety cap.
   if (Math.ceil(b64.length / DETAIL_CHUNK_MAX_CHARS) > DETAIL_MAX_CHUNKS_PER_REPORT) {
+    includedPltIlpn = false;
+    effectiveSig = `${detailSig}::no_plt`;
     payloadJson = JSON.stringify({ v: 1, buckets, pltIlpnPacked: '' });
     ({ b64, compressed } = await compressUtf8ToBase64(payloadJson));
   }
@@ -2477,7 +2569,7 @@ async function uploadGeneralReportDetailChunks(
     chunks.push(b64.slice(i * DETAIL_CHUNK_MAX_CHARS, (i + 1) * DETAIL_CHUNK_MAX_CHARS));
   }
 
-  // Write chunks in parallel batches of 3 (each chunk <= 600 KB base64)
+  // Write chunks in parallel batches of 3 (each chunk <= 550 KB base64, safely under 1 MiB Firestore limit)
   for (let i = 0; i < chunks.length; i += 3) {
     const batch = chunks.slice(i, i + 3);
     const results = await Promise.all(
@@ -2487,7 +2579,7 @@ async function uploadGeneralReportDetailChunks(
         return writeSingleDocWithStatus(chunkRef, {
           i: chunkIdx,
           total: chunks.length,
-          sig: detailSig,
+          sig: effectiveSig,
           compressed,
           data: chunkData,
         });
@@ -2502,13 +2594,13 @@ async function uploadGeneralReportDetailChunks(
     docPrefix: repId,
     chunkCount: chunks.length,
     compressed,
-    sig: detailSig,
+    sig: effectiveSig,
   };
   manifest[repId] = meta;
   writeLocalJson(DETAIL_UPLOADED_MANIFEST_KEY, manifest);
-  generalDetailSessionCache.set(`${repId}::${detailSig}`, {
+  generalDetailSessionCache.set(`${repId}::${effectiveSig}`, {
     buckets,
-    ...(pltIlpnPacked ? { pltIlpnPacked } : {}),
+    ...(includedPltIlpn ? { pltIlpnPacked: sortedPltIlpn } : {}),
   });
   return meta;
 }
@@ -2528,12 +2620,38 @@ export async function loadCloudGeneralStockReportDetail(
   if (isFirestoreQuotaExceeded()) return null;
 
   const docId = getTabDocIdForGeneralStock(panelId);
-  const snaps = await Promise.all(
-    Array.from({ length: meta.chunkCount }, (_, idx) => {
-      const chunkRef = doc(db, 'panels', docId, 'report_details', `${meta.docPrefix}__c${idx}`);
-      return readSingleDocQuietly(chunkRef, false);
-    })
+  const readChunk = async (idx: number, forceServer: boolean) => {
+    const chunkRef = doc(db, 'panels', docId, 'report_details', `${meta.docPrefix}__c${idx}`);
+    return readSingleDocQuietly(chunkRef, forceServer);
+  };
+
+  let snaps = await Promise.all(
+    Array.from({ length: meta.chunkCount }, (_, idx) => readChunk(idx, false))
   );
+
+  // If any chunk is missing or has an outdated cached sig (e.g. same-day report re-uploaded),
+  // force a fresh server read for the stale chunks.
+  const staleIndices: number[] = [];
+  for (let idx = 0; idx < snaps.length; idx++) {
+    const snap = snaps[idx];
+    if (!snap || !snap.exists()) {
+      staleIndices.push(idx);
+      continue;
+    }
+    const d = snap.data() as { data?: string; sig?: string };
+    if (!d || typeof d.data !== 'string' || d.data === '-' || (meta.sig && d.sig && d.sig !== meta.sig)) {
+      staleIndices.push(idx);
+    }
+  }
+  if (staleIndices.length > 0 && !isFirestoreQuotaExceeded()) {
+    const freshSnaps = await Promise.all(staleIndices.map((idx) => readChunk(idx, true)));
+    snaps = [...snaps];
+    staleIndices.forEach((chunkIdx, i) => {
+      if (freshSnaps[i]) {
+        snaps[chunkIdx] = freshSnaps[i];
+      }
+    });
+  }
 
   const parts: string[] = [];
   for (const snap of snaps) {
@@ -2607,7 +2725,7 @@ export async function publishGeneralStockToCloud(
     );
 
     if (isRecentForFullDetail && hasRichLocalDetail) {
-      const detailSig = `${repHash}::b${payloadData.buckets.length}::p${payloadData.pltIlpnPacked?.length || 0}`;
+      const detailSig = `v2::${repHash}::b${payloadData.buckets.length}::p${payloadData.pltIlpnPacked?.length || 0}`;
       const uploadedMeta = await uploadGeneralReportDetailChunks(
         docId,
         repId,
@@ -2976,16 +3094,13 @@ export function computeC1KardexSyncSignature(
   );
   const latest = ordered[ordered.length - 1];
   const snapPart = latest
-    ? `${sanitizeFirestoreId(latest.id)}:${getSnapshotReportDateKey(latest)}:${latest.workbook?.sheets[latest.selectedSheetIndex ?? 0]?.rowCount ?? 0}`
+    ? `${sanitizeFirestoreId(latest.id)}:${getSnapshotReportDateKey(latest)}:${latest.workbook?.fileName || ''}:${latest.workbook?.fileSize || 0}:${latest.extractedAtIso || ''}`
     : 'none';
   const kardexPart = c1KardexFiles
-    .map(
-      (f) =>
-        `${f.id}:${f.reportDateIso}:${Object.keys(f.byPlt || {}).length}:${Object.keys(f.byIlpn || {}).length}`
-    )
+    .map((f) => `${f.id}:${f.reportDateIso}:${f.uploadedAtIso || ''}`)
     .sort()
     .join('|');
-  return `c1_kardex_v1::${snapPart}::${kardexPart}`;
+  return `c1_kardex_v2::${snapPart}::${kardexPart}`;
 }
 
 export interface CloudC1KardexLoadResult {
@@ -3058,7 +3173,7 @@ export async function publishC1KardexToCloud(
     snapshots,
     generalStockFiles
   );
-  const sig = computeC1KardexSyncSignature(snapshots, mergedSources);
+  const sig = computeC1KardexSyncSignature(snapshots, c1KardexFiles);
 
   if (mergedSources.length === 0) {
     return { ok: true, filesCount: 0, sig };
@@ -3137,7 +3252,11 @@ export async function publishC1KardexToCloud(
   }
 
   writeLocalJson(C1_KARDEX_LOCAL_CACHE_KEY, bundle);
-  sessionReadCache.set(C1_KARDEX_DOC_ID, hydrateC1KardexBundle(bundle));
+  sessionReadCache.set(C1_KARDEX_DOC_ID, {
+    exists: true,
+    sig,
+    files: hydrateC1KardexBundle(bundle),
+  });
 
   return { ok: true, filesCount: bundle.files.length, sig };
 }

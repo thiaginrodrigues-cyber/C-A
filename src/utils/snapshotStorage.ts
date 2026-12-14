@@ -51,8 +51,13 @@ function openDb(namespace: SnapshotNamespace = 'picking'): Promise<IDBDatabase> 
 }
 
 function compactLegacySnapshot(snap: SavedSnapshot): { compacted: SavedSnapshot; changed: boolean } {
+  if (snap.expedicaoData || snap.criteria?.positionMatchMode === 'expedicao') {
+    return { compacted: snap, changed: false };
+  }
   let changed = false;
   let rebuiltC1 = snap.c1HistoryIndex;
+  const matchMode: 'transient' | 'recebimento' | 'empty_col_c' | 'all_positions' =
+    snap.criteria?.positionMatchMode || 'transient';
   const sheets = snap.workbook.sheets.map((s, idx) => {
     if (idx !== snap.selectedSheetIndex && s.rows.length > 50) {
       changed = true;
@@ -64,7 +69,7 @@ function compactLegacySnapshot(snap: SavedSnapshot): { compacted: SavedSnapshot;
         s,
         snap.criteria?.dateColLetter || 'S',
         snap.criteria?.positionColLetter || 'C',
-        snap.criteria?.positionMatchMode || 'transient'
+        matchMode
       );
       if (idx === snap.selectedSheetIndex && compactedSheet.c1HistoryIndex) {
         rebuiltC1 = compactedSheet.c1HistoryIndex;

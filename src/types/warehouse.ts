@@ -97,7 +97,7 @@ export interface CriteriaConfig {
   quantityColLetter: string;
   dateColLetter: string;
   hasHeaderRow: boolean;
-  positionMatchMode?: 'transient' | 'recebimento' | 'empty_col_c' | 'all_positions';
+  positionMatchMode?: 'transient' | 'recebimento' | 'empty_col_c' | 'all_positions' | 'expedicao';
   enabledFamilies: Record<PickingFamily, boolean>;
   excludeZeroQty: boolean;
   minQty: string;
@@ -125,6 +125,62 @@ export interface CustomExplorerConfig {
   filters: CustomFilterRule[];
 }
 
+export interface ExpedicaoCompactRow {
+  /** PLT (Coluna D) — '' when blank */
+  plt: string;
+  /** OLPN (Coluna B) — '' when blank */
+  olpn: string;
+  /** SKU (Coluna C) — '' when blank */
+  sku: string;
+  /** Soma da Coluna J (Peças / Quantidade) */
+  qty: number;
+  /** Quantidade de linhas originais agregadas */
+  rowCount: number;
+  /** Grupo da ordem (Coluna K): Cabide vs B2B Transferência vs Outros */
+  orderGroup?: 'cabide' | 'b2b_transferencia' | 'outros';
+}
+
+export interface ExpedicaoGroupTotals {
+  totalPecas: number;
+  uniqueOlpns: number;
+  uniqueSkus: number;
+  uniquePlts: number;
+  totalRows: number;
+}
+
+export interface ExpedicaoCloudSummary {
+  totalPecas: number;
+  uniqueOlpns: number;
+  uniqueSkus: number;
+  uniquePlts: number;
+  totalRows: number;
+  /** 'v2_grouped' indicates packedRows and pltMetaPacked are split per (orderGroup, PLT) */
+  rowFormat?: 'v2_grouped';
+  /** Compact TSV with prefix-omission ('=' repeats previous group/PLT/OLPN) */
+  packedRows: string;
+  /** Compact TSV per (group, PLT): GROUP\tPLT\tONDAS\tTIPOS[\tDATES_ISO] */
+  pltMetaPacked?: string;
+  /** Latest calendar date (YYYY-MM-DD) detected inside the sheet */
+  maxDateIso?: string;
+  /** Detected date column letter (e.g. 'L', 'S') */
+  dateColLetter?: string;
+  /** Exact full-file totals separated by Cabide vs B2B Transferência (Col. K) */
+  byOrderGroup?: {
+    cabide: ExpedicaoGroupTotals;
+    b2bTransferencia: ExpedicaoGroupTotals;
+    outros?: ExpedicaoGroupTotals;
+  };
+  headers?: {
+    olpn: string;
+    sku: string;
+    plt: string;
+    qty: string;
+    onda?: string;
+    tipoOrdem?: string;
+    date?: string;
+  };
+}
+
 export interface SavedSnapshot {
   id: string;
   label: string;
@@ -135,6 +191,7 @@ export interface SavedSnapshot {
   criteria: CriteriaConfig;
   isBaseline?: boolean;
   c1HistoryIndex?: SheetC1HistoryIndex;
+  expedicaoData?: ExpedicaoCloudSummary;
 }
 
 export interface GlobalFilterState {
