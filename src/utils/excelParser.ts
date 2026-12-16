@@ -250,6 +250,7 @@ function parseDelimitedTextToSheet(
   const c1ByIlpn: Record<string, SheetC1IlpnEntry> = {};
   let c1IlpnIdx = 4;
   let c1PltIdx = 15;
+  let c1UserIdx = -1;
   let c1HeaderChecked = false;
   let maxCalendarDateIso: string | null = null;
   let actualColCount = 1;
@@ -392,7 +393,7 @@ function parseDelimitedTextToSheet(
     }
 
     const minRowWidth = keepAllRows ? 1 : 19;
-    const maxRowWidth = keepAllRows ? 45 : 26;
+    const maxRowWidth = 45;
     const colCountForRow = Math.min(Math.max(rawFields.length, minRowWidth), maxRowWidth);
 
     const buildCellsFull = (): ParsedCell[] => {
@@ -411,10 +412,11 @@ function parseDelimitedTextToSheet(
     };
 
     const buildCompactPickingCells = (): ParsedCell[] => {
-      const width = Math.max(19, c1IlpnIdx + 1, c1PltIdx + 1);
+      const width = Math.max(19, c1IlpnIdx + 1, c1PltIdx + 1, c1UserIdx >= 0 ? c1UserIdx + 1 : 0);
       const cells: ParsedCell[] = new Array(width).fill(EMPTY_CELL);
-      // Colunas preservadas: C(2)=Posição, G(6)=Commodities, K(10)=Departamento, L(11)=Qtd, S(18)=Data, E=ILPN, P=PLT
+      // Colunas preservadas: C(2)=Posição, G(6)=Commodities, K(10)=Departamento, L(11)=Qtd, S(18)=Data, E=ILPN, P=PLT, Usuário
       const colIndices = [2, 6, 10, 11, 18, c1IlpnIdx, c1PltIdx];
+      if (c1UserIdx >= 0) colIndices.push(c1UserIdx);
       for (let i = 0; i < colIndices.length; i++) {
         const idx = colIndices[i]!;
         const rawVal = rawFields[idx];
@@ -439,6 +441,7 @@ function parseDelimitedTextToSheet(
         const detectedCols = detectIlpnAndPltColumnsFromHeaderRow(previewRows[0]);
         c1IlpnIdx = detectedCols.ilpnIdx;
         c1PltIdx = detectedCols.pltIdx;
+        c1UserIdx = detectUserColumnFromHeaderRow(previewRows[0]);
       }
       const cText = (rawFields[2] ?? '').trim();
       if (emptyColCOnly) {
@@ -793,7 +796,7 @@ export async function parseSpreadsheetFile(
   });
 
   const maxAllowedIso = getMaxAllowedCalendarIso();
-  const colCap = keepAllRows ? 45 : 26;
+  const colCap = 45;
   const minColFloor = keepAllRows ? 0 : 18;
   const sheets: ParsedSheetData[] = workbook.SheetNames.map((sheetName) => {
     const sheet = workbook.Sheets[sheetName];
@@ -877,6 +880,7 @@ export async function parseSpreadsheetFile(
     const c1ByIlpn: Record<string, SheetC1IlpnEntry> = {};
     let c1IlpnIdx = 4;
     let c1PltIdx = 15;
+    let c1UserIdx = -1;
     let c1HeaderChecked = false;
     let maxCalendarDateIso: string | null = null;
     let actualColCount = 1;
@@ -987,6 +991,7 @@ export async function parseSpreadsheetFile(
             const detectedCols = detectIlpnAndPltColumnsFromHeaderRow(previewRows[0]);
             c1IlpnIdx = detectedCols.ilpnIdx;
             c1PltIdx = detectedCols.pltIdx;
+            c1UserIdx = detectUserColumnFromHeaderRow(previewRows[0]);
           }
           for (let c = cells.length - 1; c >= 0; c--) {
             if ((cells[c]?.formatted || '').trim() !== '') {
@@ -1057,8 +1062,8 @@ export async function parseSpreadsheetFile(
         continue;
       }
 
-      // Sparse-column materialization for PICKING: allocate only needed columns (C, E, G, K, L, P, S)
-      const width = Math.max(19, c1IlpnIdx + 1, c1PltIdx + 1);
+      // Sparse-column materialization for PICKING: allocate only needed columns (C, E, G, K, L, P, S, Usuário)
+      const width = Math.max(19, c1IlpnIdx + 1, c1PltIdx + 1, c1UserIdx >= 0 ? c1UserIdx + 1 : 0);
       const cells: ParsedCell[] = new Array(width).fill(EMPTY_CELL);
       cells[2] = rawCellToParsedCell(rowArr[2]);
       if (rowArr[6]) cells[6] = rawCellToParsedCell(rowArr[6]);   // Coluna G = Commodities
@@ -1067,6 +1072,9 @@ export async function parseSpreadsheetFile(
       cells[18] = rawCellToParsedCell(rowArr[18]);
       if (rowArr[c1IlpnIdx]) cells[c1IlpnIdx] = rawCellToParsedCell(rowArr[c1IlpnIdx]);
       if (rowArr[c1PltIdx]) cells[c1PltIdx] = rawCellToParsedCell(rowArr[c1PltIdx]);
+      if (c1UserIdx >= 0 && rowArr[c1UserIdx]) {
+        cells[c1UserIdx] = rawCellToParsedCell(rowArr[c1UserIdx]);
+      }
       transientRows.push(cells);
       if (width > actualColCount) actualColCount = width;
     }
@@ -1709,6 +1717,84 @@ export function detectIlpnAndPltColumns(sheet: ParsedSheetData): {
   return { ilpnIdx: 4, pltIdx: 15 };
 }
 
+export function normalizeUserCode(cell: ParsedCell | undefined): string | null {
+  if (!cell) return null;
+  const raw = (cell.formatted || String(cell.raw ?? '')).replace(/\s+/g, ' ').trim();
+  if (!raw) return null;
+  const upper = raw.toUpperCase();
+  if (
+    upper === '-' ||
+    upper === '—' ||
+    upper === 'N/A' ||
+    upper === 'NA' ||
+    upper === 'NULL' ||
+    upper === 'UNDEFINED' ||
+    upper === '0'
+  ) {
+    return null;
+  }
+  return raw;
+}
+
+export function detectUserColumnFromHeaderRow(headerRow: ParsedCell[] | undefined): number {
+  if (!headerRow || headerRow.length === 0) return -1;
+
+  let priority1Idx = -1; // Last updated / mod / modified / updated user
+  let priority2Idx = -1; // Explicit user / usuario / operador / login / created user
+
+  const excludePattern =
+    /\b(?:DATE|DATA|DTTM|DATETIME|TIME|HORA|STATUS|TYPE|TIPO|QTY|QTD|QUANT|DESC|LOCK|LPN|ILPN|OLPN|PLT|LOCN|POSICAO|POSITION|SKU|ITEM|COMMODIT|DEPART|FACILITY|WAVE|ONDA|ORDER|ORDEM|TOTAL|PESO|WEIGHT|VOL)\b/;
+
+  for (let c = 0; c < headerRow.length; c++) {
+    const hText = (headerRow[c]?.formatted || String(headerRow[c]?.raw ?? ''))
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase()
+      .replace(/[_\-.]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!hText) continue;
+    if (excludePattern.test(hText)) continue;
+
+    // Priority 1: Last updated / modified / mod user (quem movimentou / adicionou a ILPN na posição)
+    if (
+      /LAST\s+UPDATED\s+(?:USER|BY)/.test(hText) ||
+      /LAST\s+MOD\s*(?:USER|BY)/.test(hText) ||
+      /^MOD\s*USER(?:\s*ID)?$/.test(hText) ||
+      /\bMODIFIED\s+(?:BY|USER)\b/.test(hText) ||
+      /\bUPDATED\s+(?:BY|USER)\b/.test(hText) ||
+      /\bUSER\s+MOD\b/.test(hText) ||
+      /\bULTIMO\s+USUARIO\b/.test(hText) ||
+      /\bUSUARIO\s+(?:ALTERACAO|ATUALIZACAO|MODIFICACAO|MOVIMENTACAO|ULTIMA)\b/.test(hText) ||
+      /\b(?:ADICIONADO|MOVIMENTADO|ALTERADO|ATUALIZADO)\s+POR\b/.test(hText)
+    ) {
+      if (priority1Idx < 0) priority1Idx = c;
+      continue;
+    }
+
+    // Priority 2: General user / operator / login / created user
+    if (
+      /^(?:ID\s+)?(?:USER|USUARIO)(?:\s+ID)?$/.test(hText) ||
+      /\b(?:USER\s*ID|USERID|USERNAME|USER\s+NAME|NOME\s+USUARIO|COD\s+USUARIO|CODIGO\s+USUARIO)\b/.test(hText) ||
+      /\b(?:USUARIO|OPERADOR|OPERATOR|CONFERENTE|SEPARADOR|COLABORADOR|RESPONSAVEL|LOGIN|MATRICULA)\b/.test(hText) ||
+      /\b(?:CREATED|CREATE)\s+(?:BY|USER)\b/.test(hText) ||
+      /\b(?:LAST|AUDIT)\s+USER\b/.test(hText) ||
+      /\bUSER\b/.test(hText)
+    ) {
+      if (priority2Idx < 0) priority2Idx = c;
+    }
+  }
+
+  return priority1Idx >= 0 ? priority1Idx : priority2Idx;
+}
+
+export function detectUserColumn(sheet: ParsedSheetData): number {
+  if (sheet.hasDetectedHeader && sheet.rows[0]) {
+    return detectUserColumnFromHeaderRow(sheet.rows[0]);
+  }
+  return -1;
+}
+
 export function extractC1HistoryIndexFromSheet(
   sheet: ParsedSheetData | undefined
 ): SheetC1HistoryIndex | undefined {
@@ -1780,6 +1866,7 @@ export function extractTransientData(
   let emptyPositionRowCount = 0;
 
   const { ilpnIdx, pltIdx } = detectIlpnAndPltColumns(sheet);
+  const userIdx = detectUserColumn(sheet);
   const commodityIdx = colLetterToIndex('G');  // Coluna G = Commodities
   const departmentIdx = colLetterToIndex('K'); // Coluna K = Departamento
 
@@ -1807,6 +1894,7 @@ export function extractTransientData(
     const finalPlt = normalizePltCode(pltCell) ?? undefined;
     const commodity = normalizeIlpnCode(row[commodityIdx]) ?? undefined;
     const department = normalizeIlpnCode(row[departmentIdx]) ?? undefined;
+    const user = userIdx >= 0 ? normalizeUserCode(row[userIdx]) ?? undefined : undefined;
 
     if (!ilpn) {
       for (let c = 0; c < row.length; c++) {
@@ -1866,6 +1954,7 @@ export function extractTransientData(
         plt: finalPlt,
         commodity,
         department,
+        user,
         rawRow: row,
       });
       continue;
@@ -1925,6 +2014,7 @@ export function extractTransientData(
         plt: finalPlt,
         commodity,
         department,
+        user,
         rawRow: row,
       });
       continue;
@@ -1987,6 +2077,7 @@ export function extractTransientData(
         plt: finalPlt,
         commodity,
         department,
+        user,
         rawRow: row,
       });
       continue;
@@ -2037,6 +2128,7 @@ export function extractTransientData(
       plt: finalPlt,
       commodity,
       department,
+      user,
       rawRow: row,
     });
   }
@@ -2447,9 +2539,20 @@ export function findBestSectorSheetIndex(
   return Math.max(0, firstNonEmpty);
 }
 
-export function exportRowsToXlsx(filename: string, sheetName: string, rows: (string | number)[][]) {
-  const ws = XLSX.utils.aoa_to_sheet(rows);
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
-  XLSX.writeFile(wb, filename);
+export function exportRowsToXlsx(filename: string, sheetName: string, rows: (string | number)[][]): void {
+  void import('./executiveExcelEngine')
+    .then(({ exportExecutiveMatrixToXlsx }) =>
+      exportExecutiveMatrixToXlsx({
+        filename,
+        sheetName,
+        rows,
+      })
+    )
+    .catch((err) => {
+      console.error('Erro ao exportar Excel executivo:', err);
+      const ws = XLSX.utils.aoa_to_sheet(rows);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
+      XLSX.writeFile(wb, filename);
+    });
 }

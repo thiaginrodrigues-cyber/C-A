@@ -822,8 +822,9 @@ export function compactSnapshotForCloud(
       pltIlpns: Record<string, Record<string, number>>;
       commodities: Set<string>;
       departments: Set<string>;
-      pltMeta: Record<string, { commodities: Set<string>; departments: Set<string> }>;
-      ilpnMeta: Record<string, { commodities: Set<string>; departments: Set<string> }>;
+      users: Set<string>;
+      pltMeta: Record<string, { commodities: Set<string>; departments: Set<string>; users: Set<string> }>;
+      ilpnMeta: Record<string, { commodities: Set<string>; departments: Set<string>; users: Set<string> }>;
     }
   >();
 
@@ -857,6 +858,7 @@ export function compactSnapshotForCloud(
         pltIlpns: {},
         commodities: new Set<string>(),
         departments: new Set<string>(),
+        users: new Set<string>(),
         pltMeta: {},
         ilpnMeta: {},
       };
@@ -882,9 +884,13 @@ export function compactSnapshotForCloud(
     const safeDepartment = isValidPltKey(rec.department)
       ? sanitizePackedToken(rec.department, 48)
       : '';
+    const safeUser = isValidPltKey(rec.user)
+      ? sanitizePackedToken(rec.user, 48)
+      : '';
 
     if (safeCommodity) entry.commodities.add(safeCommodity);
     if (safeDepartment) entry.departments.add(safeDepartment);
+    if (safeUser) entry.users.add(safeUser);
 
     if (rec.plts && typeof rec.plts === 'object') {
       for (const [rawCode, rawQty] of Object.entries(rec.plts)) {
@@ -898,12 +904,13 @@ export function compactSnapshotForCloud(
       const safeCode = nonEmptyTrimmed(rec.plt, '', 64);
       if (safeCode) {
         entry.plts[safeCode] = (entry.plts[safeCode] || 0) + qty;
-        if (safeCommodity || safeDepartment) {
+        if (safeCommodity || safeDepartment || safeUser) {
           if (!entry.pltMeta[safeCode]) {
-            entry.pltMeta[safeCode] = { commodities: new Set(), departments: new Set() };
+            entry.pltMeta[safeCode] = { commodities: new Set(), departments: new Set(), users: new Set() };
           }
           if (safeCommodity) entry.pltMeta[safeCode]!.commodities.add(safeCommodity);
           if (safeDepartment) entry.pltMeta[safeCode]!.departments.add(safeDepartment);
+          if (safeUser) entry.pltMeta[safeCode]!.users.add(safeUser);
         }
         if (safeIlpn) {
           if (!entry.pltIlpns[safeCode]) entry.pltIlpns[safeCode] = {};
@@ -914,12 +921,13 @@ export function compactSnapshotForCloud(
       entry.ilpns[safeIlpn] = (entry.ilpns[safeIlpn] || 0) + qty;
     }
 
-    if (safeIlpn && (safeCommodity || safeDepartment)) {
+    if (safeIlpn && (safeCommodity || safeDepartment || safeUser)) {
       if (!entry.ilpnMeta[safeIlpn]) {
-        entry.ilpnMeta[safeIlpn] = { commodities: new Set(), departments: new Set() };
+        entry.ilpnMeta[safeIlpn] = { commodities: new Set(), departments: new Set(), users: new Set() };
       }
       if (safeCommodity) entry.ilpnMeta[safeIlpn]!.commodities.add(safeCommodity);
       if (safeDepartment) entry.ilpnMeta[safeIlpn]!.departments.add(safeDepartment);
+      if (safeUser) entry.ilpnMeta[safeIlpn]!.users.add(safeUser);
     }
   }
 
@@ -964,21 +972,24 @@ export function compactSnapshotForCloud(
     const metaLines: string[] = [];
     const recC = joinMetaSet(entry.commodities);
     const recD = joinMetaSet(entry.departments);
-    if (recC || recD) {
-      metaLines.push(`G\t${recC}\t${recD}`);
+    const recU = joinMetaSet(entry.users);
+    if (recC || recD || recU) {
+      metaLines.push(recU ? `G\t${recC}\t${recD}\t${recU}` : `G\t${recC}\t${recD}`);
     }
     for (const [code, m] of Object.entries(entry.pltMeta)) {
       const mc = joinMetaSet(m.commodities);
       const md = joinMetaSet(m.departments);
-      if ((mc && mc !== recC) || (md && md !== recD)) {
-        metaLines.push(`P\t${code}\t${mc}\t${md}`);
+      const mu = joinMetaSet(m.users);
+      if ((mc && mc !== recC) || (md && md !== recD) || (mu && mu !== recU)) {
+        metaLines.push(mu ? `P\t${code}\t${mc}\t${md}\t${mu}` : `P\t${code}\t${mc}\t${md}`);
       }
     }
     for (const [code, m] of Object.entries(entry.ilpnMeta)) {
       const mc = joinMetaSet(m.commodities);
       const md = joinMetaSet(m.departments);
-      if ((mc && mc !== recC) || (md && md !== recD)) {
-        metaLines.push(`I\t${code}\t${mc}\t${md}`);
+      const mu = joinMetaSet(m.users);
+      if ((mc && mc !== recC) || (md && md !== recD) || (mu && mu !== recU)) {
+        metaLines.push(mu ? `I\t${code}\t${mc}\t${md}\t${mu}` : `I\t${code}\t${mc}\t${md}`);
       }
     }
     if (metaLines.length > 0) {
@@ -1045,7 +1056,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   const posIdx = colLetterToIndex(isRecebimentoPanel ? 'C' : data.positionColLetter || 'C');
   const qtyIdx = colLetterToIndex(isRecebimentoPanel ? 'L' : data.quantityColLetter || 'L');
   const dateIdx = colLetterToIndex(isRecebimentoPanel ? 'S' : data.dateColLetter || 'S');
-  const colCount = Math.max(posIdx + 1, qtyIdx + 1, dateIdx + 1, 19);
+  const colCount = Math.max(posIdx + 1, qtyIdx + 1, dateIdx + 1, 20);
 
   const headerRow: ParsedCell[] = Array.from({ length: colCount }, () => emptyCell());
   headerRow[0] = textCell('ID_REGISTRO');
@@ -1061,14 +1072,16 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   headerRow[6] = textCell('COMMODITIES');
   headerRow[10] = textCell('DEPARTAMENTO');
   headerRow[15] = textCell('Parent LPN ID');
+  headerRow[19] = textCell('USUARIO');
 
   const rows: ParsedCell[][] = [headerRow];
 
   const parseMetaP = (metaP?: string) => {
     let recComm = '';
     let recDept = '';
-    const pltMeta: Record<string, { comm: string; dept: string }> = {};
-    const ilpnMeta: Record<string, { comm: string; dept: string }> = {};
+    let recUser = '';
+    const pltMeta: Record<string, { comm: string; dept: string; user: string }> = {};
+    const ilpnMeta: Record<string, { comm: string; dept: string; user: string }> = {};
     if (typeof metaP === 'string' && metaP.trim() !== '' && metaP.trim() !== '-') {
       for (const line of metaP.split('\n')) {
         if (!line) continue;
@@ -1077,20 +1090,29 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
         if (kind === 'G') {
           recComm = (parts[1] || '').trim();
           recDept = (parts[2] || '').trim();
+          recUser = (parts[3] || '').trim();
         } else if (kind === 'P' && parts.length >= 3) {
           const code = (parts[1] || '').trim();
           if (code) {
-            pltMeta[code] = { comm: (parts[2] || '').trim(), dept: (parts[3] || '').trim() };
+            pltMeta[code] = {
+              comm: (parts[2] || '').trim(),
+              dept: (parts[3] || '').trim(),
+              user: (parts[4] || '').trim(),
+            };
           }
         } else if (kind === 'I' && parts.length >= 3) {
           const code = (parts[1] || '').trim();
           if (code) {
-            ilpnMeta[code] = { comm: (parts[2] || '').trim(), dept: (parts[3] || '').trim() };
+            ilpnMeta[code] = {
+              comm: (parts[2] || '').trim(),
+              dept: (parts[3] || '').trim(),
+              user: (parts[4] || '').trim(),
+            };
           }
         }
       }
     }
-    return { recComm, recDept, pltMeta, ilpnMeta };
+    return { recComm, recDept, recUser, pltMeta, ilpnMeta };
   };
 
   const buildRow = (
@@ -1101,7 +1123,8 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     allocatedValue?: number,
     allocatableValue?: number,
     commodityValue?: string,
-    departmentValue?: string
+    departmentValue?: string,
+    userValue?: string
   ): ParsedCell[] => {
     const row: ParsedCell[] = Array.from({ length: colCount }, () => emptyCell());
     row[posIdx] = isSorterMode ? emptyCell() : textCell(rec.p);
@@ -1133,6 +1156,9 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     if (pltCode) {
       row[15] = textCell(pltCode);
     }
+    if (userValue) {
+      row[19] = textCell(userValue);
+    }
     return row;
   };
 
@@ -1160,6 +1186,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
       return {
         comm: (ilpnM && ilpnM.comm) || (pltM && pltM.comm) || meta.recComm || undefined,
         dept: (ilpnM && ilpnM.dept) || (pltM && pltM.dept) || meta.recDept || undefined,
+        user: (ilpnM && ilpnM.user) || (pltM && pltM.user) || meta.recUser || undefined,
       };
     };
 
@@ -1188,20 +1215,32 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
             emittedSum += ilpnQty;
             const cleanIlpn = ilpnCode.trim();
             const m = resolveMeta(cleanPlt, cleanIlpn);
-            rows.push(buildRow(rec, ilpnQty, cleanPlt, cleanIlpn, undefined, undefined, m.comm, m.dept));
+            rows.push(
+              buildRow(rec, ilpnQty, cleanPlt, cleanIlpn, undefined, undefined, m.comm, m.dept, m.user)
+            );
           }
           const pltRemainder = pltQty - childSum;
           if (pltRemainder > 1e-6) {
             emittedSum += pltRemainder;
             const m = resolveMeta(cleanPlt);
             rows.push(
-              buildRow(rec, Number(pltRemainder.toFixed(6)), cleanPlt, undefined, undefined, undefined, m.comm, m.dept)
+              buildRow(
+                rec,
+                Number(pltRemainder.toFixed(6)),
+                cleanPlt,
+                undefined,
+                undefined,
+                undefined,
+                m.comm,
+                m.dept,
+                m.user
+              )
             );
           }
         } else {
           emittedSum += pltQty;
           const m = resolveMeta(cleanPlt);
-          rows.push(buildRow(rec, pltQty, cleanPlt, undefined, undefined, undefined, m.comm, m.dept));
+          rows.push(buildRow(rec, pltQty, cleanPlt, undefined, undefined, undefined, m.comm, m.dept, m.user));
         }
       }
 
@@ -1211,19 +1250,31 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
         emittedSum += ilpnQty;
         const cleanIlpn = ilpnCode.trim();
         const m = resolveMeta(undefined, cleanIlpn);
-        rows.push(buildRow(rec, ilpnQty, undefined, cleanIlpn, undefined, undefined, m.comm, m.dept));
+        rows.push(buildRow(rec, ilpnQty, undefined, cleanIlpn, undefined, undefined, m.comm, m.dept, m.user));
       }
 
       const remainder = totalQty - emittedSum;
       if (remainder > 1e-6) {
         const m = resolveMeta();
-        rows.push(buildRow(rec, Number(remainder.toFixed(6)), undefined, undefined, undefined, undefined, m.comm, m.dept));
+        rows.push(
+          buildRow(
+            rec,
+            Number(remainder.toFixed(6)),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            m.comm,
+            m.dept,
+            m.user
+          )
+        );
       }
     } else {
       const pCode = isValidPltKey(rec.pl) ? rec.pl.trim() : undefined;
       const iCode = rec.il || undefined;
       const m = resolveMeta(pCode, iCode);
-      rows.push(buildRow(rec, totalQty, pCode, iCode, undefined, undefined, m.comm, m.dept));
+      rows.push(buildRow(rec, totalQty, pCode, iCode, undefined, undefined, m.comm, m.dept, m.user));
     }
   }
 

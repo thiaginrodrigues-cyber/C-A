@@ -74,6 +74,7 @@ export interface TransientRecord {
   plts?: Record<string, number>;
   commodity?: string;
   department?: string;
+  user?: string;
   rawRow: ParsedCell[];
 }
 

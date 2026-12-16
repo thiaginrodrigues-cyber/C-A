@@ -1,153 +1,212 @@
-import * as XLSX from 'xlsx';
 import type {
   GeneralStockMappingConfig,
   GeneralStockReportAnalytics,
   TransientRecord,
 } from '../types/warehouse';
-import type { SorterAnalyticsResult } from './sorterEngine';
+import {
+  addExecutiveTable,
+  addExecutiveWorksheet,
+  applyExecutiveBanner,
+  applyExecutiveKpiStrip,
+  applyExecutiveSectionTitle,
+  createExecutiveWorkbook,
+  downloadExecutiveWorkbook,
+  formatPtBrTimestamp,
+  sanitizeExcelFileSlug,
+  todayStamp,
+  type ExecutiveKpiCard,
+} from './executiveExcelEngine';
 import { extractRuaFromPosition } from './pickingAlertExcelExport';
+import type { SorterAnalyticsResult } from './sorterEngine';
 import { classifyCalendarDateTier } from './timeAlertTiers';
 
-function sanitizeFilePart(raw: string): string {
-  return (
-    raw
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-zA-Z0-9_-]+/g, '_')
-      .replace(/^_+|_+$/g, '')
-      .slice(0, 48) || 'export'
-  );
-}
-
-function autoFitSheet(rows: Record<string, string | number>[]): XLSX.WorkSheet {
-  const ws = XLSX.utils.json_to_sheet(rows);
-  if (rows.length === 0) return ws;
-  const headers = Object.keys(rows[0] || {});
-  ws['!cols'] = headers.map((h) => {
-    let maxLen = h.length;
-    const sampleLimit = Math.min(rows.length, 400);
-    for (let i = 0; i < sampleLimit; i++) {
-      const val = rows[i]?.[h];
-      const len = val !== undefined && val !== null ? String(val).length : 0;
-      if (len > maxLen) maxLen = len;
-    }
-    return { wch: Math.min(48, Math.max(12, maxLen + 3)) };
-  });
-  return ws;
-}
-
-function todayStamp(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
-export function exportGeneralStockMappingToExcel(
+export async function exportGeneralStockMappingToExcel(
   mapping: GeneralStockMappingConfig,
   rulesOverride?: GeneralStockMappingConfig['rules']
-): void {
+): Promise<void> {
   const rules = rulesOverride ?? mapping.rules;
-  const wb = XLSX.utils.book_new();
+  const workbook = await createExecutiveWorkbook();
+  const generatedAt = formatPtBrTimestamp(new Date());
+  const isFiltered = Boolean(rulesOverride && rulesOverride.length !== mapping.rules.length);
 
-  const deParaRows: Record<string, string | number>[] = rules.map((r) => ({
-    'Endereço / Variação': r.variation,
-    FASE: r.category,
-    'FASE Original': r.rawCategory || r.category,
-  }));
-
-  XLSX.utils.book_append_sheet(
-    wb,
-    autoFitSheet(
-      deParaRows.length > 0
-        ? deParaRows
-        : [{ 'Endereço / Variação': 'Nenhum registro', FASE: '', 'FASE Original': '' }]
-    ),
-    'De-Para'
-  );
-
+  // Aba 1: Resumo por FASE (KPIs + tabela)
   const countMap = new Map<string, number>();
   for (const r of rules) {
     countMap.set(r.category, (countMap.get(r.category) || 0) + 1);
   }
-  const summaryRows: Record<string, string | number>[] = Array.from(countMap.entries())
+  const summaryRows: (string | number)[][] = Array.from(countMap.entries())
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'pt-BR'))
-    .map(([fase, qtd]) => ({
-      FASE: fase,
-      'Endereços Vinculados': qtd,
-      'Participação (%)': rules.length > 0 ? Number(((qtd / rules.length) * 100).toFixed(2)) : 0,
-    }));
+    .map(([fase, qtd]) => [fase, qtd, rules.length > 0 ? qtd / rules.length : 0]);
 
-  summaryRows.push({
-    FASE: 'TOTAL GERAL',
-    'Endereços Vinculados': rules.length,
-    'Participação (%)': rules.length > 0 ? 100 : 0,
+  const wsSummary = addExecutiveWorksheet(workbook, 'Resumo por FASE', {
+    freezeRow: 3,
+    showGridLines: false,
+  });
+  applyExecutiveBanner(
+    wsSummary,
+    4,
+    'ESTOQUE GERAL · TABELA DE/PARA — RESUMO POR FASE',
+    `Gerado em ${generatedAt}  |  ${rules.length.toLocaleString('pt-BR')} endereços vinculados${isFiltered ? ' (Filtrado)' : ''}`,
+    'D8B878'
+  );
+  const kpiCards: ExecutiveKpiCard[] = [
+    { label: 'ENDEREÇOS VINCULADOS', value: rules.length, numFmt: '#,##0', colSpan: 2 },
+    { label: 'FASES ATIVAS', value: countMap.size, numFmt: '#,##0' },
+    { label: 'ORIGEM', value: isFiltered ? 'FILTRADO' : 'COMPLETO' },
+  ];
+  let nextRow = applyExecutiveKpiStrip(wsSummary, 4, kpiCards, 'D8B878');
+  nextRow = applyExecutiveSectionTitle(wsSummary, nextRow, 3, 'DISTRIBUIÇÃO POR FASE');
+  addExecutiveTable(wsSummary, {
+    tableName: 'Tabela_DePara_Resumo',
+    startRow: nextRow,
+    columns: [
+      { name: 'FASE', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 26 },
+      { name: 'Endereços Vinculados', kind: 'boldNumber', totals: 'sum', minWidth: 22 },
+      { name: 'Participação (%)', kind: 'percent', totals: 'sum', minWidth: 18 },
+    ],
+    rows: summaryRows,
   });
 
-  XLSX.utils.book_append_sheet(wb, autoFitSheet(summaryRows), 'Resumo por FASE');
+  // Aba 2: De-Para completo
+  const wsDePara = addExecutiveWorksheet(workbook, 'De-Para', { freezeRow: 4 });
+  const deParaRows: (string | number)[][] = rules.map((r) => [
+    r.variation,
+    r.category,
+    r.rawCategory || r.category,
+  ]);
+  applyExecutiveBanner(
+    wsDePara,
+    3,
+    'ESTOQUE GERAL · TABELA DE/PARA — ENDEREÇOS',
+    `Gerado em ${generatedAt}  |  ${deParaRows.length.toLocaleString('pt-BR')} vínculos`,
+    'D8B878'
+  );
+  addExecutiveTable(wsDePara, {
+    tableName: 'Tabela_DePara_Enderecos',
+    startRow: 4,
+    columns: [
+      { name: 'Endereço / Variação', kind: 'mono', totals: 'count', minWidth: 28, maxWidth: 44 },
+      { name: 'FASE', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL', minWidth: 24 },
+      { name: 'FASE Original', kind: 'text', minWidth: 24 },
+    ],
+    rows: deParaRows,
+  });
 
-  const suffix =
-    rulesOverride && rulesOverride.length !== mapping.rules.length ? '_filtrado' : '';
-  const fname = `de_para_estoque_geral${suffix}_${todayStamp()}.xlsx`;
-  XLSX.writeFile(wb, fname);
+  const suffix = isFiltered ? '_filtrado' : '';
+  await downloadExecutiveWorkbook(
+    workbook,
+    `de_para_estoque_geral${suffix}_${todayStamp()}.xlsx`
+  );
 }
 
-export function exportGeneralStockTabToExcel(
+export async function exportGeneralStockTabToExcel(
   analytics: GeneralStockReportAnalytics,
   reportLabel: string,
   mapping?: GeneralStockMappingConfig | null
-): void {
-  const wb = XLSX.utils.book_new();
+): Promise<void> {
+  const workbook = await createExecutiveWorkbook();
+  const generatedAt = formatPtBrTimestamp(new Date());
   const colLLabel = analytics.headers.colL || 'Qtd Total (Col. L)';
   const colMLabel = analytics.headers.colM || 'Alocada (Col. M)';
   const colNLabel = analytics.headers.colN || 'QTY Alocável (L − M)';
 
-  // 1. Resumo por FASE
-  const phaseRows: Record<string, string | number>[] = (analytics?.categories || [])
-    .filter((c) => (c?.rowCount ?? 0) > 0 || (c?.totalL ?? 0) !== 0 || (c?.totalM ?? 0) !== 0)
-    .map((c) => ({
-      FASE: c.category,
-      [colLLabel]: c?.totalL ?? 0,
-      [colMLabel]: c?.totalM ?? 0,
-      [colNLabel]: c?.diff ?? 0,
-      'Participação (%)': Number((c?.shareL ?? 0).toFixed(2)),
-      Linhas: c?.rowCount ?? 0,
-      'Posições Distintas': (c?.variations || []).length,
-    }));
+  const activeCategories = (analytics?.categories || []).filter(
+    (c) => (c?.rowCount ?? 0) > 0 || (c?.totalL ?? 0) !== 0 || (c?.totalM ?? 0) !== 0
+  );
+  const totalPositions = activeCategories.reduce((s, c) => s + (c?.variations || []).length, 0);
 
-  phaseRows.push({
-    FASE: 'TOTAL GERAL',
-    [colLLabel]: analytics?.totals?.totalL ?? 0,
-    [colMLabel]: analytics?.totals?.totalM ?? 0,
-    [colNLabel]: analytics?.totals?.diff ?? 0,
-    'Participação (%)': 100,
-    Linhas: analytics?.totals?.mappedRows ?? 0,
-    'Posições Distintas': (analytics?.categories || []).reduce((s, c) => s + (c?.variations || []).length, 0),
+  // Aba 1: Resumo Executivo por FASE
+  const wsSummary = addExecutiveWorksheet(workbook, 'Resumo por FASE', {
+    freezeRow: 3,
+    showGridLines: false,
   });
-  XLSX.utils.book_append_sheet(wb, autoFitSheet(phaseRows), 'Resumo por FASE');
+  const summaryCols = 7;
+  applyExecutiveBanner(
+    wsSummary,
+    summaryCols,
+    'ESTOQUE GERAL — RESUMO EXECUTIVO POR FASE',
+    `Relatório: ${reportLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${activeCategories.length} fases ativas`,
+    'D8B878'
+  );
 
-  // 2. Posições por FASE
-  const posRows: Record<string, string | number>[] = [];
-  for (const cat of (analytics?.categories || [])) {
-    for (const v of (cat?.variations || [])) {
-      posRows.push({
-        FASE: cat.category,
-        'Posição / Endereço': v.rawPosition,
-        [colLLabel]: v?.totalL ?? 0,
-        [colMLabel]: v?.totalM ?? 0,
-        [colNLabel]: v?.diff ?? 0,
-        Linhas: v?.rowCount ?? 0,
-      });
+  const kpiCards: ExecutiveKpiCard[] = [
+    { label: colLLabel.toUpperCase(), value: analytics?.totals?.totalL ?? 0, numFmt: '#,##0', colSpan: 2 },
+    { label: colMLabel.toUpperCase(), value: analytics?.totals?.totalM ?? 0, numFmt: '#,##0' },
+    { label: colNLabel.toUpperCase(), value: analytics?.totals?.diff ?? 0, numFmt: '#,##0', colSpan: 2 },
+    { label: 'FASES ATIVAS', value: activeCategories.length, numFmt: '#,##0' },
+    { label: 'POSIÇÕES DISTINTAS', value: totalPositions, numFmt: '#,##0' },
+  ];
+  let nextRow = applyExecutiveKpiStrip(wsSummary, 4, kpiCards, 'D8B878');
+  nextRow = applyExecutiveSectionTitle(wsSummary, nextRow, summaryCols, 'CONSOLIDADO POR FASE');
+
+  const phaseRows: (string | number)[][] = activeCategories.map((c) => [
+    c.category,
+    c?.totalL ?? 0,
+    c?.totalM ?? 0,
+    c?.diff ?? 0,
+    (c?.shareL ?? 0) / 100,
+    c?.rowCount ?? 0,
+    (c?.variations || []).length,
+  ]);
+
+  addExecutiveTable(wsSummary, {
+    tableName: 'Tabela_EstoqueGeral_Fases',
+    startRow: nextRow,
+    columns: [
+      { name: 'FASE', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 24 },
+      { name: colLLabel, kind: 'boldNumber', totals: 'sum', minWidth: 16 },
+      { name: colMLabel, kind: 'number', totals: 'sum', minWidth: 16 },
+      { name: colNLabel, kind: 'boldNumber', totals: 'sum', minWidth: 18 },
+      { name: 'Participação (%)', kind: 'percent', totals: 'sum', minWidth: 15 },
+      { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 12 },
+      { name: 'Posições Distintas', kind: 'number', totals: 'sum', minWidth: 18 },
+    ],
+    rows: phaseRows,
+  });
+
+  // Aba 2: Posições por FASE
+  const posRows: (string | number)[][] = [];
+  for (const cat of analytics?.categories || []) {
+    for (const v of cat?.variations || []) {
+      posRows.push([
+        cat.category,
+        v.rawPosition,
+        extractRuaFromPosition(v.rawPosition),
+        v?.totalL ?? 0,
+        v?.totalM ?? 0,
+        v?.diff ?? 0,
+        v?.rowCount ?? 0,
+      ]);
     }
   }
   if (posRows.length > 0) {
-    XLSX.utils.book_append_sheet(wb, autoFitSheet(posRows), 'Posicoes por FASE');
+    const wsPos = addExecutiveWorksheet(workbook, 'Posições por FASE', { freezeRow: 4 });
+    applyExecutiveBanner(
+      wsPos,
+      7,
+      'ESTOQUE GERAL — POSIÇÕES POR FASE',
+      `Relatório: ${reportLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${posRows.length.toLocaleString('pt-BR')} posições`,
+      'D8B878'
+    );
+    addExecutiveTable(wsPos, {
+      tableName: 'Tabela_EstoqueGeral_Posicoes',
+      startRow: 4,
+      columns: [
+        { name: 'FASE', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 22 },
+        { name: 'Posição / Endereço', kind: 'mono', minWidth: 22, maxWidth: 34 },
+        { name: 'RUA', kind: 'center', minWidth: 12 },
+        { name: colLLabel, kind: 'boldNumber', totals: 'sum', minWidth: 16 },
+        { name: colMLabel, kind: 'number', totals: 'sum', minWidth: 16 },
+        { name: colNLabel, kind: 'boldNumber', totals: 'sum', minWidth: 18 },
+        { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 12 },
+      ],
+      rows: posRows,
+    });
   }
 
-  // 3. Alertas de Prazo (exclui Posição de estoque)
+  // Aba 3: Alertas de Prazo (exclui Posição de estoque)
   if (analytics.deadlineTiers) {
-    const alertRows: Record<string, string | number>[] = [];
+    const alertRows: (string | number)[][] = [];
     const tierConfigs = [
       { label: 'Até 48h (Alerta Padrão)', data: analytics.deadlineTiers.decision48h },
       { label: 'Até 1 Semana (Alerta Médio)', data: analytics.deadlineTiers.critical7d },
@@ -158,124 +217,268 @@ export function exportGeneralStockTabToExcel(
     ];
     for (const tier of tierConfigs) {
       for (const p of tier.data.positions || []) {
-        alertRows.push({
-          'Faixa de Alerta': tier.label,
-          FASE: p.category,
-          'Posição / Endereço': p.rawPosition,
-          'QTY Alocável': p.diff,
-          [colLLabel]: p.totalL,
-          [colMLabel]: p.totalM,
-          'Participação no Alerta (%)': Number(p.shareL.toFixed(2)),
-          Linhas: p.rowCount,
-        });
+        alertRows.push([
+          tier.label,
+          p.category,
+          p.rawPosition,
+          extractRuaFromPosition(p.rawPosition),
+          p.diff,
+          p.totalL,
+          p.totalM,
+          p.shareL / 100,
+          p.rowCount,
+        ]);
       }
     }
     if (alertRows.length > 0) {
-      XLSX.utils.book_append_sheet(wb, autoFitSheet(alertRows), 'Alertas de Prazo');
+      const wsAlerts = addExecutiveWorksheet(workbook, 'Alertas de Prazo', { freezeRow: 4 });
+      applyExecutiveBanner(
+        wsAlerts,
+        9,
+        'ESTOQUE GERAL — ALERTAS DE PRAZO (POSIÇÕES TRANSITÓRIAS)',
+        `Relatório: ${reportLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${alertRows.length.toLocaleString('pt-BR')} posições em alerta`,
+        'F59E0B'
+      );
+      addExecutiveTable(wsAlerts, {
+        tableName: 'Tabela_EstoqueGeral_Alertas',
+        startRow: 4,
+        columns: [
+          { name: 'Faixa de Alerta', kind: 'status', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 30 },
+          { name: 'FASE', kind: 'bold', minWidth: 20 },
+          { name: 'Posição / Endereço', kind: 'mono', minWidth: 22 },
+          { name: 'RUA', kind: 'center', minWidth: 12 },
+          { name: 'QTY Alocável', kind: 'boldNumber', totals: 'sum', minWidth: 15 },
+          { name: colLLabel, kind: 'number', totals: 'sum', minWidth: 15 },
+          { name: colMLabel, kind: 'number', totals: 'sum', minWidth: 15 },
+          { name: '% no Alerta', kind: 'percent', minWidth: 13 },
+          { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 11 },
+        ],
+        rows: alertRows,
+      });
     }
   }
 
-  // 4. Registros Detalhados (até 50.000 linhas)
-  const detailRows: Record<string, string | number>[] = [];
+  // Aba 4: Registros Detalhados (até 50.000 linhas)
+  const detailRows: (string | number)[][] = [];
   for (const cat of analytics.categories) {
     for (const row of cat.rows) {
       if (detailRows.length >= 50000) break;
-      detailRows.push({
-        Linha: row.rowNumber,
-        Data: row.dateLabel,
-        Mês: row.monthLabel,
-        FASE: row.category || 'Sem FASE',
-        Posição: row.rawPosition,
-        [colLLabel]: row.qtyL,
-        [colMLabel]: row.qtyM,
-        [colNLabel]: row.diff,
-      });
+      detailRows.push([
+        row.rowNumber,
+        row.dateLabel,
+        row.monthLabel,
+        row.category || 'Sem FASE',
+        row.rawPosition,
+        extractRuaFromPosition(row.rawPosition),
+        row.qtyL,
+        row.qtyM,
+        row.diff,
+      ]);
     }
     if (detailRows.length >= 50000) break;
   }
   if (detailRows.length > 0) {
-    XLSX.utils.book_append_sheet(wb, autoFitSheet(detailRows), 'Registros');
+    const wsDetail = addExecutiveWorksheet(workbook, 'Base Detalhada', { freezeRow: 4 });
+    applyExecutiveBanner(
+      wsDetail,
+      9,
+      'ESTOQUE GERAL — BASE DETALHADA DE REGISTROS',
+      `Relatório: ${reportLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${detailRows.length.toLocaleString('pt-BR')} registros`,
+      'D8B878'
+    );
+    addExecutiveTable(wsDetail, {
+      tableName: 'Tabela_EstoqueGeral_Registros',
+      startRow: 4,
+      columns: [
+        { name: 'Linha', kind: 'center', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 10 },
+        { name: 'Data', kind: 'center', minWidth: 13 },
+        { name: 'Mês', kind: 'center', minWidth: 12 },
+        { name: 'FASE', kind: 'bold', minWidth: 20 },
+        { name: 'Posição', kind: 'mono', minWidth: 22 },
+        { name: 'RUA', kind: 'center', minWidth: 12 },
+        { name: colLLabel, kind: 'boldNumber', totals: 'sum', minWidth: 15 },
+        { name: colMLabel, kind: 'number', totals: 'sum', minWidth: 15 },
+        { name: colNLabel, kind: 'boldNumber', totals: 'sum', minWidth: 16 },
+      ],
+      rows: detailRows,
+    });
   }
 
-  // 5. Tabela De/Para (quando carregada)
+  // Aba 5: De-Para (quando carregado)
   if (mapping && mapping.rules.length > 0) {
-    const deParaRows: Record<string, string | number>[] = mapping.rules.map((r) => ({
-      'Endereço / Variação': r.variation,
-      FASE: r.category,
-      'FASE Original': r.rawCategory || r.category,
-    }));
-    XLSX.utils.book_append_sheet(wb, autoFitSheet(deParaRows), 'De-Para');
+    const wsDePara = addExecutiveWorksheet(workbook, 'De-Para', { freezeRow: 4 });
+    const deParaRows: (string | number)[][] = mapping.rules.map((r) => [
+      r.variation,
+      r.category,
+      r.rawCategory || r.category,
+    ]);
+    applyExecutiveBanner(
+      wsDePara,
+      3,
+      'ESTOQUE GERAL — TABELA DE/PARA',
+      `Gerado em ${generatedAt}  |  ${deParaRows.length.toLocaleString('pt-BR')} regras`,
+      'D8B878'
+    );
+    addExecutiveTable(wsDePara, {
+      tableName: 'Tabela_EstoqueGeral_DePara',
+      startRow: 4,
+      columns: [
+        { name: 'Endereço / Variação', kind: 'mono', totals: 'count', minWidth: 28, maxWidth: 44 },
+        { name: 'FASE', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL', minWidth: 22 },
+        { name: 'FASE Original', kind: 'text', minWidth: 22 },
+      ],
+      rows: deParaRows,
+    });
   }
 
-  const fname = `estoque_geral_${sanitizeFilePart(reportLabel || todayStamp())}.xlsx`;
-  XLSX.writeFile(wb, fname);
+  await downloadExecutiveWorkbook(
+    workbook,
+    `estoque_geral_${sanitizeExcelFileSlug(reportLabel || todayStamp())}.xlsx`
+  );
 }
 
-export function exportTransientTabToExcel(params: {
+export async function exportTransientTabToExcel(params: {
   tabTitle: string;
   filePrefix: string;
   records: TransientRecord[];
   snapshotLabel: string;
   includePickingFamilies?: boolean;
-}): void {
+}): Promise<void> {
   const {
+    tabTitle,
     filePrefix,
     records,
     snapshotLabel,
     includePickingFamilies = false,
   } = params;
-  const wb = XLSX.utils.book_new();
+  const workbook = await createExecutiveWorkbook();
+  const generatedAt = formatPtBrTimestamp(new Date());
   const totalQty = records.reduce((s, r) => s + r.quantity, 0);
+  const titleUpper = (tabTitle || filePrefix || 'RELATÓRIO').toUpperCase();
 
-  // 1. Resumo por Posição
+  // Agregação por Posição
   const posMap = new Map<
     string,
-    { code: string; family: string; qty: number; rowCount: number }
+    { code: string; family: string; qty: number; rowCount: number; plts: Set<string>; ilpns: Set<string> }
   >();
+  const globalPlts = new Set<string>();
+  const globalIlpns = new Set<string>();
   for (const r of records) {
     const key = r.normalizedCode || r.rawPosition || '(Sem posição)';
-    const cur = posMap.get(key) || { code: key, family: r.family, qty: 0, rowCount: 0 };
+    const cur = posMap.get(key) || {
+      code: key,
+      family: r.family,
+      qty: 0,
+      rowCount: 0,
+      plts: new Set<string>(),
+      ilpns: new Set<string>(),
+    };
     cur.qty += r.quantity;
     cur.rowCount += 1;
+    if (r.plt?.trim()) {
+      cur.plts.add(r.plt.trim());
+      globalPlts.add(r.plt.trim());
+    }
+    if (r.ilpn?.trim()) {
+      cur.ilpns.add(r.ilpn.trim());
+      globalIlpns.add(r.ilpn.trim());
+    }
     posMap.set(key, cur);
   }
-  const posSummaryRows: Record<string, string | number>[] = Array.from(posMap.values())
-    .sort((a, b) => b.qty - a.qty)
-    .map((p) => {
-      const base: Record<string, string | number> = {
-        Posição: p.code,
-      };
-      if (includePickingFamilies) {
-        base['Família'] = p.family;
-      }
-      base['Quantidade'] = p.qty;
-      base['Participação (%)'] =
-        totalQty > 0 ? Number(((p.qty / totalQty) * 100).toFixed(2)) : 0;
-      base['Linhas'] = p.rowCount;
-      return base;
-    });
 
-  const totalRow: Record<string, string | number> = { Posição: 'TOTAL GERAL' };
-  if (includePickingFamilies) totalRow['Família'] = 'TODAS';
-  totalRow['Quantidade'] = totalQty;
-  totalRow['Participação (%)'] = 100;
-  totalRow['Linhas'] = records.length;
-  posSummaryRows.push(totalRow);
+  const posSummaryRows: (string | number)[][] = Array.from(posMap.values())
+    .sort((a, b) => a.qty - b.qty || a.code.localeCompare(b.code, 'pt-BR', { numeric: true }))
+    .map((p) =>
+      includePickingFamilies
+        ? [
+            p.code,
+            extractRuaFromPosition(p.code),
+            p.family,
+            p.plts.size,
+            p.ilpns.size,
+            p.qty,
+            totalQty > 0 ? p.qty / totalQty : 0,
+            p.rowCount,
+          ]
+        : [
+            p.code,
+            extractRuaFromPosition(p.code),
+            p.plts.size,
+            p.ilpns.size,
+            p.qty,
+            totalQty > 0 ? p.qty / totalQty : 0,
+            p.rowCount,
+          ]
+    );
 
-  XLSX.utils.book_append_sheet(wb, autoFitSheet(posSummaryRows), 'Resumo por Posicao');
+  // Aba 1: Resumo Executivo
+  const summaryCols = includePickingFamilies ? 8 : 7;
+  const wsSummary = addExecutiveWorksheet(workbook, 'Resumo', {
+    freezeRow: 3,
+    showGridLines: false,
+  });
+  applyExecutiveBanner(
+    wsSummary,
+    summaryCols,
+    `${titleUpper} — RESUMO EXECUTIVO`,
+    `Relatório: ${snapshotLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${records.length.toLocaleString('pt-BR')} registros`,
+    'D8B878'
+  );
 
-  // 2. Por Data
+  const kpiCards: ExecutiveKpiCard[] = includePickingFamilies
+    ? [
+        { label: 'QUANTIDADE TOTAL', value: totalQty, numFmt: '#,##0', colSpan: 2 },
+        { label: 'POSIÇÕES ATIVAS', value: posMap.size, numFmt: '#,##0' },
+        { label: 'PLTs ÚNICOS', value: globalPlts.size, numFmt: '#,##0' },
+        { label: 'ILPNs ÚNICOS', value: globalIlpns.size, numFmt: '#,##0', colSpan: 2 },
+        { label: 'LINHAS', value: records.length, numFmt: '#,##0', colSpan: 2 },
+      ]
+    : [
+        { label: 'QUANTIDADE TOTAL', value: totalQty, numFmt: '#,##0', colSpan: 2 },
+        { label: 'POSIÇÕES ATIVAS', value: posMap.size, numFmt: '#,##0' },
+        { label: 'PLTs ÚNICOS', value: globalPlts.size, numFmt: '#,##0' },
+        { label: 'ILPNs ÚNICOS', value: globalIlpns.size, numFmt: '#,##0' },
+        { label: 'LINHAS', value: records.length, numFmt: '#,##0', colSpan: 2 },
+      ];
+  let nextSummaryRow = applyExecutiveKpiStrip(wsSummary, 4, kpiCards, 'D8B878');
+  nextSummaryRow = applyExecutiveSectionTitle(
+    wsSummary,
+    nextSummaryRow,
+    summaryCols,
+    'RESUMO POR POSIÇÃO (QUANTIDADE: MENOR → MAIOR)'
+  );
+
+  const posRes = addExecutiveTable(wsSummary, {
+    tableName: 'Tabela_Transitorio_Posicoes',
+    startRow: nextSummaryRow,
+    columns: includePickingFamilies
+      ? [
+          { name: 'Posição', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 20 },
+          { name: 'RUA', kind: 'center', minWidth: 12 },
+          { name: 'Família', kind: 'center', minWidth: 14 },
+          { name: 'PLTs', kind: 'number', totals: 'sum', minWidth: 11 },
+          { name: 'ILPNs', kind: 'number', totals: 'sum', minWidth: 11 },
+          { name: 'Quantidade', kind: 'boldNumber', totals: 'sum', minWidth: 15 },
+          { name: 'Participação (%)', kind: 'percent', totals: 'sum', minWidth: 15 },
+          { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 11 },
+        ]
+      : [
+          { name: 'Posição', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 22 },
+          { name: 'RUA', kind: 'center', minWidth: 12 },
+          { name: 'PLTs', kind: 'number', totals: 'sum', minWidth: 12 },
+          { name: 'ILPNs', kind: 'number', totals: 'sum', minWidth: 12 },
+          { name: 'Quantidade', kind: 'boldNumber', totals: 'sum', minWidth: 16 },
+          { name: 'Participação (%)', kind: 'percent', totals: 'sum', minWidth: 16 },
+          { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 12 },
+        ],
+    rows: posSummaryRows,
+  });
+  nextSummaryRow = posRes.nextRow;
+
+  // Seção 2 na aba Resumo: Por Data
   const dayMap = new Map<
     string,
-    {
-      label: string;
-      sortValue: number;
-      qty: number;
-      rua: number;
-      subida: number;
-      picshort: number;
-      rowCount: number;
-    }
+    { label: string; sortValue: number; qty: number; rua: number; subida: number; picshort: number; rowCount: number }
   >();
   for (const r of records) {
     const cur = dayMap.get(r.dateKey) || {
@@ -294,296 +497,387 @@ export function exportTransientTabToExcel(params: {
     cur.rowCount += 1;
     dayMap.set(r.dateKey, cur);
   }
-  const dayRows: Record<string, string | number>[] = Array.from(dayMap.values())
+  const dayRows: (string | number)[][] = Array.from(dayMap.values())
     .sort((a, b) => a.sortValue - b.sortValue)
-    .map((d) => {
-      const base: Record<string, string | number> = {
-        Data: d.label,
-        'Quantidade Total': d.qty,
-      };
-      if (includePickingFamilies) {
-        base['RUA'] = d.rua;
-        base['SUBIDA'] = d.subida;
-        base['PICSHORT'] = d.picshort;
-      }
-      base['Linhas'] = d.rowCount;
-      return base;
-    });
+    .map((d) =>
+      includePickingFamilies
+        ? [d.label, d.qty, d.rua, d.subida, d.picshort, d.rowCount]
+        : [d.label, d.qty, totalQty > 0 ? d.qty / totalQty : 0, d.rowCount]
+    );
   if (dayRows.length > 0) {
-    XLSX.utils.book_append_sheet(wb, autoFitSheet(dayRows), 'Por Data');
+    nextSummaryRow = applyExecutiveSectionTitle(
+      wsSummary,
+      nextSummaryRow,
+      includePickingFamilies ? 6 : 4,
+      'RESUMO POR DATA (CRONOLÓGICO)'
+    );
+    addExecutiveTable(wsSummary, {
+      tableName: 'Tabela_Transitorio_Datas',
+      startRow: nextSummaryRow,
+      columns: includePickingFamilies
+        ? [
+            { name: 'Data', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 16 },
+            { name: 'Quantidade Total', kind: 'boldNumber', totals: 'sum', minWidth: 16 },
+            { name: 'RUA', kind: 'number', totals: 'sum', minWidth: 13 },
+            { name: 'SUBIDA', kind: 'number', totals: 'sum', minWidth: 13 },
+            { name: 'PICSHORT', kind: 'number', totals: 'sum', minWidth: 13 },
+            { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 12 },
+          ]
+        : [
+            { name: 'Data', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 16 },
+            { name: 'Quantidade Total', kind: 'boldNumber', totals: 'sum', minWidth: 18 },
+            { name: 'Participação (%)', kind: 'percent', totals: 'sum', minWidth: 16 },
+            { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 12 },
+          ],
+      rows: dayRows,
+    });
   }
 
-  // 3. Alertas de Prazo
+  // Aba 2: Alertas de Prazo
   const nowMs = Date.now();
-  const tierBuckets: Record<
-    'decision_48h' | 'critical_7d' | 'adjustable_over_7d',
-    {
-      label: string;
-      totalQty: number;
-      positions: Map<
-        string,
-        {
-          position: string;
-          family: string;
-          qty: number;
-          rowCount: number;
-          records: TransientRecord[];
-        }
-      >;
-    }
-  > = {
-    decision_48h: { label: 'Até 48h (Alerta Padrão)', totalQty: 0, positions: new Map() },
-    critical_7d: { label: 'Até 1 Semana (Alerta Médio)', totalQty: 0, positions: new Map() },
-    adjustable_over_7d: {
-      label: 'Acima de 1 Semana (Passivo de Ajuste)',
-      totalQty: 0,
-      positions: new Map(),
-    },
+  const tierLabels: Record<'decision_48h' | 'critical_7d' | 'adjustable_over_7d', string> = {
+    decision_48h: 'Até 48h (Alerta Padrão)',
+    critical_7d: 'Até 1 Semana (Alerta Médio)',
+    adjustable_over_7d: 'Acima de 1 Semana (Passivo de Ajuste)',
   };
+
+  const alertDetailRows: (string | number)[][] = [];
   for (const r of records) {
     if (r.quantity < 0) continue;
     const tier = classifyCalendarDateTier(r.dateKey, r.isCalendarDate, nowMs);
     if (tier === 'undated') continue;
-    const bucket = tierBuckets[tier];
-    bucket.totalQty += r.quantity;
-    const pos = r.normalizedCode || r.rawPosition || '(Sem posição)';
-    const cur = bucket.positions.get(pos) || {
-      position: pos,
-      family: r.family,
-      qty: 0,
-      rowCount: 0,
-      records: [],
-    };
-    cur.qty += r.quantity;
-    cur.rowCount += 1;
-    cur.records.push(r);
-    bucket.positions.set(pos, cur);
-  }
-  const alertRows: Record<string, string | number>[] = [];
-  for (const key of ['decision_48h', 'critical_7d', 'adjustable_over_7d'] as const) {
-    const bucket = tierBuckets[key];
-    const sortedPos = Array.from(bucket.positions.values()).sort((a, b) => b.qty - a.qty);
-    for (const p of sortedPos) {
-      const grpComms = Array.from(
-        new Set(
-          p.records
-            .flatMap((rec) => (rec.commodity ? rec.commodity.split(/\s*\/\s*|\n/) : []))
-            .map((v) => v.trim())
-            .filter(Boolean)
-        )
-      ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
-      const grpDepts = Array.from(
-        new Set(
-          p.records
-            .flatMap((rec) => (rec.department ? rec.department.split(/\s*\/\s*|\n/) : []))
-            .map((v) => v.trim())
-            .filter(Boolean)
-        )
-      ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
-
-      const parentRow: Record<string, string | number> = {
-        'Faixa de Alerta': bucket.label,
-        'Posição / Local': p.position,
-        RUA: extractRuaFromPosition(p.position),
-        ILPN: '—',
-        PLT: '—',
-        Commodities: grpComms.length > 0 ? grpComms.join(' / ') : '—',
-        Departamento: grpDepts.length > 0 ? grpDepts.join(' / ') : '—',
-        Local: p.position,
-        Data: '—',
-      };
-      if (includePickingFamilies) parentRow['Família'] = p.family;
-      parentRow['Quantidade'] = p.qty;
-      parentRow['Participação no Alerta (%)'] =
-        bucket.totalQty > 0 ? Number(((p.qty / bucket.totalQty) * 100).toFixed(2)) : 0;
-      parentRow['Linhas'] = p.rowCount;
-      alertRows.push(parentRow);
-
-      for (const rec of p.records) {
-        const childRua =
-          extractRuaFromPosition(rec.rawPosition) !== '—'
-            ? extractRuaFromPosition(rec.rawPosition)
-            : extractRuaFromPosition(p.position);
-        const childRow: Record<string, string | number> = {
-          'Faixa de Alerta': '',
-          'Posição / Local': rec.rawPosition,
-          RUA: childRua,
-          ILPN: rec.ilpn?.trim() ? rec.ilpn : '-',
-          PLT: rec.plt?.trim() ? rec.plt : '-',
-          Commodities: rec.commodity?.trim() ? rec.commodity.trim() : '-',
-          Departamento: rec.department?.trim() ? rec.department.trim() : '-',
-          Local: p.position,
-          Data: rec.dateLabel,
-        };
-        if (includePickingFamilies) childRow['Família'] = rec.family;
-        childRow['Quantidade'] = rec.quantity;
-        childRow['Participação no Alerta (%)'] = '';
-        childRow['Linhas'] = '';
-        alertRows.push(childRow);
-      }
-    }
-  }
-  if (alertRows.length > 0) {
-    XLSX.utils.book_append_sheet(wb, autoFitSheet(alertRows), 'Alertas de Prazo');
+    const ruaVal =
+      extractRuaFromPosition(r.rawPosition) !== '—'
+        ? extractRuaFromPosition(r.rawPosition)
+        : extractRuaFromPosition(r.normalizedCode);
+    const row: (string | number)[] = [
+      tierLabels[tier],
+      r.normalizedCode || r.rawPosition || '(Sem posição)',
+      ruaVal,
+      r.dateLabel,
+      r.plt?.trim() || '—',
+      r.ilpn?.trim() || '—',
+      r.commodity?.trim() || '—',
+      r.department?.trim() || '—',
+    ];
+    if (includePickingFamilies) row.push(r.family);
+    row.push(r.quantity);
+    alertDetailRows.push(row);
   }
 
-  // 4. Registros (até 50.000 linhas)
-  const detailRows: Record<string, string | number>[] = records
-    .slice(0, 50000)
-    .map((r) => {
-      const tier = classifyCalendarDateTier(r.dateKey, r.isCalendarDate, nowMs);
-      const tierLabel =
-        tier === 'decision_48h'
-          ? 'Até 48h'
-          : tier === 'critical_7d'
-            ? 'Até 1 Semana'
-            : tier === 'adjustable_over_7d'
-              ? 'Passivo de Ajuste (> 1 Semana)'
-              : 'Sem data';
-      const ruaVal =
-        extractRuaFromPosition(r.rawPosition) !== '—'
-          ? extractRuaFromPosition(r.rawPosition)
-          : extractRuaFromPosition(r.normalizedCode);
-      const row: Record<string, string | number> = {
-        Linha: r.rowNumber,
-        Data: r.dateLabel,
-        'Posição Original': r.rawPosition,
-        RUA: ruaVal,
-        ILPN: r.ilpn?.trim() ? r.ilpn : '-',
-        PLT: r.plt?.trim() ? r.plt : '-',
-        Commodities: r.commodity?.trim() ? r.commodity.trim() : '-',
-        Departamento: r.department?.trim() ? r.department.trim() : '-',
-        'Posição Normalizada': r.normalizedCode,
-      };
-      if (includePickingFamilies) row['Família'] = r.family;
-      row['Quantidade'] = r.quantity;
-      row['Alerta de Prazo'] = tierLabel;
-      return row;
+  if (alertDetailRows.length > 0) {
+    const wsAlerts = addExecutiveWorksheet(workbook, 'Alertas de Prazo', { freezeRow: 4 });
+    const alertColCount = includePickingFamilies ? 10 : 9;
+    applyExecutiveBanner(
+      wsAlerts,
+      alertColCount,
+      `${titleUpper} — ALERTAS DE PRAZO`,
+      `Relatório: ${snapshotLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${alertDetailRows.length.toLocaleString('pt-BR')} registros em alerta`,
+      'F59E0B'
+    );
+    addExecutiveTable(wsAlerts, {
+      tableName: 'Tabela_Transitorio_Alertas',
+      startRow: 4,
+      columns: [
+        { name: 'Faixa de Alerta', kind: 'status', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 30 },
+        { name: 'Posição / Local', kind: 'bold', minWidth: 20 },
+        { name: 'RUA', kind: 'center', minWidth: 12 },
+        { name: 'Data', kind: 'center', minWidth: 13 },
+        { name: 'PLT', kind: 'mono', minWidth: 18 },
+        { name: 'ILPN', kind: 'mono', minWidth: 22 },
+        { name: 'Commodities', kind: 'text', minWidth: 18 },
+        { name: 'Departamento', kind: 'text', minWidth: 18 },
+        ...(includePickingFamilies ? [{ name: 'Família', kind: 'center' as const, minWidth: 13 }] : []),
+        { name: 'Quantidade', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+      ],
+      rows: alertDetailRows.slice(0, 50000),
     });
-  if (detailRows.length > 0) {
-    XLSX.utils.book_append_sheet(wb, autoFitSheet(detailRows), 'Registros');
   }
 
-  const fname = `${filePrefix}_${sanitizeFilePart(snapshotLabel || todayStamp())}.xlsx`;
-  XLSX.writeFile(wb, fname);
+  // Aba 3: Base Detalhada (até 50.000 linhas)
+  const detailRows: (string | number)[][] = records.slice(0, 50000).map((r) => {
+    const tier = classifyCalendarDateTier(r.dateKey, r.isCalendarDate, nowMs);
+    const tierLabel =
+      tier === 'decision_48h'
+        ? 'Até 48h'
+        : tier === 'critical_7d'
+          ? 'Até 1 Semana'
+          : tier === 'adjustable_over_7d'
+            ? 'Passivo de Ajuste (> 1 Semana)'
+            : 'Sem data';
+    const ruaVal =
+      extractRuaFromPosition(r.rawPosition) !== '—'
+        ? extractRuaFromPosition(r.rawPosition)
+        : extractRuaFromPosition(r.normalizedCode);
+    const row: (string | number)[] = [
+      r.rawPosition,
+      ruaVal,
+      r.dateLabel,
+      r.plt?.trim() || '—',
+      r.ilpn?.trim() || '—',
+      r.commodity?.trim() || '—',
+      r.department?.trim() || '—',
+      r.normalizedCode,
+    ];
+    if (includePickingFamilies) row.push(r.family);
+    row.push(r.quantity, tierLabel);
+    return row;
+  });
+
+  if (detailRows.length > 0) {
+    const wsDetail = addExecutiveWorksheet(workbook, 'Base Detalhada', { freezeRow: 4 });
+    const detCols = includePickingFamilies ? 11 : 10;
+    applyExecutiveBanner(
+      wsDetail,
+      detCols,
+      `${titleUpper} — BASE DETALHADA (PLT / ILPN)`,
+      `Relatório: ${snapshotLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${detailRows.length.toLocaleString('pt-BR')} registros`,
+      'D8B878'
+    );
+    addExecutiveTable(wsDetail, {
+      tableName: 'Tabela_Transitorio_Base',
+      startRow: 4,
+      columns: [
+        { name: 'Posição Original', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 20 },
+        { name: 'RUA', kind: 'center', minWidth: 12 },
+        { name: 'Data', kind: 'center', minWidth: 13 },
+        { name: 'PLT', kind: 'mono', minWidth: 18 },
+        { name: 'ILPN', kind: 'mono', minWidth: 22 },
+        { name: 'Commodities', kind: 'text', minWidth: 18 },
+        { name: 'Departamento', kind: 'text', minWidth: 18 },
+        { name: 'Local Normalizado', kind: 'text', minWidth: 18 },
+        ...(includePickingFamilies ? [{ name: 'Família', kind: 'center' as const, minWidth: 13 }] : []),
+        { name: 'Quantidade', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+        { name: 'Alerta de Prazo', kind: 'status', minWidth: 26 },
+      ],
+      rows: detailRows,
+    });
+  }
+
+  await downloadExecutiveWorkbook(
+    workbook,
+    `${filePrefix}_${sanitizeExcelFileSlug(snapshotLabel || todayStamp())}.xlsx`
+  );
 }
 
-export function exportSorterTabToExcel(
+export async function exportSorterTabToExcel(
   analytics: SorterAnalyticsResult,
   snapshotLabel: string
-): void {
-  const wb = XLSX.utils.book_new();
+): Promise<void> {
+  const workbook = await createExecutiveWorkbook();
+  const generatedAt = formatPtBrTimestamp(new Date());
   const fHeader = analytics.headers.f || 'Coluna F';
   const gHeader = analytics.headers.g || 'Coluna G';
   const totalDiff = analytics.geral.diff;
 
-  // 1. Resumo por Sorter
-  const sorterRows: Record<string, string | number>[] = analytics.bySorter.map((s) => ({
-    Sorter: s.sorter,
-    [fHeader]: s.totalF,
-    [gHeader]: s.totalG,
-    'Saldo (F − G)': s.diff,
-    'Participação (%)': totalDiff > 0 ? Number(((s.diff / totalDiff) * 100).toFixed(2)) : 0,
-    'Até 48h (Saldo)': s.decision48h.diff,
-    'Até 1 Semana (Saldo)': s.critical7d.diff,
-    'Passivo de Ajuste > 1 Sem (Saldo)': s.adjustableOver7d.diff,
-    Linhas: s.rowCount,
-  }));
-  sorterRows.push({
-    Sorter: 'TOTAL GERAL',
-    [fHeader]: analytics.geral.totalF,
-    [gHeader]: analytics.geral.totalG,
-    'Saldo (F − G)': analytics.geral.diff,
-    'Participação (%)': 100,
-    'Até 48h (Saldo)': analytics.geral.decision48h.diff,
-    'Até 1 Semana (Saldo)': analytics.geral.critical7d.diff,
-    'Passivo de Ajuste > 1 Sem (Saldo)': analytics.geral.adjustableOver7d.diff,
-    Linhas: analytics.geral.rowCount,
+  // Aba 1: Resumo Executivo Sorter (KPIs + Por Sorter + Alertas de Prazo)
+  const wsSummary = addExecutiveWorksheet(workbook, 'Resumo Sorter', {
+    freezeRow: 3,
+    showGridLines: false,
   });
-  XLSX.utils.book_append_sheet(wb, autoFitSheet(sorterRows), 'Resumo Sorter');
+  const summaryCols = 9;
+  applyExecutiveBanner(
+    wsSummary,
+    summaryCols,
+    'SORTER — RESUMO EXECUTIVO',
+    `Relatório: ${snapshotLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${analytics.geral.rowCount.toLocaleString('pt-BR')} registros`,
+    '56D0E8'
+  );
 
-  // 2. Resumo por Setor
-  if (analytics.bySetor.length > 0) {
-    const setorRows: Record<string, string | number>[] = analytics.bySetor.map((st) => ({
-      Setor: st.setor,
-      'Estilos Distintos': st.styleCount,
-      [fHeader]: st.totalF,
-      [gHeader]: st.totalG,
-      'Saldo (F − G)': st.diff,
-      'Valor Total (R$)': Number(st.totalValue.toFixed(2)),
-      'Até 48h': st.decision48h.diff,
-      'Até 1 Semana': st.critical7d.diff,
-      'Passivo de Ajuste': st.adjustableOver7d.diff,
-      Linhas: st.rowCount,
-    }));
-    XLSX.utils.book_append_sheet(wb, autoFitSheet(setorRows), 'Resumo por Setor');
-  }
-
-  // 3. Alertas de Prazo
-  const alertSummaryRows: Record<string, string | number>[] = [
+  const kpiCards: ExecutiveKpiCard[] = [
+    { label: fHeader.toUpperCase(), value: analytics.geral.totalF, numFmt: '#,##0', colSpan: 2 },
+    { label: gHeader.toUpperCase(), value: analytics.geral.totalG, numFmt: '#,##0' },
+    { label: 'SALDO (F − G)', value: analytics.geral.diff, numFmt: '#,##0', colSpan: 2 },
+    { label: 'ATÉ 48H', value: analytics.geral.decision48h.diff, numFmt: '#,##0', tone: 'positive' },
+    { label: 'ATÉ 1 SEMANA', value: analytics.geral.critical7d.diff, numFmt: '#,##0', tone: 'warning' },
     {
-      'Faixa de Alerta': 'Até 48h (Alerta Padrão)',
-      [fHeader]: analytics.geral.decision48h.totalF,
-      [gHeader]: analytics.geral.decision48h.totalG,
-      'Saldo (F − G)': analytics.geral.decision48h.diff,
-      'Valor Total (R$)': Number(analytics.geral.decision48h.totalValue.toFixed(2)),
-      Linhas: analytics.geral.decision48h.rowCount,
-    },
-    {
-      'Faixa de Alerta': 'Até 1 Semana (Alerta Médio)',
-      [fHeader]: analytics.geral.critical7d.totalF,
-      [gHeader]: analytics.geral.critical7d.totalG,
-      'Saldo (F − G)': analytics.geral.critical7d.diff,
-      'Valor Total (R$)': Number(analytics.geral.critical7d.totalValue.toFixed(2)),
-      Linhas: analytics.geral.critical7d.rowCount,
-    },
-    {
-      'Faixa de Alerta': 'Acima de 1 Semana (Passivo de Ajuste)',
-      [fHeader]: analytics.geral.adjustableOver7d.totalF,
-      [gHeader]: analytics.geral.adjustableOver7d.totalG,
-      'Saldo (F − G)': analytics.geral.adjustableOver7d.diff,
-      'Valor Total (R$)': Number(analytics.geral.adjustableOver7d.totalValue.toFixed(2)),
-      Linhas: analytics.geral.adjustableOver7d.rowCount,
+      label: 'PASSIVO > 1 SEM',
+      value: analytics.geral.adjustableOver7d.diff,
+      numFmt: '#,##0',
+      colSpan: 2,
+      tone: analytics.geral.adjustableOver7d.diff > 0 ? 'negative' : 'positive',
     },
   ];
-  XLSX.utils.book_append_sheet(wb, autoFitSheet(alertSummaryRows), 'Alertas de Prazo');
+  let nextRow = applyExecutiveKpiStrip(wsSummary, 4, kpiCards, '56D0E8');
+  nextRow = applyExecutiveSectionTitle(wsSummary, nextRow, summaryCols, 'RESUMO POR SORTER');
 
-  // 4. Registros (até 50.000 linhas)
-  if (analytics.rows.length > 0) {
-    const detailRows: Record<string, string | number>[] = analytics.rows
-      .slice(0, 50000)
-      .map((r) => ({
-        Linha: r.rowNumber,
-        Data: r.dateLabel,
-        Sorter: r.sorter,
-        Setor: r.setor,
-        Estilo: r.estilo,
-        [fHeader]: r.colF,
-        [gHeader]: r.colG,
-        'Saldo (F − G)': r.diff,
-        'Preço Unit. (R$)': Number(r.unitPrice.toFixed(2)),
-        'Valor Total (R$)': Number(r.totalValue.toFixed(2)),
-        'Alerta de Prazo':
-          r.tier === 'decision_48h'
-            ? 'Até 48h'
-            : r.tier === 'critical_7d'
-              ? 'Até 1 Semana'
-              : r.tier === 'adjustable_over_7d'
-                ? 'Passivo de Ajuste (> 1 Semana)'
-                : 'Sem data',
-      }));
-    XLSX.utils.book_append_sheet(wb, autoFitSheet(detailRows), 'Registros');
+  const sorterRows: (string | number)[][] = analytics.bySorter.map((s) => [
+    s.sorter,
+    s.totalF,
+    s.totalG,
+    s.diff,
+    totalDiff > 0 ? s.diff / totalDiff : 0,
+    s.decision48h.diff,
+    s.critical7d.diff,
+    s.adjustableOver7d.diff,
+    s.rowCount,
+  ]);
+  const sRes = addExecutiveTable(wsSummary, {
+    tableName: 'Tabela_Sorter_Resumo',
+    startRow: nextRow,
+    columns: [
+      { name: 'Sorter', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 20 },
+      { name: fHeader, kind: 'number', totals: 'sum', minWidth: 14 },
+      { name: gHeader, kind: 'number', totals: 'sum', minWidth: 14 },
+      { name: 'Saldo (F − G)', kind: 'boldNumber', totals: 'sum', minWidth: 15 },
+      { name: 'Participação (%)', kind: 'percent', totals: 'sum', minWidth: 15 },
+      { name: 'Até 48h (Saldo)', kind: 'number', totals: 'sum', minWidth: 15 },
+      { name: 'Até 1 Sem. (Saldo)', kind: 'number', totals: 'sum', minWidth: 16 },
+      { name: 'Passivo > 1 Sem.', kind: 'number', totals: 'sum', minWidth: 16 },
+      { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 11 },
+    ],
+    rows: sorterRows,
+  });
+
+  // Seção 2: Alertas de Prazo
+  const alertTitleRow = applyExecutiveSectionTitle(
+    wsSummary,
+    sRes.nextRow,
+    6,
+    'ALERTAS DE PRAZO'
+  );
+  const alertSummaryRows: (string | number)[][] = [
+    [
+      'Até 48h (Alerta Padrão)',
+      analytics.geral.decision48h.totalF,
+      analytics.geral.decision48h.totalG,
+      analytics.geral.decision48h.diff,
+      Number(analytics.geral.decision48h.totalValue.toFixed(2)),
+      analytics.geral.decision48h.rowCount,
+    ],
+    [
+      'Até 1 Semana (Alerta Médio)',
+      analytics.geral.critical7d.totalF,
+      analytics.geral.critical7d.totalG,
+      analytics.geral.critical7d.diff,
+      Number(analytics.geral.critical7d.totalValue.toFixed(2)),
+      analytics.geral.critical7d.rowCount,
+    ],
+    [
+      'Acima de 1 Semana (Passivo de Ajuste)',
+      analytics.geral.adjustableOver7d.totalF,
+      analytics.geral.adjustableOver7d.totalG,
+      analytics.geral.adjustableOver7d.diff,
+      Number(analytics.geral.adjustableOver7d.totalValue.toFixed(2)),
+      analytics.geral.adjustableOver7d.rowCount,
+    ],
+  ];
+  addExecutiveTable(wsSummary, {
+    tableName: 'Tabela_Sorter_Alertas',
+    startRow: alertTitleRow,
+    columns: [
+      { name: 'Faixa de Alerta', kind: 'status', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 32 },
+      { name: fHeader, kind: 'number', totals: 'sum', minWidth: 14 },
+      { name: gHeader, kind: 'number', totals: 'sum', minWidth: 14 },
+      { name: 'Saldo (F − G)', kind: 'boldNumber', totals: 'sum', minWidth: 15 },
+      { name: 'Valor Total (R$)', kind: 'currency', totals: 'sum', minWidth: 18 },
+      { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 11 },
+    ],
+    rows: alertSummaryRows,
+  });
+
+  // Aba 2: Resumo por Setor
+  if (analytics.bySetor.length > 0) {
+    const wsSetor = addExecutiveWorksheet(workbook, 'Resumo por Setor', { freezeRow: 4 });
+    applyExecutiveBanner(
+      wsSetor,
+      10,
+      'SORTER — RESUMO POR SETOR',
+      `Relatório: ${snapshotLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${analytics.bySetor.length} setores`,
+      '56D0E8'
+    );
+    const setorRows: (string | number)[][] = analytics.bySetor.map((st) => [
+      st.setor,
+      st.styleCount,
+      st.totalF,
+      st.totalG,
+      st.diff,
+      Number(st.totalValue.toFixed(2)),
+      st.decision48h.diff,
+      st.critical7d.diff,
+      st.adjustableOver7d.diff,
+      st.rowCount,
+    ]);
+    addExecutiveTable(wsSetor, {
+      tableName: 'Tabela_Sorter_Setores',
+      startRow: 4,
+      columns: [
+        { name: 'Setor', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 22 },
+        { name: 'Estilos Distintos', kind: 'number', totals: 'sum', minWidth: 16 },
+        { name: fHeader, kind: 'number', totals: 'sum', minWidth: 14 },
+        { name: gHeader, kind: 'number', totals: 'sum', minWidth: 14 },
+        { name: 'Saldo (F − G)', kind: 'boldNumber', totals: 'sum', minWidth: 15 },
+        { name: 'Valor Total (R$)', kind: 'currency', totals: 'sum', minWidth: 18 },
+        { name: 'Até 48h', kind: 'number', totals: 'sum', minWidth: 12 },
+        { name: 'Até 1 Semana', kind: 'number', totals: 'sum', minWidth: 14 },
+        { name: 'Passivo de Ajuste', kind: 'number', totals: 'sum', minWidth: 16 },
+        { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 11 },
+      ],
+      rows: setorRows,
+    });
   }
 
-  const fname = `sorter_${sanitizeFilePart(snapshotLabel || todayStamp())}.xlsx`;
-  XLSX.writeFile(wb, fname);
+  // Aba 3: Base Detalhada (até 50.000 linhas)
+  if (analytics.rows.length > 0) {
+    const wsDetail = addExecutiveWorksheet(workbook, 'Base Detalhada', { freezeRow: 4 });
+    const detailRows: (string | number)[][] = analytics.rows.slice(0, 50000).map((r) => [
+      r.rowNumber,
+      r.dateLabel,
+      r.sorter,
+      r.setor,
+      r.estilo,
+      r.colF,
+      r.colG,
+      r.diff,
+      Number(r.unitPrice.toFixed(2)),
+      Number(r.totalValue.toFixed(2)),
+      r.tier === 'decision_48h'
+        ? 'Até 48h'
+        : r.tier === 'critical_7d'
+          ? 'Até 1 Semana'
+          : r.tier === 'adjustable_over_7d'
+            ? 'Passivo de Ajuste (> 1 Semana)'
+            : 'Sem data',
+    ]);
+    applyExecutiveBanner(
+      wsDetail,
+      11,
+      'SORTER — BASE DETALHADA DE REGISTROS',
+      `Relatório: ${snapshotLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${detailRows.length.toLocaleString('pt-BR')} registros`,
+      '56D0E8'
+    );
+    addExecutiveTable(wsDetail, {
+      tableName: 'Tabela_Sorter_Registros',
+      startRow: 4,
+      columns: [
+        { name: 'Linha', kind: 'center', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 10 },
+        { name: 'Data', kind: 'center', minWidth: 13 },
+        { name: 'Sorter', kind: 'bold', minWidth: 16 },
+        { name: 'Setor', kind: 'text', minWidth: 18 },
+        { name: 'Estilo', kind: 'mono', minWidth: 18 },
+        { name: fHeader, kind: 'number', totals: 'sum', minWidth: 13 },
+        { name: gHeader, kind: 'number', totals: 'sum', minWidth: 13 },
+        { name: 'Saldo (F − G)', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+        { name: 'Preço Unit. (R$)', kind: 'currency', minWidth: 16 },
+        { name: 'Valor Total (R$)', kind: 'currency', totals: 'sum', minWidth: 17 },
+        { name: 'Alerta de Prazo', kind: 'status', minWidth: 26 },
+      ],
+      rows: detailRows,
+    });
+  }
+
+  await downloadExecutiveWorkbook(
+    workbook,
+    `sorter_${sanitizeExcelFileSlug(snapshotLabel || todayStamp())}.xlsx`
+  );
 }
 
-export function exportRecebimentoTabToExcel(
+export async function exportRecebimentoTabToExcel(
   records: TransientRecord[],
   snapshotLabel: string
-): void {
-  const wb = XLSX.utils.book_new();
+): Promise<void> {
+  const workbook = await createExecutiveWorkbook();
+  const generatedAt = formatPtBrTimestamp(new Date());
   const validRecords = records.filter((r) => Number.isFinite(r.quantity) && r.quantity >= 0);
   const nowMs = Date.now();
 
@@ -598,7 +892,6 @@ export function exportRecebimentoTabToExcel(
   let totalAllocated = 0;
   let totalAllocatable = 0;
 
-  // 1. Resumo por Setor
   const secMap = new Map<
     string,
     {
@@ -644,39 +937,62 @@ export function exportRecebimentoTabToExcel(
     secMap.set(code, cur);
   }
 
-  const sectorRows: Record<string, string | number>[] = Array.from(secMap.values())
-    .sort((a, b) => b.onHand - a.onHand || a.code.localeCompare(b.code, 'pt-BR'))
-    .map((s) => ({
-      Setor: s.code,
-      'On Hand (Col. L)': s.onHand,
-      'Allocated (Col. M)': s.allocated,
-      'QTY Alocável (Col. N)': s.allocatable,
-      'Participação (%)':
-        totalOnHand > 0 ? Number(((s.onHand / totalOnHand) * 100).toFixed(2)) : 0,
-      'Até 48h (On Hand)': s.qty48h,
-      'Até 1 Semana (On Hand)': s.qty7d,
-      'Acima de 1 Semana (On Hand)': s.qtyOver7d,
-      Linhas: s.rowCount,
-    }));
+  // Aba 1: Resumo por Setor
+  const wsSummary = addExecutiveWorksheet(workbook, 'Resumo por Setor', {
+    freezeRow: 3,
+    showGridLines: false,
+  });
+  const summaryCols = 9;
+  applyExecutiveBanner(
+    wsSummary,
+    summaryCols,
+    'RECEBIMENTO — RESUMO EXECUTIVO POR SETOR',
+    `Relatório: ${snapshotLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${secMap.size} setores ativos`,
+    '38BDF8'
+  );
 
-  sectorRows.push({
-    Setor: 'TOTAL GERAL',
-    'On Hand (Col. L)': totalOnHand,
-    'Allocated (Col. M)': totalAllocated,
-    'QTY Alocável (Col. N)': totalAllocatable,
-    'Participação (%)': 100,
-    'Até 48h (On Hand)': Array.from(secMap.values()).reduce((s, r) => s + r.qty48h, 0),
-    'Até 1 Semana (On Hand)': Array.from(secMap.values()).reduce((s, r) => s + r.qty7d, 0),
-    'Acima de 1 Semana (On Hand)': Array.from(secMap.values()).reduce(
-      (s, r) => s + r.qtyOver7d,
-      0
-    ),
-    Linhas: validRecords.length,
+  const kpiCards: ExecutiveKpiCard[] = [
+    { label: 'ON HAND (COL. L)', value: totalOnHand, numFmt: '#,##0', colSpan: 2 },
+    { label: 'ALLOCATED (COL. M)', value: totalAllocated, numFmt: '#,##0', colSpan: 2 },
+    { label: 'QTY ALOCÁVEL (COL. N)', value: totalAllocatable, numFmt: '#,##0', colSpan: 2 },
+    { label: 'SETORES', value: secMap.size, numFmt: '#,##0' },
+    { label: 'REGISTROS', value: validRecords.length, numFmt: '#,##0', colSpan: 2 },
+  ];
+  let nextRow = applyExecutiveKpiStrip(wsSummary, 4, kpiCards, '38BDF8');
+  nextRow = applyExecutiveSectionTitle(wsSummary, nextRow, summaryCols, 'SALDOS POR SETOR E PRAZO');
+
+  const sectorRows: (string | number)[][] = Array.from(secMap.values())
+    .sort((a, b) => b.onHand - a.onHand || a.code.localeCompare(b.code, 'pt-BR'))
+    .map((s) => [
+      s.code,
+      s.onHand,
+      s.allocated,
+      s.allocatable,
+      totalOnHand > 0 ? s.onHand / totalOnHand : 0,
+      s.qty48h,
+      s.qty7d,
+      s.qtyOver7d,
+      s.rowCount,
+    ]);
+
+  addExecutiveTable(wsSummary, {
+    tableName: 'Tabela_Recebimento_Setores',
+    startRow: nextRow,
+    columns: [
+      { name: 'Setor', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 20 },
+      { name: 'On Hand (Col. L)', kind: 'boldNumber', totals: 'sum', minWidth: 16 },
+      { name: 'Allocated (Col. M)', kind: 'number', totals: 'sum', minWidth: 16 },
+      { name: 'QTY Alocável (Col. N)', kind: 'boldNumber', totals: 'sum', minWidth: 18 },
+      { name: 'Participação (%)', kind: 'percent', totals: 'sum', minWidth: 15 },
+      { name: 'Até 48h (On Hand)', kind: 'number', totals: 'sum', minWidth: 16 },
+      { name: 'Até 1 Sem. (On Hand)', kind: 'number', totals: 'sum', minWidth: 17 },
+      { name: 'Acima 1 Sem. (On Hand)', kind: 'number', totals: 'sum', minWidth: 18 },
+      { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 11 },
+    ],
+    rows: sectorRows,
   });
 
-  XLSX.utils.book_append_sheet(wb, autoFitSheet(sectorRows), 'Resumo por Setor');
-
-  // 2. Por Setor e Data (com Prazo)
+  // Aba 2: Setor e Data (com Prazo)
   const detailMap = new Map<
     string,
     {
@@ -721,23 +1037,37 @@ export function exportRecebimentoTabToExcel(
     detailMap.set(key, cur);
   }
 
-  const byDateRows: Record<string, string | number>[] = Array.from(detailMap.values())
+  const byDateRows: (string | number)[][] = Array.from(detailMap.values())
     .sort((a, b) => a.code.localeCompare(b.code, 'pt-BR') || a.sortValue - b.sortValue)
-    .map((d) => ({
-      Setor: d.code,
-      Data: d.dateLabel,
-      Prazo: d.tierLabel,
-      'On Hand (Col. L)': d.onHand,
-      'Allocated (Col. M)': d.allocated,
-      'QTY Alocável (Col. N)': d.allocatable,
-      Linhas: d.rowCount,
-    }));
+    .map((d) => [d.code, d.dateLabel, d.tierLabel, d.onHand, d.allocated, d.allocatable, d.rowCount]);
 
   if (byDateRows.length > 0) {
-    XLSX.utils.book_append_sheet(wb, autoFitSheet(byDateRows), 'Setor e Data');
+    const wsDates = addExecutiveWorksheet(workbook, 'Setor e Data', { freezeRow: 4 });
+    applyExecutiveBanner(
+      wsDates,
+      7,
+      'RECEBIMENTO — DETALHAMENTO POR SETOR E DATA',
+      `Relatório: ${snapshotLabel || todayStamp()}  |  Gerado em ${generatedAt}  |  ${byDateRows.length.toLocaleString('pt-BR')} grupos`,
+      '38BDF8'
+    );
+    addExecutiveTable(wsDates, {
+      tableName: 'Tabela_Recebimento_Datas',
+      startRow: 4,
+      columns: [
+        { name: 'Setor', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 20 },
+        { name: 'Data', kind: 'center', minWidth: 13 },
+        { name: 'Prazo', kind: 'status', minWidth: 20 },
+        { name: 'On Hand (Col. L)', kind: 'boldNumber', totals: 'sum', minWidth: 16 },
+        { name: 'Allocated (Col. M)', kind: 'number', totals: 'sum', minWidth: 16 },
+        { name: 'QTY Alocável (Col. N)', kind: 'boldNumber', totals: 'sum', minWidth: 18 },
+        { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 11 },
+      ],
+      rows: byDateRows,
+    });
   }
 
-  const fname = `recebimento_${sanitizeFilePart(snapshotLabel || todayStamp())}.xlsx`;
-  XLSX.writeFile(wb, fname);
+  await downloadExecutiveWorkbook(
+    workbook,
+    `recebimento_${sanitizeExcelFileSlug(snapshotLabel || todayStamp())}.xlsx`
+  );
 }
-

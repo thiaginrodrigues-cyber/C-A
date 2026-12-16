@@ -1192,40 +1192,60 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
             CABIDE × B2B TRANSFERÊNCIA · PLT → OLPN → SKU
           </h3>
 
-          {/* Mode switcher */}
-          <div className="inline-flex items-center rounded-xl border border-white/[0.08] bg-[#0B0D11]/85 p-1">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Mode switcher */}
+            <div className="inline-flex items-center rounded-xl border border-white/[0.08] bg-[#0B0D11]/85 p-1">
+              <button
+                type="button"
+                onClick={() => switchViewMode('plt')}
+                className={`rounded-lg px-3 py-1.5 font-mono text-[10.5px] font-semibold transition-colors ${
+                  viewMode === 'plt'
+                    ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/35'
+                    : 'text-slate-400 hover:text-white border border-transparent'
+                }`}
+              >
+                Por PLT ({formatPtBrNumber(totals.uniquePlts)})
+              </button>
+              <button
+                type="button"
+                onClick={() => switchViewMode('olpn')}
+                className={`rounded-lg px-3 py-1.5 font-mono text-[10.5px] font-semibold transition-colors ${
+                  viewMode === 'olpn'
+                    ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/35'
+                    : 'text-slate-400 hover:text-white border border-transparent'
+                }`}
+              >
+                Por OLPN ({formatPtBrNumber(totals.uniqueOlpns)})
+              </button>
+              <button
+                type="button"
+                onClick={() => switchViewMode('sku')}
+                className={`rounded-lg px-3 py-1.5 font-mono text-[10.5px] font-semibold transition-colors ${
+                  viewMode === 'sku'
+                    ? 'bg-amber-500/20 text-amber-200 border border-amber-400/35'
+                    : 'text-slate-400 hover:text-white border border-transparent'
+                }`}
+              >
+                Por SKU ({formatPtBrNumber(totals.uniqueSkus)})
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={() => switchViewMode('plt')}
-              className={`rounded-lg px-3 py-1.5 font-mono text-[10.5px] font-semibold transition-colors ${
-                viewMode === 'plt'
-                  ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/35'
-                  : 'text-slate-400 hover:text-white border border-transparent'
-              }`}
+              onClick={() =>
+                void exportExpedicaoToExcel(
+                  summary,
+                  activeSnapshot?.label || 'expedicao',
+                  undefined,
+                  undefined,
+                  { reportDateIso, onlyPending }
+                )
+              }
+              title="Exportar comparativo Cabide × B2B Transferência em Excel formatado"
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#DFC48F]/35 bg-[#DFC48F]/12 px-3.5 font-mono text-[10.5px] font-semibold tracking-wider text-[#F3E1B9] transition-colors hover:border-[#DFC48F]/60 hover:bg-[#DFC48F]/20 hover:text-white whitespace-nowrap shrink-0"
             >
-              Por PLT ({formatPtBrNumber(totals.uniquePlts)})
-            </button>
-            <button
-              type="button"
-              onClick={() => switchViewMode('olpn')}
-              className={`rounded-lg px-3 py-1.5 font-mono text-[10.5px] font-semibold transition-colors ${
-                viewMode === 'olpn'
-                  ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/35'
-                  : 'text-slate-400 hover:text-white border border-transparent'
-              }`}
-            >
-              Por OLPN ({formatPtBrNumber(totals.uniqueOlpns)})
-            </button>
-            <button
-              type="button"
-              onClick={() => switchViewMode('sku')}
-              className={`rounded-lg px-3 py-1.5 font-mono text-[10.5px] font-semibold transition-colors ${
-                viewMode === 'sku'
-                  ? 'bg-amber-500/20 text-amber-200 border border-amber-400/35'
-                  : 'text-slate-400 hover:text-white border border-transparent'
-              }`}
-            >
-              Por SKU ({formatPtBrNumber(totals.uniqueSkus)})
+              <Download className="h-3.5 w-3.5" />
+              Exportar Excel
             </button>
           </div>
         </div>

@@ -13,13 +13,23 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import type {
   SavedSnapshot,
   TransientExtractionResult,
   TransientRecord,
 } from '../types/warehouse';
 import { formatPtBrNumber } from '../utils/excelParser';
+import {
+  addExecutiveTable,
+  addExecutiveWorksheet,
+  applyExecutiveBanner,
+  applyExecutiveKpiStrip,
+  applyExecutiveSectionTitle,
+  createExecutiveWorkbook,
+  downloadExecutiveWorkbook,
+  formatPtBrTimestamp,
+  sanitizeExcelFileSlug,
+} from '../utils/executiveExcelEngine';
 import { getLocationColor } from '../utils/locationColors';
 import { formatIsoDatePtBr, getSnapshotReportDateKey } from '../utils/snapshotStorage';
 import {
@@ -414,83 +424,132 @@ export const RecebimentoDashboard: React.FC<RecebimentoDashboardProps> = ({
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
   }, [activeTierModalData, modalTierSearch, modalTierSectorFilter]);
 
-  const handleExportTierExcel = (tierData: TierBucketData) => {
+  const handleExportTierExcel = async (tierData: TierBucketData) => {
     const meta = TIME_ALERT_TIER_META[tierData.tier];
-    const rows: Record<string, string | number>[] = [];
+    const workbook = await createExecutiveWorkbook();
+    const generatedAt = formatPtBrTimestamp(new Date());
+    const accentHex =
+      tierData.tier === 'decision_48h'
+        ? '10B981'
+        : tierData.tier === 'critical_7d'
+          ? 'F59E0B'
+          : 'F43F5E';
+
+    const rows: (string | number)[][] = [];
+    let sumOnHand = 0;
+    let sumAllocated = 0;
+    let sumAllocatable = 0;
     for (const sec of filteredModalSectors) {
       for (const d of sec.dates) {
-        rows.push({
-          'Faixa de Prazo': meta.badgeLabel,
-          Setor: sec.code,
-          Data: d.dateLabel,
-          'On Hand (Col. L)': d.onHand,
-          'Allocated (Col. M)': d.allocated,
-          'QTY Alocável (Col. N)': d.allocatable,
-          Linhas: d.rowCount,
-        });
+        sumOnHand += d.onHand;
+        sumAllocated += d.allocated;
+        sumAllocatable += d.allocatable;
+        rows.push([
+          meta.badgeLabel,
+          sec.code,
+          d.dateLabel,
+          d.onHand,
+          d.allocated,
+          d.allocatable,
+          d.rowCount,
+        ]);
       }
     }
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.json_to_sheet(
-      rows.length > 0
-        ? rows
-        : [
-            {
-              'Faixa de Prazo': meta.badgeLabel,
-              Setor: 'Sem registros',
-              Data: '-',
-              'On Hand (Col. L)': 0,
-              'Allocated (Col. M)': 0,
-              'QTY Alocável (Col. N)': 0,
-              Linhas: 0,
-            },
-          ]
+
+    const ws = addExecutiveWorksheet(workbook, 'Prazo Recebimento', {
+      freezeRow: 7,
+      showGridLines: false,
+    });
+    applyExecutiveBanner(
+      ws,
+      7,
+      `RECEBIMENTO · ${meta.title.toUpperCase()}`,
+      `Gerado em ${generatedAt}  |  ${filteredModalSectors.length} setores · ${rows.length} registros`,
+      accentHex
     );
-    ws['!cols'] = [
-      { wch: 32 },
-      { wch: 18 },
-      { wch: 14 },
-      { wch: 18 },
-      { wch: 18 },
-      { wch: 20 },
-      { wch: 10 },
-    ];
-    XLSX.utils.book_append_sheet(wb, ws, 'Prazo Recebimento');
-    XLSX.writeFile(wb, `recebimento_${tierData.tier}.xlsx`);
+    let nextRow = applyExecutiveKpiStrip(
+      ws,
+      4,
+      [
+        { label: 'ON HAND (COL. L)', value: sumOnHand, numFmt: '#,##0', colSpan: 2 },
+        { label: 'ALLOCATED (COL. M)', value: sumAllocated, numFmt: '#,##0', colSpan: 2 },
+        { label: 'QTY ALOCÁVEL (COL. N)', value: sumAllocatable, numFmt: '#,##0', colSpan: 2 },
+        { label: 'SETORES', value: filteredModalSectors.length, numFmt: '#,##0' },
+      ],
+      accentHex
+    );
+    nextRow = applyExecutiveSectionTitle(ws, nextRow, 7, 'DETALHAMENTO POR SETOR E DATA');
+    addExecutiveTable(ws, {
+      tableName: 'Tabela_Recebimento_Prazo',
+      startRow: nextRow,
+      columns: [
+        { name: 'Faixa de Prazo', kind: 'status', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 28 },
+        { name: 'Setor', kind: 'bold', minWidth: 18 },
+        { name: 'Data', kind: 'center', minWidth: 13 },
+        { name: 'On Hand (Col. L)', kind: 'boldNumber', totals: 'sum', minWidth: 16 },
+        { name: 'Allocated (Col. M)', kind: 'number', totals: 'sum', minWidth: 16 },
+        { name: 'QTY Alocável (Col. N)', kind: 'boldNumber', totals: 'sum', minWidth: 18 },
+        { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 10 },
+      ],
+      rows,
+    });
+    await downloadExecutiveWorkbook(workbook, `recebimento_${tierData.tier}.xlsx`);
   };
 
-  const handleExportSectorExcel = (sec: SectorSummaryRow) => {
-    const rows: Record<string, string | number>[] = sec.byDate.map((d) => ({
-      Setor: sec.code,
-      Data: d.dateLabel,
-      Prazo: TIME_ALERT_TIER_META[d.tier]?.title || 'SEM DATA',
-      'On Hand (Col. L)': d.onHand,
-      'Allocated (Col. M)': d.allocated,
-      'QTY Alocável (Col. N)': d.allocatable,
-      Linhas: d.rowCount,
-    }));
-    rows.push({
-      Setor: `${sec.code} (TOTAL)`,
-      Data: 'TODAS',
-      Prazo: '-',
-      'On Hand (Col. L)': sec.onHand,
-      'Allocated (Col. M)': sec.allocated,
-      'QTY Alocável (Col. N)': sec.allocatable,
-      Linhas: sec.rowCount,
+  const handleExportSectorExcel = async (sec: SectorSummaryRow) => {
+    const workbook = await createExecutiveWorkbook();
+    const generatedAt = formatPtBrTimestamp(new Date());
+    const rows: (string | number)[][] = sec.byDate.map((d) => [
+      sec.code,
+      d.dateLabel,
+      TIME_ALERT_TIER_META[d.tier]?.title || 'SEM DATA',
+      d.onHand,
+      d.allocated,
+      d.allocatable,
+      d.rowCount,
+    ]);
+
+    const ws = addExecutiveWorksheet(workbook, sec.code.slice(0, 31), {
+      freezeRow: 7,
+      showGridLines: false,
     });
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.json_to_sheet(rows);
-    ws['!cols'] = [
-      { wch: 20 },
-      { wch: 14 },
-      { wch: 20 },
-      { wch: 18 },
-      { wch: 18 },
-      { wch: 20 },
-      { wch: 10 },
-    ];
-    XLSX.utils.book_append_sheet(wb, ws, sec.code.slice(0, 31));
-    XLSX.writeFile(wb, `recebimento_${sec.code.toLowerCase()}.xlsx`);
+    applyExecutiveBanner(
+      ws,
+      7,
+      `RECEBIMENTO · SETOR ${sec.code.toUpperCase()}`,
+      `Gerado em ${generatedAt}  |  ${sec.byDate.length} datas · ${sec.rowCount.toLocaleString('pt-BR')} linhas`,
+      '38BDF8'
+    );
+    let nextRow = applyExecutiveKpiStrip(
+      ws,
+      4,
+      [
+        { label: 'ON HAND (COL. L)', value: sec.onHand, numFmt: '#,##0', colSpan: 2 },
+        { label: 'ALLOCATED (COL. M)', value: sec.allocated, numFmt: '#,##0', colSpan: 2 },
+        { label: 'QTY ALOCÁVEL (COL. N)', value: sec.allocatable, numFmt: '#,##0', colSpan: 2 },
+        { label: 'LINHAS', value: sec.rowCount, numFmt: '#,##0' },
+      ],
+      '38BDF8'
+    );
+    nextRow = applyExecutiveSectionTitle(ws, nextRow, 7, 'SALDOS POR DATA E PRAZO');
+    addExecutiveTable(ws, {
+      tableName: 'Tabela_Recebimento_Setor',
+      startRow: nextRow,
+      columns: [
+        { name: 'Setor', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 18 },
+        { name: 'Data', kind: 'center', minWidth: 13 },
+        { name: 'Prazo', kind: 'status', minWidth: 22 },
+        { name: 'On Hand (Col. L)', kind: 'boldNumber', totals: 'sum', minWidth: 16 },
+        { name: 'Allocated (Col. M)', kind: 'number', totals: 'sum', minWidth: 16 },
+        { name: 'QTY Alocável (Col. N)', kind: 'boldNumber', totals: 'sum', minWidth: 18 },
+        { name: 'Linhas', kind: 'number', totals: 'sum', minWidth: 10 },
+      ],
+      rows,
+    });
+    await downloadExecutiveWorkbook(
+      workbook,
+      `recebimento_${sanitizeExcelFileSlug(sec.code).toLowerCase()}.xlsx`
+    );
   };
 
   return (

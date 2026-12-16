@@ -11,7 +11,10 @@ import {
   Search,
   Settings2,
   ShieldAlert,
+  Trophy,
   Upload,
+  User,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -22,6 +25,10 @@ import {
   type PickingAlertExportDetailRow,
   type PickingAlertExportLocalSummary,
 } from '../utils/pickingAlertExcelExport';
+import {
+  computePickingUserRanking,
+  exportPickingUserRankingToExcel,
+} from '../utils/pickingUserRankingExcelExport';
 import type {
   C1KardexFileRecord,
   CriteriaConfig,
@@ -219,6 +226,14 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   const [selectedTier, setSelectedTier] = useState<'ALL' | ActiveTimeAlertTier>('ALL');
   const [auditLocation, setAuditLocation] = useState<LocationCardItem | null>(null);
   const [auditDateFilter, setAuditDateFilter] = useState<string>('ALL');
+  const [auditUserFilter, setAuditUserFilter] = useState<string>('ALL');
+  const [auditSearch, setAuditSearch] = useState<string>('');
+  const [expandedAuditUsers, setExpandedAuditUsers] = useState<Record<string, boolean>>({});
+  const [isExportingAuditExcel, setIsExportingAuditExcel] = useState(false);
+  const [overviewUserLocationFilter, setOverviewUserLocationFilter] = useState<string>('ALL');
+  const [overviewUserSearch, setOverviewUserSearch] = useState<string>('');
+  const [expandedOverviewUsers, setExpandedOverviewUsers] = useState<Record<string, boolean>>({});
+  const [isExportingUserRankExcel, setIsExportingUserRankExcel] = useState(false);
   const [compareScope, setCompareScope] = useState<CompareScope>('before_and_after');
   const resetKey = `${afterSnapshotId}::${snapshots.length}`;
   const [customAfterState, setCustomAfterState] = useState<{
@@ -243,13 +258,16 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   };
 
   useEffect(() => {
-    if (!modalTierKey) return;
+    if (!modalTierKey && !auditLocation) return;
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setModalTierKey(null);
+      if (e.key === 'Escape') {
+        if (modalTierKey) setModalTierKey(null);
+        else if (auditLocation) setAuditLocation(null);
+      }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [modalTierKey]);
+  }, [modalTierKey, auditLocation]);
 
   // Se o link compartilhado abriu diretamente nos Cards dos Prazos do Picking antes de abrir Estoque Geral,
   // hidrata o detalhe compacto (somente leitura) do Estoque Geral para cruzar ILPN (Coluna E) -> Commodities (G) / Depto (K).
@@ -1595,11 +1613,113 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
   const locationSeries = chartLocations;
 
-  const filteredAuditRecords = useMemo(() => {
+  const isPickingUserRankingEnabled = !isRecebimentoMode && !isExpedicaoMode;
+
+  const overviewUserScopedRecords = useMemo(() => {
+    if (!isPickingUserRankingEnabled) return [];
+    if (overviewUserLocationFilter === 'ALL') return tierFilteredActiveRecords;
+    return tierFilteredActiveRecords.filter(
+      (r) => r.normalizedCode === overviewUserLocationFilter
+    );
+  }, [isPickingUserRankingEnabled, tierFilteredActiveRecords, overviewUserLocationFilter]);
+
+  const overviewUserRanking = useMemo(
+    () => computePickingUserRanking(overviewUserScopedRecords),
+    [overviewUserScopedRecords]
+  );
+
+  const filteredOverviewRanking = useMemo(() => {
+    const q = overviewUserSearch.trim().toUpperCase();
+    if (!q) return overviewUserRanking.ranking;
+    return overviewUserRanking.ranking.filter(
+      (entry) =>
+        entry.user.toUpperCase().includes(q) ||
+        entry.ilpnsList.some((ilpn) => ilpn.toUpperCase().includes(q)) ||
+        entry.locations.some((loc) => loc.toUpperCase().includes(q)) ||
+        entry.dates.some((d) => d.toUpperCase().includes(q))
+    );
+  }, [overviewUserRanking.ranking, overviewUserSearch]);
+
+  const auditDateFilteredRecords = useMemo(() => {
     if (!auditLocation) return [];
     if (auditDateFilter === 'ALL') return auditLocation.records;
     return auditLocation.records.filter((r) => r.dateKey === auditDateFilter);
   }, [auditLocation, auditDateFilter]);
+
+  const auditUserRanking = useMemo(
+    () => computePickingUserRanking(auditDateFilteredRecords),
+    [auditDateFilteredRecords]
+  );
+
+  const filteredAuditRecords = useMemo(() => {
+    let list = auditDateFilteredRecords;
+    if (auditUserFilter !== 'ALL') {
+      const target = auditUserFilter.trim().toUpperCase();
+      list = list.filter((r) => (r.user || '').replace(/\s+/g, ' ').trim().toUpperCase() === target);
+    }
+    const q = auditSearch.trim().toUpperCase();
+    if (q) {
+      list = list.filter((r) => {
+        const u = (r.user || '').toUpperCase();
+        const ilpn = (r.ilpn || '').toUpperCase();
+        const plt = (r.plt || '').toUpperCase();
+        const pos = (r.rawPosition || '').toUpperCase();
+        const dt = (r.dateLabel || '').toUpperCase();
+        return u.includes(q) || ilpn.includes(q) || plt.includes(q) || pos.includes(q) || dt.includes(q);
+      });
+    }
+    return list;
+  }, [auditDateFilteredRecords, auditUserFilter, auditSearch]);
+
+  const handleExportOverviewUserRanking = async (specificUser?: string) => {
+    if (isExportingUserRankExcel) return;
+    setIsExportingUserRankExcel(true);
+    try {
+      const sourceRecords = specificUser
+        ? overviewUserScopedRecords.filter(
+            (r) =>
+              (r.user || '').replace(/\s+/g, ' ').trim().toUpperCase() ===
+              specificUser.trim().toUpperCase()
+          )
+        : overviewUserScopedRecords;
+      const locLabel =
+        overviewUserLocationFilter === 'ALL'
+          ? 'Todos os Locais (PICKING)'
+          : overviewUserLocationFilter;
+      await exportPickingUserRankingToExcel({
+        title: specificUser
+          ? `RANKING DE USUÁRIOS · ${specificUser} (${locLabel})`
+          : `RANKING DE USUÁRIOS · PICKING (${locLabel})`,
+        locationLabel: locLabel,
+        userFilterLabel: specificUser || 'Todos os usuários',
+        snapshotLabel: effectiveAfterSnap?.label || currShort,
+        records: sourceRecords,
+        accentHex,
+      });
+    } finally {
+      setIsExportingUserRankExcel(false);
+    }
+  };
+
+  const handleExportAuditLocationExcel = async () => {
+    if (!auditLocation || isExportingAuditExcel) return;
+    setIsExportingAuditExcel(true);
+    try {
+      const selectedDayObj =
+        auditDateFilter !== 'ALL' ? days.find((d) => d.key === auditDateFilter) : undefined;
+      await exportPickingUserRankingToExcel({
+        title: `RANKING DE USUÁRIOS E ILPNs · ${auditLocation.code}`,
+        locationLabel: auditLocation.code,
+        dateFilterLabel: selectedDayObj ? selectedDayObj.label : 'Todas as datas',
+        userFilterLabel: auditUserFilter === 'ALL' ? 'Todos os usuários' : auditUserFilter,
+        snapshotLabel: effectiveAfterSnap?.label || currShort,
+        records: filteredAuditRecords,
+        accentHex,
+      });
+    } finally {
+      setIsExportingAuditExcel(false);
+    }
+  };
 
   const isSorterMode = criteria.positionMatchMode === 'empty_col_c';
   const canEditSectorCols =
@@ -2245,9 +2365,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                           onClick={(e) => {
                             e.stopPropagation();
                             setAuditDateFilter('ALL');
+                            setAuditUserFilter('ALL');
+                            setAuditSearch('');
+                            setExpandedAuditUsers({});
                             setAuditLocation(loc);
                           }}
-                          title="Ver detalhamento por data e linhas originais"
+                          title="Ver ranking de usuários, ILPNs e detalhamento"
                           className="rounded-md p-1 text-slate-400 opacity-75 transition-opacity hover:bg-white/10 hover:text-white group-hover:opacity-100"
                         >
                           <Eye className="h-3.5 w-3.5" />
@@ -2292,6 +2415,332 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         </div>
       )}
 
+      {/* PICKING: Ranking de Usuários por ILPN (Coluna E) na Visão Geral */}
+      {isPickingUserRankingEnabled && tierFilteredActiveRecords.length > 0 && (
+        <section
+          aria-label="Ranking de usuários por ILPN"
+          className="glow-card rounded-2xl border border-white/[0.08] bg-[#101217]/55 p-5 backdrop-blur-md"
+          style={{ '--beam-delay': '-2s', '--beam-speed': '8s' } as React.CSSProperties}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-4">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] shrink-0"
+                style={{ color: accentSoftHex }}
+              >
+                <Trophy className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <h2
+                  className="font-mono text-xs font-semibold tracking-wider"
+                  style={{ color: accentSoftHex }}
+                >
+                  RANKING DE USUÁRIOS · ILPN (COL. E)
+                </h2>
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-slate-400 tabular-nums">
+                  <span>
+                    Usuários:{' '}
+                    <strong className="text-slate-100">
+                      {formatPtBrNumber(overviewUserRanking.totalUsers)}
+                    </strong>
+                  </span>
+                  <span className="text-slate-600">·</span>
+                  <span>
+                    ILPNs:{' '}
+                    <strong className="text-sky-300">
+                      {formatPtBrNumber(overviewUserRanking.totalUniqueIlpns)}
+                    </strong>
+                  </span>
+                  <span className="text-slate-600">·</span>
+                  <span>
+                    Qtd:{' '}
+                    <strong className="text-white">
+                      {formatPtBrNumber(overviewUserRanking.totalRankedQty)}
+                    </strong>
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Filtrar ranking por local"
+                value={overviewUserLocationFilter}
+                onChange={(e) => {
+                  setOverviewUserLocationFilter(e.target.value);
+                  setExpandedOverviewUsers({});
+                }}
+                className="h-8 rounded-lg border border-white/10 bg-[#0B0D11]/90 px-2.5 font-mono text-[11px] text-slate-200 focus:border-white/30 focus:outline-none"
+              >
+                <option value="ALL">Todos os locais ({locationCards.length})</option>
+                {locationCards.map((loc) => (
+                  <option key={loc.code} value={loc.code}>
+                    {loc.code}
+                  </option>
+                ))}
+              </select>
+
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                <input
+                  type="text"
+                  value={overviewUserSearch}
+                  onChange={(e) => setOverviewUserSearch(e.target.value)}
+                  placeholder="Usuário ou ILPN..."
+                  className="h-8 w-44 rounded-lg border border-white/10 bg-[#0B0D11]/90 pl-8 pr-7 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-white/30 focus:outline-none sm:w-52"
+                />
+                {overviewUserSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setOverviewUserSearch('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200"
+                    aria-label="Limpar busca"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={isExportingUserRankExcel || overviewUserScopedRecords.length === 0}
+                onClick={() => void handleExportOverviewUserRanking()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 font-mono text-[11px] font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {isExportingUserRankExcel ? 'Exportando...' : 'Exportar Excel'}
+              </button>
+            </div>
+          </div>
+
+          {!overviewUserRanking.hasUserData ? (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#0B0D11]/60 px-4 py-3 text-xs text-slate-400">
+              <div className="flex items-center gap-2.5">
+                <Users className="h-4 w-4 text-slate-500 shrink-0" />
+                <span>
+                  Nenhum usuário encontrado na planilha atual. Reanexe a planilha de PICKING com a coluna de usuário para exibir o ranking por ILPN (Col. E).
+                </span>
+              </div>
+              {!readOnly && onRequestUpload && (
+                <button
+                  type="button"
+                  onClick={onRequestUpload}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 font-mono text-[11px] font-medium text-white hover:bg-white/[0.12] whitespace-nowrap shrink-0"
+                >
+                  <Upload className="h-3 w-3" />
+                  Reanexar planilha
+                </button>
+              )}
+            </div>
+          ) : filteredOverviewRanking.length === 0 ? (
+            <div className="mt-4 rounded-xl border border-white/[0.06] bg-[#0B0D11]/50 px-4 py-6 text-center font-mono text-xs text-slate-500">
+              Nenhum usuário ou ILPN encontrado para &ldquo;{overviewUserSearch}&rdquo;.
+            </div>
+          ) : (
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-white/10 font-mono text-[10.5px] uppercase tracking-wider text-slate-400">
+                    <th className="py-2 pr-3 w-12">Rank</th>
+                    <th className="py-2 px-3">Usuário</th>
+                    <th className="py-2 px-3 text-right">ILPNs (Col. E)</th>
+                    <th className="py-2 px-3 text-right">Quantidade</th>
+                    <th className="py-2 px-3">Locais</th>
+                    <th className="py-2 px-3">Datas</th>
+                    <th className="py-2 pl-3 text-right w-20">Ações</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.06]">
+                  {(() => {
+                    const maxIlpns = Math.max(1, filteredOverviewRanking[0]?.ilpnCount || 1);
+                    const searchUpper = overviewUserSearch.trim().toUpperCase();
+                    return filteredOverviewRanking.slice(0, 80).map((entry) => {
+                      const isExpanded = Boolean(expandedOverviewUsers[entry.user]);
+                      const barPct = Math.max(4, Math.round((entry.ilpnCount / maxIlpns) * 100));
+                      const medalClass =
+                        entry.rank === 1
+                          ? 'border-amber-400/50 bg-amber-400/15 text-amber-300'
+                          : entry.rank === 2
+                            ? 'border-slate-300/40 bg-slate-300/15 text-slate-200'
+                            : entry.rank === 3
+                              ? 'border-orange-400/45 bg-orange-400/15 text-orange-300'
+                              : 'border-white/10 bg-white/[0.04] text-slate-400';
+
+                      const visibleItems = searchUpper
+                        ? entry.items.filter(
+                            (it) =>
+                              entry.user.toUpperCase().includes(searchUpper) ||
+                              it.ilpn.toUpperCase().includes(searchUpper) ||
+                              it.location.toUpperCase().includes(searchUpper) ||
+                              it.dateLabel.toUpperCase().includes(searchUpper)
+                          )
+                        : entry.items;
+
+                      return (
+                        <React.Fragment key={entry.user}>
+                          <tr
+                            onClick={() =>
+                              setExpandedOverviewUsers((prev) => ({
+                                ...prev,
+                                [entry.user]: !prev[entry.user],
+                              }))
+                            }
+                            className={`cursor-pointer transition-colors ${
+                              isExpanded ? 'bg-white/[0.05]' : 'hover:bg-white/[0.03]'
+                            }`}
+                          >
+                            <td className="py-2.5 pr-3">
+                              <span
+                                className={`inline-flex h-6 min-w-[28px] items-center justify-center rounded-md border px-1.5 font-mono text-[11px] font-bold tabular-nums ${medalClass}`}
+                              >
+                                #{entry.rank}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <div className="flex items-center gap-2">
+                                {isExpanded ? (
+                                  <ChevronDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                                )}
+                                <User className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                                <span className="font-mono font-semibold text-white">
+                                  {entry.user}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 text-right">
+                              <div className="inline-flex flex-col items-end gap-1 min-w-[96px]">
+                                <div className="font-mono font-bold text-sky-300 tabular-nums">
+                                  {formatPtBrNumber(entry.ilpnCount)}{' '}
+                                  <span className="text-[10px] font-normal text-slate-500">
+                                    ({entry.ilpnSharePct.toFixed(1)}%)
+                                  </span>
+                                </div>
+                                <div className="h-1 w-24 overflow-hidden rounded-full bg-white/[0.07]">
+                                  <div
+                                    className="h-full rounded-full"
+                                    style={{
+                                      width: `${barPct}%`,
+                                      backgroundColor: accentHex,
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-semibold text-white tabular-nums">
+                              {formatPtBrNumber(entry.totalQty)}
+                              <div className="text-[10px] font-normal text-slate-500">
+                                {entry.qtySharePct.toFixed(1)}%
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <div className="flex flex-wrap gap-1 max-w-[260px]">
+                                {entry.locationCounts.slice(0, 4).map((lc) => (
+                                  <span
+                                    key={lc.code}
+                                    className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 tabular-nums"
+                                  >
+                                    {lc.code} ({lc.ilpnCount})
+                                  </span>
+                                ))}
+                                {entry.locationCounts.length > 4 && (
+                                  <span className="font-mono text-[10px] text-slate-500">
+                                    +{entry.locationCounts.length - 4}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-[11px] text-slate-300 tabular-nums">
+                              {entry.dates.slice(0, 3).join(', ')}
+                              {entry.dates.length > 3 && (
+                                <span className="text-slate-500"> +{entry.dates.length - 3}</span>
+                              )}
+                            </td>
+                            <td
+                              className="py-2.5 pl-3 text-right"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                disabled={isExportingUserRankExcel}
+                                onClick={() => void handleExportOverviewUserRanking(entry.user)}
+                                title={`Exportar ILPNs de ${entry.user} para Excel`}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-white/[0.04] text-slate-300 transition-colors hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-200 disabled:opacity-40"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+
+                          {isExpanded && (
+                            <tr className="bg-[#0B0D11]/85">
+                              <td colSpan={7} className="px-4 py-3">
+                                <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#101217]/90">
+                                  <table className="w-full border-collapse text-left font-mono text-[11px]">
+                                    <thead>
+                                      <tr className="border-b border-white/[0.08] bg-white/[0.02] text-[10px] uppercase tracking-wider text-slate-400">
+                                        <th className="py-2 px-3">ILPN (Col. E)</th>
+                                        <th className="py-2 px-3">Local</th>
+                                        <th className="py-2 px-3">Posição</th>
+                                        <th className="py-2 px-3">PLT (Col. P)</th>
+                                        <th className="py-2 px-3">Data</th>
+                                        <th className="py-2 px-3 text-right">Quantidade</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-white/[0.05]">
+                                      {visibleItems.slice(0, 150).map((it, itemIdx) => (
+                                        <tr
+                                          key={`${entry.user}-${it.ilpn}-${it.location}-${it.dateKey}-${itemIdx}`}
+                                          className="hover:bg-white/[0.03]"
+                                        >
+                                          <td className="py-1.5 px-3 font-semibold text-sky-200">
+                                            {it.ilpn}
+                                          </td>
+                                          <td className="py-1.5 px-3 text-slate-200">
+                                            {it.location}
+                                          </td>
+                                          <td className="py-1.5 px-3 text-slate-400">
+                                            {it.rawPosition}
+                                          </td>
+                                          <td className="py-1.5 px-3 text-cyan-200/90">
+                                            {it.plt || <span className="text-slate-600">—</span>}
+                                          </td>
+                                          <td className="py-1.5 px-3 text-slate-300 tabular-nums">
+                                            {it.dateLabel}
+                                          </td>
+                                          <td className="py-1.5 px-3 text-right font-semibold text-white tabular-nums">
+                                            {formatPtBrNumber(it.quantity)}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                  {visibleItems.length > 150 && (
+                                    <div className="border-t border-white/[0.06] px-3 py-2 text-center text-[10.5px] text-slate-500">
+                                      Exibindo 150 de {formatPtBrNumber(visibleItems.length)} ILPNs. Exporte para Excel para ver a lista completa.
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    });
+                  })()}
+                </tbody>
+              </table>
+              {filteredOverviewRanking.length > 80 && (
+                <p className="mt-3 text-center font-mono text-[11px] text-slate-500">
+                  Exibindo os primeiros 80 usuários de {formatPtBrNumber(filteredOverviewRanking.length)}. Use a busca ou exporte para Excel.
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Raw Excel Rows Audit Modal/Drawer */}
       {auditLocation &&
         (() => {
@@ -2331,6 +2780,16 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             };
           };
 
+          const totalFilteredQty = filteredAuditRecords.reduce(
+            (sum, rec) => sum + (Number.isFinite(rec.quantity) ? rec.quantity : 0),
+            0
+          );
+          const distinctFilteredIlpns = new Set(
+            filteredAuditRecords
+              .map((r) => (r.ilpn || '').trim().toUpperCase())
+              .filter(Boolean)
+          ).size;
+
           return (
             <div
               className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[2px]"
@@ -2338,14 +2797,23 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             >
               <div
                 className={`flex h-full w-full flex-col border-l border-white/10 bg-[#101217] text-slate-100 shadow-2xl ${
-                  isPickingC1KardexEnabled ? 'max-w-5xl' : 'max-w-2xl'
+                  isPickingC1KardexEnabled || isPickingUserRankingEnabled
+                    ? 'max-w-6xl'
+                    : 'max-w-2xl'
                 }`}
                 onClick={(e) => e.stopPropagation()}
               >
-                <div className="flex items-center justify-between gap-4 border-b border-white/10 px-6 py-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-6 py-4">
                   <div>
-                    <p className="text-xs text-slate-400">
-                      Registros Originais · Grupo {auditLocation.family}
+                    <p className="font-mono text-[11px] text-slate-400">
+                      Registros Originais · Grupo {auditLocation.family} ·{' '}
+                      <span className="text-sky-300 tabular-nums">
+                        {formatPtBrNumber(distinctFilteredIlpns)} ILPNs
+                      </span>{' '}
+                      ·{' '}
+                      <span className="text-white tabular-nums">
+                        {formatPtBrNumber(totalFilteredQty)} un
+                      </span>
                     </p>
                     <h3 className="mt-0.5 flex items-center gap-2 font-mono text-lg font-semibold text-white">
                       <span
@@ -2356,16 +2824,50 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                     </h3>
                   </div>
 
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isPickingUserRankingEnabled && auditUserRanking.hasUserData && (
+                      <select
+                        aria-label="Filtrar por usuário"
+                        value={auditUserFilter}
+                        onChange={(e) => setAuditUserFilter(e.target.value)}
+                        className="h-9 max-w-[230px] rounded-lg border border-white/10 bg-[#0B0D11] px-2.5 font-mono text-xs text-slate-100 focus:border-white/30 focus:outline-none"
+                      >
+                        <option value="ALL">
+                          Todos os usuários ({auditUserRanking.totalUsers})
+                        </option>
+                        {auditUserRanking.ranking.map((u) => (
+                          <option key={u.user} value={u.user}>
+                            #{u.rank} {u.user} ({u.ilpnCount} ILPNs)
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
                     <DateMultiPicker
                       mode="single"
                       align="right"
                       allLabel={`Todas (${days.length})`}
                       availableDays={days}
                       selectedDateKeys={auditDateFilter === 'ALL' ? [] : [auditDateFilter]}
-                      onChange={(keys) => setAuditDateFilter(keys[0] || 'ALL')}
+                      onChange={(keys) => {
+                        setAuditDateFilter(keys[0] || 'ALL');
+                        setAuditUserFilter('ALL');
+                      }}
                       accentHex={accentHex}
                     />
+
+                    {isPickingUserRankingEnabled && (
+                      <button
+                        type="button"
+                        disabled={isExportingAuditExcel || filteredAuditRecords.length === 0}
+                        onClick={() => void handleExportAuditLocationExcel()}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 font-mono text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        {isExportingAuditExcel ? 'Exportando...' : 'Exportar Excel'}
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => setAuditLocation(null)}
@@ -2376,13 +2878,217 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   </div>
                 </div>
 
-                <div className="flex-1 overflow-auto p-6">
+                <div className="flex-1 overflow-auto p-6 space-y-5">
+                  {/* Ranking de Usuários para este Local (ILPN Col. E) */}
+                  {isPickingUserRankingEnabled && (
+                    <div className="rounded-xl border border-white/[0.08] bg-[#0B0D11]/75 p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/[0.06]">
+                        <div className="flex items-center gap-2 font-mono text-[11px] font-semibold tracking-wider text-slate-200">
+                          <Trophy className="h-3.5 w-3.5" style={{ color: accentSoftHex }} />
+                          <span>RANKING DE USUÁRIOS · {auditLocation.code}</span>
+                          {auditUserRanking.hasUserData && (
+                            <span className="rounded border border-white/10 bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-slate-300 tabular-nums">
+                              {auditUserRanking.totalUsers} usuários ·{' '}
+                              {formatPtBrNumber(auditUserRanking.totalUniqueIlpns)} ILPNs
+                            </span>
+                          )}
+                        </div>
+
+                        {auditUserFilter !== 'ALL' && (
+                          <button
+                            type="button"
+                            onClick={() => setAuditUserFilter('ALL')}
+                            className="inline-flex items-center gap-1 rounded-full border border-sky-400/30 bg-sky-500/15 px-2.5 py-0.5 font-mono text-[10px] text-sky-200 hover:bg-sky-500/25"
+                          >
+                            <X className="h-2.5 w-2.5" />
+                            Usuário: {auditUserFilter}
+                          </button>
+                        )}
+                      </div>
+
+                      {!auditUserRanking.hasUserData ? (
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                          <span>
+                            Coluna de usuário não encontrada neste arquivo. Reanexe a planilha de PICKING para ver o ranking de usuários em {auditLocation.code}.
+                          </span>
+                          {!readOnly && onRequestUpload && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAuditLocation(null);
+                                onRequestUpload();
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-2.5 py-1 font-mono text-[10.5px] font-medium text-white hover:bg-white/[0.12]"
+                            >
+                              <Upload className="h-3 w-3" />
+                              Reanexar planilha
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="mt-3 max-h-64 overflow-y-auto pr-1 space-y-1.5">
+                          {auditUserRanking.ranking.map((u) => {
+                            const isFiltered =
+                              auditUserFilter !== 'ALL' &&
+                              auditUserFilter.trim().toUpperCase() === u.user.trim().toUpperCase();
+                            const isExpanded = Boolean(expandedAuditUsers[u.user]);
+                            const badgeCls =
+                              u.rank === 1
+                                ? 'border-amber-400/50 bg-amber-400/15 text-amber-300'
+                                : u.rank === 2
+                                  ? 'border-slate-300/40 bg-slate-300/15 text-slate-200'
+                                  : u.rank === 3
+                                    ? 'border-orange-400/45 bg-orange-400/15 text-orange-300'
+                                    : 'border-white/10 bg-white/[0.04] text-slate-400';
+
+                            return (
+                              <div
+                                key={u.user}
+                                className={`rounded-lg border transition-colors ${
+                                  isFiltered
+                                    ? 'border-sky-400/45 bg-sky-500/[0.08]'
+                                    : 'border-white/[0.06] bg-[#101217]/80'
+                                }`}
+                              >
+                                <div
+                                  onClick={() =>
+                                    setExpandedAuditUsers((prev) => ({
+                                      ...prev,
+                                      [u.user]: !prev[u.user],
+                                    }))
+                                  }
+                                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 cursor-pointer hover:bg-white/[0.03]"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    {isExpanded ? (
+                                      <ChevronDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                                    ) : (
+                                      <ChevronRight className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                                    )}
+                                    <span
+                                      className={`inline-flex h-5 min-w-[26px] items-center justify-center rounded border px-1 font-mono text-[10px] font-bold tabular-nums ${badgeCls}`}
+                                    >
+                                      #{u.rank}
+                                    </span>
+                                    <span className="truncate font-mono text-xs font-semibold text-white">
+                                      {u.user}
+                                    </span>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums">
+                                    <span className="text-sky-300 font-semibold">
+                                      {formatPtBrNumber(u.ilpnCount)} ILPNs
+                                    </span>
+                                    <span className="text-white font-semibold">
+                                      {formatPtBrNumber(u.totalQty)} un
+                                    </span>
+                                    <span className="hidden sm:inline text-[10.5px] text-slate-400">
+                                      {u.dates.slice(0, 2).join(', ')}
+                                      {u.dates.length > 2 ? ` +${u.dates.length - 2}` : ''}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setAuditUserFilter((prev) =>
+                                          prev.trim().toUpperCase() === u.user.trim().toUpperCase()
+                                            ? 'ALL'
+                                            : u.user
+                                        );
+                                      }}
+                                      className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                                        isFiltered
+                                          ? 'border-sky-400/50 bg-sky-500/25 text-sky-100'
+                                          : 'border-white/10 bg-white/[0.05] text-slate-300 hover:border-white/25 hover:text-white'
+                                      }`}
+                                    >
+                                      {isFiltered ? 'Filtrado' : 'Filtrar'}
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {isExpanded && (
+                                  <div className="border-t border-white/[0.06] bg-[#090B0F] px-3 py-2 overflow-x-auto">
+                                    <table className="w-full border-collapse text-left font-mono text-[11px]">
+                                      <thead>
+                                        <tr className="border-b border-white/[0.07] text-[10px] text-slate-500">
+                                          <th className="py-1 pr-3">ILPN (Col. E)</th>
+                                          <th className="py-1 px-3">Posição</th>
+                                          <th className="py-1 px-3">Data</th>
+                                          <th className="py-1 pl-3 text-right">Qtd</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-white/[0.04]">
+                                        {u.items.slice(0, 100).map((it, idx) => (
+                                          <tr key={`${u.user}-${it.ilpn}-${it.dateKey}-${idx}`}>
+                                            <td className="py-1 pr-3 font-semibold text-sky-200">
+                                              {it.ilpn}
+                                            </td>
+                                            <td className="py-1 px-3 text-slate-300">
+                                              {it.rawPosition}
+                                            </td>
+                                            <td className="py-1 px-3 text-slate-400 tabular-nums">
+                                              {it.dateLabel}
+                                            </td>
+                                            <td className="py-1 pl-3 text-right font-semibold text-white tabular-nums">
+                                              {formatPtBrNumber(it.quantity)}
+                                            </td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                    {u.items.length > 100 && (
+                                      <p className="mt-1.5 text-center font-mono text-[10px] text-slate-500">
+                                        +{u.items.length - 100} ILPNs (exporte para Excel para ver todas).
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Quick filter bar for records table */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="relative flex-1 min-w-[200px] max-w-sm">
+                      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                      <input
+                        type="text"
+                        value={auditSearch}
+                        onChange={(e) => setAuditSearch(e.target.value)}
+                        placeholder="Buscar usuário, ILPN, PLT, posição ou data..."
+                        className="h-8 w-full rounded-lg border border-white/10 bg-[#0B0D11] pl-8 pr-7 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-white/30 focus:outline-none"
+                      />
+                      {auditSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setAuditSearch('')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200"
+                          aria-label="Limpar busca"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                      {formatPtBrNumber(filteredAuditRecords.length)}{' '}
+                      {filteredAuditRecords.length === 1 ? 'linha' : 'linhas'}
+                    </span>
+                  </div>
+
                   <table className="w-full border-collapse text-left text-xs">
                     <thead>
                       <tr className="border-b border-white/10 text-slate-400">
                         <th className="py-2 pr-3 font-medium">Linha</th>
                         <th className="py-2 px-3 font-medium">Posição</th>
-                        {isPickingC1KardexEnabled && (
+                        {isPickingUserRankingEnabled && (
+                          <th className="py-2 px-3 font-medium">Usuário</th>
+                        )}
+                        {isPickingC1KardexEnabled ? (
                           <>
                             <th className="py-2 px-3 font-medium">ILPN</th>
                             <th className="py-2 px-3 font-medium">PLT</th>
@@ -2391,6 +3097,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                             <th className="py-2 px-3 font-medium">Commodities</th>
                             <th className="py-2 px-3 font-medium">Departamento</th>
                           </>
+                        ) : (
+                          isPickingUserRankingEnabled && (
+                            <th className="py-2 px-3 font-medium">ILPN</th>
+                          )
                         )}
                         <th className="py-2 px-3 font-medium">Dia</th>
                         <th className="py-2 px-3 text-right font-medium">Qtd</th>
@@ -2421,7 +3131,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                             <td className="py-2 px-3 font-mono font-medium text-white">
                               {rec.rawPosition}
                             </td>
-                            {isPickingC1KardexEnabled && kardex && (
+                            {isPickingUserRankingEnabled && (
+                              <td className="py-2 px-3 font-mono text-amber-200/95">
+                                {rec.user || <span className="text-slate-600">—</span>}
+                              </td>
+                            )}
+                            {isPickingC1KardexEnabled && kardex ? (
                               <>
                                 <td className="py-2 px-3 font-mono text-sky-200">
                                   {kardex.ilpn || <span className="text-slate-500">—</span>}
@@ -2492,6 +3207,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                     )}
                                 </td>
                               </>
+                            ) : (
+                              isPickingUserRankingEnabled && (
+                                <td className="py-2 px-3 font-mono text-sky-200">
+                                  {rec.ilpn || <span className="text-slate-500">—</span>}
+                                </td>
+                              )
                             )}
                             <td className="py-2 px-3 font-mono text-slate-300">{rec.dateLabel}</td>
                             <td className="py-2 px-3 text-right font-mono font-semibold text-white tabular-nums">
@@ -2514,7 +3235,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   </table>
                   {filteredAuditRecords.length > 300 && (
                     <p className="mt-4 text-center font-mono text-xs text-slate-500">
-                      Exibindo as primeiras 300 linhas de {formatPtBrNumber(filteredAuditRecords.length)}. Filtre por uma data acima para refinar.
+                      Exibindo as primeiras 300 linhas de {formatPtBrNumber(filteredAuditRecords.length)}. Filtre por usuário, data ou exporte para Excel.
                     </p>
                   )}
                 </div>

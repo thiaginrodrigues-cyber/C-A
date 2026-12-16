@@ -1,4 +1,3 @@
-import * as XLSX from 'xlsx';
 import type {
   ExpedicaoCloudSummary,
   ExpedicaoCompactRow,
@@ -8,6 +7,19 @@ import type {
   SavedSnapshot,
 } from '../types/warehouse';
 import { colIndexToLetter, parseFlexibleDate, parseFlexibleNumber } from './excelParser';
+import {
+  addExecutiveTable,
+  addExecutiveWorksheet,
+  applyExecutiveBanner,
+  applyExecutiveKpiStrip,
+  applyExecutiveSectionTitle,
+  createExecutiveWorkbook,
+  downloadExecutiveWorkbook,
+  formatPtBrTimestamp,
+  sanitizeExcelFileSlug,
+  truncateCellList,
+  type ExecutiveKpiCard,
+} from './executiveExcelEngine';
 import { formatIsoDatePtBr, getTodayIsoDate } from './snapshotStorage';
 
 // Fixed EXPEDIÇÃO column mapping (0-based indices):
@@ -1458,17 +1470,33 @@ export function buildExpedicaoAnalytics(
   };
 }
 
-export function exportExpedicaoToExcel(
+export async function exportExpedicaoToExcel(
   summary: ExpedicaoCloudSummary,
   snapshotLabel: string,
   filterPlt?: string,
   filterGroup?: ExpedicaoOrderGroup,
-  options?: { reportDateIso?: string; onlyPending?: boolean }
-): void {
+  options?: { reportDateIso?: string; onlyPending?: boolean; accentHex?: string }
+): Promise<void> {
   const analytics = buildExpedicaoAnalytics(summary, options?.reportDateIso);
-  const wb = XLSX.utils.book_new();
+  const workbook = await createExecutiveWorkbook();
   const onlyPending = Boolean(options?.onlyPending);
+  const generatedAt = formatPtBrTimestamp(new Date());
 
+  const accentHex =
+    options?.accentHex ||
+    (onlyPending
+      ? 'F43F5E'
+      : filterGroup === 'cabide'
+        ? '34D399'
+        : filterGroup === 'b2b_transferencia'
+          ? '38BDF8'
+          : 'D8B878');
+
+  const safeLabel = sanitizeExcelFileSlug(snapshotLabel || 'expedicao', 36);
+
+  // =========================================================================
+  // MODO 1: EXPORTAÇÃO INDIVIDUAL DE UM PLT
+  // =========================================================================
   if (filterPlt) {
     const matchedNodes = analytics.plts.filter(
       (p) =>
@@ -1476,246 +1504,583 @@ export function exportExpedicaoToExcel(
         (!filterGroup || p.orderGroup === filterGroup) &&
         (!onlyPending || p.isPending)
     );
-    const detailRows: Record<string, string | number>[] = [];
+
+    const totalPecasPlt = matchedNodes.reduce((s, p) => s + p.totalPecas, 0);
+    const totalOlpnsPlt = matchedNodes.reduce((s, p) => s + p.uniqueOlpns, 0);
+    const skuSetPlt = new Set<string>();
+    for (const p of matchedNodes) {
+      for (const o of p.olpns) {
+        for (const s of o.skus) skuSetPlt.add(s.sku);
+      }
+    }
+    const maxDaysOld = matchedNodes.reduce<number | null>(
+      (best, p) => (p.daysOld !== null && (best === null || p.daysOld > best) ? p.daysOld : best),
+      null
+    );
+    const anyPending = matchedNodes.some((p) => p.isPending);
+    const groupTitle = filterGroup ? getExpedicaoOrderGroupLabel(filterGroup).toUpperCase() : 'GERAL';
+
+    // Aba 1: Consolidado PLT (por OLPN)
+    const wsPltSummary = addExecutiveWorksheet(workbook, 'Consolidado PLT', {
+      freezeRow: 7,
+      showGridLines: false,
+    });
+    const pltOlpnCols = 11;
+    applyExecutiveBanner(
+      wsPltSummary,
+      pltOlpnCols,
+      `EXPEDIÇÃO · ${groupTitle} — PLT ${filterPlt}`,
+      `Relatório: ${snapshotLabel || 'Expedição'}  |  Gerado em ${generatedAt}  |  ${totalOlpnsPlt.toLocaleString('pt-BR')} OLPNs · ${totalPecasPlt.toLocaleString('pt-BR')} peças`,
+      accentHex
+    );
+
+    const kpiCards: ExecutiveKpiCard[] = [
+      { label: 'PLT', value: filterPlt, colSpan: 2 },
+      { label: 'GRUPO', value: groupTitle, colSpan: 2 },
+      { label: 'PEÇAS TOTAL', value: totalPecasPlt, numFmt: '#,##0', colSpan: 2 },
+      { label: 'OLPNs ÚNICOS', value: totalOlpnsPlt, numFmt: '#,##0' },
+      { label: 'SKUs ÚNICOS', value: skuSetPlt.size, numFmt: '#,##0' },
+      { label: 'DIAS EM EXPEDIÇÃO', value: maxDaysOld !== null ? `${maxDaysOld}d` : '—' },
+      {
+        label: 'STATUS (> 5 DIAS)',
+        value: anyPending ? 'PENDENTE' : 'NO PRAZO',
+        colSpan: 2,
+        tone: anyPending ? 'negative' : 'positive',
+      },
+    ];
+    let nextRow = applyExecutiveKpiStrip(wsPltSummary, 4, kpiCards, accentHex);
+    nextRow = applyExecutiveSectionTitle(
+      wsPltSummary,
+      nextRow,
+      pltOlpnCols,
+      'CONSOLIDADO POR OLPN (COM LISTA DE SKUs VINCULADOS)'
+    );
+
+    const olpnConsolidatedRows: (string | number)[][] = [];
+    for (const p of matchedNodes) {
+      for (const o of p.olpns) {
+        const skuList = o.skus.map((s) => `${s.sku} (${s.qty.toLocaleString('pt-BR')})`);
+        const { text: skusText } = truncateCellList(skuList);
+        olpnConsolidatedRows.push([
+          getExpedicaoOrderGroupLabel(p.orderGroup),
+          p.plt,
+          p.ondaLabel || '—',
+          p.tipoOrdemLabel || '—',
+          p.dateLabel || '—',
+          p.daysOld ?? '—',
+          p.isPending ? 'PENDENTE (> 5 dias)' : 'No Prazo',
+          o.olpn,
+          o.uniqueSkus,
+          skusText,
+          o.totalPecas,
+        ]);
+      }
+    }
+
+    addExecutiveTable(wsPltSummary, {
+      tableName: 'Tabela_PLT_Consolidado',
+      startRow: nextRow,
+      columns: [
+        { name: 'Grupo', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 16 },
+        { name: 'PLT', kind: 'mono', minWidth: 18 },
+        { name: 'Onda', kind: 'mono', minWidth: 14 },
+        { name: 'Tipo da Ordem', kind: 'text', minWidth: 18 },
+        { name: 'Data', kind: 'center', minWidth: 13 },
+        { name: 'Dias', kind: 'center', minWidth: 9 },
+        { name: 'Status', kind: 'status', minWidth: 20 },
+        { name: 'OLPN', kind: 'mono', totals: 'count', minWidth: 20 },
+        { name: 'Qtd SKUs', kind: 'number', totals: 'sum', minWidth: 12 },
+        { name: 'SKUs (Qtd)', kind: 'monoWrap', minWidth: 26, maxWidth: 40 },
+        { name: 'Peças', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+      ],
+      rows: olpnConsolidatedRows,
+    });
+
+    // Aba 2: Base Detalhada (PLT -> OLPN -> SKU)
+    const wsPltDetail = addExecutiveWorksheet(workbook, 'Base Detalhada', { freezeRow: 4 });
+    const detailRows: (string | number)[][] = [];
     for (const pltNode of matchedNodes) {
       for (const olpn of pltNode.olpns) {
         for (const sku of olpn.skus) {
-          detailRows.push({
-            Grupo: getExpedicaoOrderGroupLabel(pltNode.orderGroup),
-            PLT: pltNode.plt,
-            Onda: pltNode.ondaLabel || '-',
-            'Tipo da Ordem': pltNode.tipoOrdemLabel || '-',
-            Data: pltNode.dateLabel || '-',
-            Dias: pltNode.daysOld ?? '-',
-            Status: pltNode.isPending ? 'PENDENTE (> 5 dias)' : 'No Prazo',
-            OLPN: olpn.olpn,
-            SKU: sku.sku,
-            Peças: sku.qty,
-          });
+          detailRows.push([
+            getExpedicaoOrderGroupLabel(pltNode.orderGroup),
+            pltNode.plt,
+            pltNode.ondaLabel || '—',
+            pltNode.tipoOrdemLabel || '—',
+            pltNode.dateLabel || '—',
+            pltNode.daysOld ?? '—',
+            pltNode.isPending ? 'PENDENTE (> 5 dias)' : 'No Prazo',
+            olpn.olpn,
+            sku.sku,
+            sku.qty,
+          ]);
         }
       }
     }
-    const ws = XLSX.utils.json_to_sheet(
-      detailRows.length > 0
-        ? detailRows
-        : [
-            {
-              Grupo: filterGroup ? getExpedicaoOrderGroupLabel(filterGroup) : '-',
-              PLT: filterPlt,
-              Onda: '-',
-              'Tipo da Ordem': '-',
-              Data: '-',
-              Dias: '-',
-              Status: '-',
-              OLPN: '-',
-              SKU: '-',
-              Peças: 0,
-            },
-          ]
+
+    applyExecutiveBanner(
+      wsPltDetail,
+      10,
+      `EXPEDIÇÃO · PLT ${filterPlt} — BASE DETALHADA (PLT → OLPN → SKU)`,
+      `Relatório: ${snapshotLabel || 'Expedição'}  |  Gerado em ${generatedAt}  |  ${detailRows.length.toLocaleString('pt-BR')} registros`,
+      accentHex
     );
-    ws['!cols'] = [
-      { wch: 18 },
-      { wch: 22 },
-      { wch: 16 },
-      { wch: 20 },
-      { wch: 18 },
-      { wch: 8 },
-      { wch: 20 },
-      { wch: 22 },
-      { wch: 22 },
-      { wch: 14 },
-    ];
-    XLSX.utils.book_append_sheet(wb, ws, 'Detalhe PLT');
-    const safePlt = filterPlt.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 32);
+    addExecutiveTable(wsPltDetail, {
+      tableName: 'Tabela_PLT_Detalhe',
+      startRow: 4,
+      columns: [
+        { name: 'Grupo', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 16 },
+        { name: 'PLT', kind: 'mono', minWidth: 18 },
+        { name: 'Onda', kind: 'mono', minWidth: 14 },
+        { name: 'Tipo da Ordem', kind: 'text', minWidth: 18 },
+        { name: 'Data', kind: 'center', minWidth: 13 },
+        { name: 'Dias', kind: 'center', minWidth: 9 },
+        { name: 'Status', kind: 'status', minWidth: 20 },
+        { name: 'OLPN', kind: 'mono', minWidth: 20 },
+        { name: 'SKU', kind: 'mono', minWidth: 20 },
+        { name: 'Peças', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+      ],
+      rows: detailRows,
+    });
+
+    const safePlt = sanitizeExcelFileSlug(filterPlt, 32);
     const grpPart = filterGroup ? `${filterGroup}_` : '';
-    XLSX.writeFile(wb, `expedicao_${grpPart}plt_${safePlt}.xlsx`);
+    await downloadExecutiveWorkbook(workbook, `expedicao_${grpPart}plt_${safePlt}.xlsx`);
     return;
   }
 
-  const targetPlts = analytics.plts.filter(
-    (p) => (!filterGroup || p.orderGroup === filterGroup) && (!onlyPending || p.isPending)
-  );
+  // =========================================================================
+  // MODO 2: EXPORTAÇÃO COMPLETA / CABIDE × B2B TRANSFERÊNCIA / GRUPO / PENDENTES
+  // =========================================================================
+  const groupOrderRank: Record<ExpedicaoOrderGroup, number> = {
+    cabide: 0,
+    b2b_transferencia: 1,
+    outros: 2,
+  };
 
-  // Sheet 1: Visão Geral KPIs
-  const overviewRows: Record<string, string | number>[] = [];
-  if (onlyPending) {
-    overviewRows.push(
-      { Grupo: 'Pendentes (> 5 dias)', Indicador: 'Peças Pendentes', Valor: analytics.pending.totalPecas },
-      { Grupo: 'Pendentes (> 5 dias)', Indicador: 'Pallets (PLT) Pendentes', Valor: analytics.pending.uniquePlts },
-      { Grupo: 'Pendentes (> 5 dias)', Indicador: 'OLPN Pendentes', Valor: analytics.pending.uniqueOlpns },
-      { Grupo: 'Pendentes (> 5 dias)', Indicador: 'SKUs Pendentes', Valor: analytics.pending.uniqueSkus },
-      { Grupo: 'Cabide (> 5 dias)', Indicador: 'Peças Pendentes', Valor: analytics.pending.cabidePecas },
-      { Grupo: 'Cabide (> 5 dias)', Indicador: 'PLT Pendentes', Valor: analytics.pending.cabidePlts },
-      { Grupo: 'B2B Transferência (> 5 dias)', Indicador: 'Peças Pendentes', Valor: analytics.pending.b2bPecas },
-      { Grupo: 'B2B Transferência (> 5 dias)', Indicador: 'PLT Pendentes', Valor: analytics.pending.b2bPlts }
+  const targetPlts = analytics.plts
+    .filter((p) => (!filterGroup || p.orderGroup === filterGroup) && (!onlyPending || p.isPending))
+    .sort(
+      (a, b) =>
+        groupOrderRank[a.orderGroup] - groupOrderRank[b.orderGroup] ||
+        a.totalPecas - b.totalPecas ||
+        a.plt.localeCompare(b.plt, 'pt-BR', { numeric: true })
     );
-  } else if (filterGroup) {
-    const gTotals =
-      filterGroup === 'cabide'
-        ? analytics.groupTotals.cabide
-        : filterGroup === 'b2b_transferencia'
-          ? analytics.groupTotals.b2bTransferencia
-          : analytics.groupTotals.outros;
-    const gName = getExpedicaoOrderGroupLabel(filterGroup);
-    overviewRows.push(
-      { Grupo: gName, Indicador: 'Peças / Quantidade', Valor: gTotals.totalPecas },
-      { Grupo: gName, Indicador: 'OLPN / Quantidade', Valor: gTotals.uniqueOlpns },
-      { Grupo: gName, Indicador: 'SKUs / Quantidade', Valor: gTotals.uniqueSkus },
-      { Grupo: gName, Indicador: 'Pallets (PLT) / Quantidade', Valor: gTotals.uniquePlts }
-    );
-  } else {
-    overviewRows.push(
-      { Grupo: 'Geral', Indicador: 'Peças / Quantidade', Valor: analytics.totals.totalPecas },
-      { Grupo: 'Geral', Indicador: 'OLPN / Quantidade', Valor: analytics.totals.uniqueOlpns },
-      { Grupo: 'Geral', Indicador: 'SKUs / Quantidade', Valor: analytics.totals.uniqueSkus },
-      { Grupo: 'Geral', Indicador: 'Pallets (PLT) / Quantidade', Valor: analytics.totals.uniquePlts },
-      { Grupo: 'Cabide', Indicador: 'Peças / Quantidade', Valor: analytics.groupTotals.cabide.totalPecas },
-      { Grupo: 'Cabide', Indicador: 'OLPN / Quantidade', Valor: analytics.groupTotals.cabide.uniqueOlpns },
-      { Grupo: 'Cabide', Indicador: 'SKUs / Quantidade', Valor: analytics.groupTotals.cabide.uniqueSkus },
-      { Grupo: 'Cabide', Indicador: 'Pallets (PLT) / Quantidade', Valor: analytics.groupTotals.cabide.uniquePlts },
-      {
-        Grupo: 'B2B Transferência',
-        Indicador: 'Peças / Quantidade',
-        Valor: analytics.groupTotals.b2bTransferencia.totalPecas,
-      },
-      {
-        Grupo: 'B2B Transferência',
-        Indicador: 'OLPN / Quantidade',
-        Valor: analytics.groupTotals.b2bTransferencia.uniqueOlpns,
-      },
-      {
-        Grupo: 'B2B Transferência',
-        Indicador: 'SKUs / Quantidade',
-        Valor: analytics.groupTotals.b2bTransferencia.uniqueSkus,
-      },
-      {
-        Grupo: 'B2B Transferência',
-        Indicador: 'Pallets (PLT) / Quantidade',
-        Valor: analytics.groupTotals.b2bTransferencia.uniquePlts,
-      },
-      {
-        Grupo: 'Pendentes (> 5 dias)',
-        Indicador: 'Peças Pendentes',
-        Valor: analytics.pending.totalPecas,
-      },
-      {
-        Grupo: 'Pendentes (> 5 dias)',
-        Indicador: 'PLT Pendentes',
-        Valor: analytics.pending.uniquePlts,
-      }
-    );
+
+  const scopeTitle = onlyPending
+    ? 'PENDENTES (> 5 DIAS)'
+    : filterGroup
+      ? getExpedicaoOrderGroupLabel(filterGroup).toUpperCase()
+      : 'CABIDE × B2B TRANSFERÊNCIA';
+
+  const targetTotalPecas = targetPlts.reduce((s, p) => s + p.totalPecas, 0);
+  const targetPltSet = new Set<string>();
+  const targetOlpnSet = new Set<string>();
+  const targetSkuSet = new Set<string>();
+  for (const p of targetPlts) {
+    targetPltSet.add(p.plt);
+    for (const o of p.olpns) {
+      targetOlpnSet.add(o.olpn);
+      for (const s of o.skus) targetSkuSet.add(s.sku);
+    }
   }
-  const wsOverview = XLSX.utils.json_to_sheet(overviewRows);
-  wsOverview['!cols'] = [{ wch: 26 }, { wch: 30 }, { wch: 18 }];
-  XLSX.utils.book_append_sheet(wb, wsOverview, 'Visao Geral');
 
-  // Sheet 2: Resumo por PLT
-  const pltSummaryRows = targetPlts.map((p) => ({
-    Grupo: getExpedicaoOrderGroupLabel(p.orderGroup),
-    PLT: p.plt,
-    Onda: p.ondaLabel || '-',
-    'Tipo da Ordem': p.tipoOrdemLabel || '-',
-    Data: p.dateLabel || '-',
-    Dias: p.daysOld ?? '-',
-    Status: p.isPending ? 'PENDENTE (> 5 dias)' : 'No Prazo',
-    OLPNs: p.uniqueOlpns,
-    SKUs: p.uniqueSkus,
-    Peças: p.totalPecas,
-    '% do Total': Number(p.sharePecas.toFixed(2)),
-  }));
-  const wsPlts = XLSX.utils.json_to_sheet(
-    pltSummaryRows.length > 0
-      ? pltSummaryRows
-      : [
-          {
-            Grupo: '-',
-            PLT: '-',
-            Onda: '-',
-            'Tipo da Ordem': '-',
-            Data: '-',
-            Dias: '-',
-            Status: '-',
-            OLPNs: 0,
-            SKUs: 0,
-            Peças: 0,
-            '% do Total': 0,
-          },
-        ]
+  const subtitleBase = `Relatório: ${snapshotLabel || 'Expedição'}  |  Gerado em ${generatedAt}  |  Escopo: ${scopeTitle}  |  ${targetPltSet.size.toLocaleString('pt-BR')} PLTs · ${targetOlpnSet.size.toLocaleString('pt-BR')} OLPNs · ${targetTotalPecas.toLocaleString('pt-BR')} peças`;
+
+  // -------------------------------------------------------------------------
+  // ABA 1: CONSOLIDADO (1 linha por Grupo + PLT, com lista de OLPNs empilhada)
+  // -------------------------------------------------------------------------
+  const wsConsolidado = addExecutiveWorksheet(workbook, 'Consolidado', { freezeRow: 4 });
+  applyExecutiveBanner(
+    wsConsolidado,
+    12,
+    `EXPEDIÇÃO · ${scopeTitle} — CONSOLIDADO POR PLT`,
+    `${subtitleBase}  |  Ordenado por Grupo e Peças (Menor → Maior)`,
+    accentHex
   );
-  wsPlts['!cols'] = [
-    { wch: 18 },
-    { wch: 24 },
-    { wch: 16 },
-    { wch: 20 },
-    { wch: 18 },
-    { wch: 8 },
-    { wch: 20 },
-    { wch: 12 },
-    { wch: 12 },
-    { wch: 14 },
-    { wch: 12 },
-  ];
-  XLSX.utils.book_append_sheet(wb, wsPlts, 'Resumo por PLT');
 
-  // Sheet 3: Vínculo Completo PLT -> OLPN -> SKU
-  const linkRows: Record<string, string | number>[] = [];
+  const consolidadoRows: (string | number)[][] = targetPlts.map((p) => {
+    const olpnCodes = p.olpns.map((o) => o.olpn);
+    const { text: olpnsWrapped } = truncateCellList(olpnCodes);
+    return [
+      getExpedicaoOrderGroupLabel(p.orderGroup),
+      p.plt,
+      p.ondaLabel || '—',
+      p.tipoOrdemLabel || '—',
+      p.dateLabel || '—',
+      p.daysOld !== null ? p.daysOld : '—',
+      p.isPending ? 'PENDENTE (> 5 dias)' : 'No Prazo',
+      p.uniqueOlpns,
+      olpnsWrapped,
+      p.uniqueSkus,
+      p.totalPecas,
+      targetTotalPecas > 0 ? p.totalPecas / targetTotalPecas : 0,
+    ];
+  });
+
+  addExecutiveTable(wsConsolidado, {
+    tableName: 'Tabela_Expedicao_Consolidado',
+    startRow: 4,
+    columns: [
+      { name: 'Grupo', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 18 },
+      { name: 'PLT', kind: 'mono', totals: 'count', minWidth: 18 },
+      { name: 'Onda', kind: 'mono', minWidth: 14, maxWidth: 24 },
+      { name: 'Tipo da Ordem', kind: 'text', minWidth: 18, maxWidth: 28 },
+      { name: 'Data', kind: 'center', minWidth: 13 },
+      { name: 'Dias', kind: 'center', minWidth: 8 },
+      { name: 'Status', kind: 'status', minWidth: 20 },
+      { name: 'Qtd OLPNs', kind: 'number', totals: 'sum', minWidth: 12 },
+      { name: 'OLPNs', kind: 'monoWrap', minWidth: 24, maxWidth: 32 },
+      { name: 'Qtd SKUs', kind: 'number', totals: 'sum', minWidth: 12 },
+      { name: 'Peças', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+      { name: '% Peças', kind: 'percent', totals: 'sum', minWidth: 12 },
+    ],
+    rows: consolidadoRows,
+  });
+
+  // -------------------------------------------------------------------------
+  // ABA 2: RESUMO EXECUTIVO (KPIs + Comparativo Cabide × B2B + Por Onda + Por Data)
+  // -------------------------------------------------------------------------
+  const wsSummary = addExecutiveWorksheet(workbook, 'Resumo', {
+    freezeRow: 3,
+    showGridLines: false,
+  });
+  const summaryColCount = 10;
+  applyExecutiveBanner(
+    wsSummary,
+    summaryColCount,
+    `EXPEDIÇÃO · ${scopeTitle} — RESUMO EXECUTIVO`,
+    subtitleBase,
+    accentHex
+  );
+
+  const pendingPltsInScope = targetPlts.filter((p) => p.isPending);
+  const pendingPecasInScope = pendingPltsInScope.reduce((s, p) => s + p.totalPecas, 0);
+
+  const summaryKpiCards: ExecutiveKpiCard[] = [
+    { label: 'PEÇAS TOTAL', value: targetTotalPecas, numFmt: '#,##0', colSpan: 2 },
+    { label: 'PLTs ÚNICOS', value: targetPltSet.size, numFmt: '#,##0' },
+    { label: 'OLPNs ÚNICOS', value: targetOlpnSet.size, numFmt: '#,##0' },
+    { label: 'SKUs ÚNICOS', value: targetSkuSet.size, numFmt: '#,##0' },
+    {
+      label: 'CABIDE (PEÇAS)',
+      value: onlyPending ? analytics.pending.cabidePecas : analytics.groupTotals.cabide.totalPecas,
+      numFmt: '#,##0',
+    },
+    {
+      label: 'B2B TRANSF. (PEÇAS)',
+      value: onlyPending
+        ? analytics.pending.b2bPecas
+        : analytics.groupTotals.b2bTransferencia.totalPecas,
+      numFmt: '#,##0',
+    },
+    {
+      label: 'PENDENTES > 5d (PEÇAS)',
+      value: pendingPecasInScope,
+      numFmt: '#,##0',
+      colSpan: 2,
+      tone: pendingPecasInScope > 0 ? 'negative' : 'positive',
+    },
+    {
+      label: 'PLTs > 5 DIAS',
+      value: pendingPltsInScope.length,
+      numFmt: '#,##0',
+      tone: pendingPltsInScope.length > 0 ? 'negative' : 'positive',
+    },
+  ];
+  let nextSummaryRow = applyExecutiveKpiStrip(wsSummary, 4, summaryKpiCards, accentHex);
+
+  // Seção 1: Comparativo Cabide × B2B Transferência
+  nextSummaryRow = applyExecutiveSectionTitle(
+    wsSummary,
+    nextSummaryRow,
+    summaryColCount,
+    'COMPARATIVO · CABIDE × B2B TRANSFERÊNCIA'
+  );
+
+  const groupsToSummarize: ExpedicaoOrderGroup[] = filterGroup
+    ? [filterGroup]
+    : ['cabide', 'b2b_transferencia', 'outros'];
+
+  const compGroupRows: (string | number)[][] = [];
+  for (const grp of groupsToSummarize) {
+    const grpPlts = targetPlts.filter((p) => p.orderGroup === grp);
+    if (grp === 'outros' && grpPlts.length === 0) continue;
+    const grpPltSet = new Set<string>();
+    const grpOlpnSet = new Set<string>();
+    const grpSkuSet = new Set<string>();
+    let grpPecas = 0;
+    let grpPendPlts = 0;
+    let grpPendPecas = 0;
+    for (const p of grpPlts) {
+      grpPltSet.add(p.plt);
+      grpPecas += p.totalPecas;
+      if (p.isPending) {
+        grpPendPlts++;
+        grpPendPecas += p.totalPecas;
+      }
+      for (const o of p.olpns) {
+        grpOlpnSet.add(o.olpn);
+        for (const s of o.skus) grpSkuSet.add(s.sku);
+      }
+    }
+    compGroupRows.push([
+      getExpedicaoOrderGroupLabel(grp),
+      grpPltSet.size,
+      grpOlpnSet.size,
+      grpSkuSet.size,
+      grpPecas,
+      targetTotalPecas > 0 ? grpPecas / targetTotalPecas : 0,
+      grpPendPlts,
+      grpPendPecas,
+      grpPecas > 0 ? grpPendPecas / grpPecas : 0,
+      grpPendPlts > 0 ? 'ATENÇÃO (> 5 dias)' : 'No Prazo',
+    ]);
+  }
+
+  const grpRes = addExecutiveTable(wsSummary, {
+    tableName: 'Tabela_Expedicao_Comparativo',
+    startRow: nextSummaryRow,
+    columns: [
+      { name: 'Grupo', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 22 },
+      { name: 'PLTs', kind: 'number', totals: 'sum', minWidth: 12 },
+      { name: 'OLPNs', kind: 'number', totals: 'sum', minWidth: 12 },
+      { name: 'SKUs', kind: 'number', totals: 'sum', minWidth: 12 },
+      { name: 'Peças', kind: 'boldNumber', totals: 'sum', minWidth: 15 },
+      { name: '% Peças', kind: 'percent', totals: 'sum', minWidth: 12 },
+      { name: 'PLTs > 5d', kind: 'number', totals: 'sum', minWidth: 13 },
+      { name: 'Peças > 5d', kind: 'number', totals: 'sum', minWidth: 14 },
+      { name: '% Pendente', kind: 'percent', totals: 'none', minWidth: 13 },
+      { name: 'Status', kind: 'status', minWidth: 20 },
+    ],
+    rows: compGroupRows,
+  });
+  nextSummaryRow = grpRes.nextRow;
+
+  // Seção 2: Resumo por Onda (Grupo + Onda)
+  const ondaMap = new Map<
+    string,
+    {
+      group: ExpedicaoOrderGroup;
+      onda: string;
+      tipos: Set<string>;
+      dates: Set<string>;
+      isPending: boolean;
+      plts: Set<string>;
+      olpns: Set<string>;
+      skus: Set<string>;
+      pecas: number;
+    }
+  >();
+  for (const p of targetPlts) {
+    const ondaKey = p.ondaLabel || 'Sem Onda';
+    const mapKey = `${p.orderGroup}__${ondaKey}`;
+    let acc = ondaMap.get(mapKey);
+    if (!acc) {
+      acc = {
+        group: p.orderGroup,
+        onda: ondaKey,
+        tipos: new Set<string>(),
+        dates: new Set<string>(),
+        isPending: false,
+        plts: new Set<string>(),
+        olpns: new Set<string>(),
+        skus: new Set<string>(),
+        pecas: 0,
+      };
+      ondaMap.set(mapKey, acc);
+    }
+    if (p.tipoOrdemLabel) acc.tipos.add(p.tipoOrdemLabel);
+    if (p.dateLabel) acc.dates.add(p.dateLabel);
+    if (p.isPending) acc.isPending = true;
+    acc.plts.add(p.plt);
+    for (const o of p.olpns) {
+      acc.olpns.add(o.olpn);
+      for (const s of o.skus) acc.skus.add(s.sku);
+    }
+    acc.pecas += p.totalPecas;
+  }
+
+  const ondaRows: (string | number)[][] = Array.from(ondaMap.values())
+    .sort(
+      (a, b) =>
+        groupOrderRank[a.group] - groupOrderRank[b.group] ||
+        a.pecas - b.pecas ||
+        a.onda.localeCompare(b.onda, 'pt-BR', { numeric: true })
+    )
+    .map((o) => [
+      getExpedicaoOrderGroupLabel(o.group),
+      o.onda,
+      Array.from(o.tipos).join(', ') || '—',
+      Array.from(o.dates).join(', ') || '—',
+      o.isPending ? 'PENDENTE (> 5 dias)' : 'No Prazo',
+      o.plts.size,
+      o.olpns.size,
+      o.skus.size,
+      o.pecas,
+      targetTotalPecas > 0 ? o.pecas / targetTotalPecas : 0,
+    ]);
+
+  if (ondaRows.length > 0) {
+    nextSummaryRow = applyExecutiveSectionTitle(
+      wsSummary,
+      nextSummaryRow,
+      summaryColCount,
+      'RESUMO POR GRUPO E ONDA (PEÇAS: MENOR → MAIOR)'
+    );
+    const ondaRes = addExecutiveTable(wsSummary, {
+      tableName: 'Tabela_Expedicao_Ondas',
+      startRow: nextSummaryRow,
+      columns: [
+        { name: 'Grupo', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 20 },
+        { name: 'Onda', kind: 'mono', minWidth: 15 },
+        { name: 'Tipo da Ordem', kind: 'text', minWidth: 20, maxWidth: 28 },
+        { name: 'Data', kind: 'center', minWidth: 14 },
+        { name: 'Status', kind: 'status', minWidth: 20 },
+        { name: 'PLTs', kind: 'number', totals: 'sum', minWidth: 10 },
+        { name: 'OLPNs', kind: 'number', totals: 'sum', minWidth: 11 },
+        { name: 'SKUs', kind: 'number', totals: 'sum', minWidth: 11 },
+        { name: 'Peças', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+        { name: '% Peças', kind: 'percent', totals: 'sum', minWidth: 12 },
+      ],
+      rows: ondaRows,
+    });
+    nextSummaryRow = ondaRes.nextRow;
+  }
+
+  // Seção 3: Resumo por Data (quando houver datas na planilha)
+  if (analytics.hasDateData) {
+    const dateAgg = new Map<
+      string,
+      {
+        iso: string;
+        label: string;
+        daysOld: number | null;
+        isPending: boolean;
+        plts: Set<string>;
+        olpns: Set<string>;
+        skus: Set<string>;
+        pecas: number;
+      }
+    >();
+    for (const p of targetPlts) {
+      const iso = p.oldestDateIso || '9999-99-99';
+      const label = p.dateLabel || 'Sem Data';
+      let acc = dateAgg.get(iso);
+      if (!acc) {
+        acc = {
+          iso,
+          label,
+          daysOld: p.daysOld,
+          isPending: p.isPending,
+          plts: new Set<string>(),
+          olpns: new Set<string>(),
+          skus: new Set<string>(),
+          pecas: 0,
+        };
+        dateAgg.set(iso, acc);
+      }
+      if (p.isPending) acc.isPending = true;
+      acc.plts.add(p.plt);
+      for (const o of p.olpns) {
+        acc.olpns.add(o.olpn);
+        for (const s of o.skus) acc.skus.add(s.sku);
+      }
+      acc.pecas += p.totalPecas;
+    }
+
+    const dateRows: (string | number)[][] = Array.from(dateAgg.values())
+      .sort((a, b) => a.iso.localeCompare(b.iso))
+      .map((d) => [
+        d.label,
+        d.daysOld !== null ? d.daysOld : '—',
+        d.isPending ? 'PENDENTE (> 5 dias)' : 'No Prazo',
+        d.plts.size,
+        d.olpns.size,
+        d.skus.size,
+        d.pecas,
+        targetTotalPecas > 0 ? d.pecas / targetTotalPecas : 0,
+      ]);
+
+    if (dateRows.length > 0) {
+      nextSummaryRow = applyExecutiveSectionTitle(
+        wsSummary,
+        nextSummaryRow,
+        8,
+        'RESUMO POR DATA (CRONOLÓGICO)'
+      );
+      addExecutiveTable(wsSummary, {
+        tableName: 'Tabela_Expedicao_Datas',
+        startRow: nextSummaryRow,
+        columns: [
+          { name: 'Data', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 16 },
+          { name: 'Dias', kind: 'center', minWidth: 10 },
+          { name: 'Status', kind: 'status', minWidth: 20 },
+          { name: 'PLTs', kind: 'number', totals: 'sum', minWidth: 12 },
+          { name: 'OLPNs', kind: 'number', totals: 'sum', minWidth: 12 },
+          { name: 'SKUs', kind: 'number', totals: 'sum', minWidth: 12 },
+          { name: 'Peças', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+          { name: '% Peças', kind: 'percent', totals: 'sum', minWidth: 12 },
+        ],
+        rows: dateRows,
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // ABA 3: BASE DETALHADA (Vínculo Completo PLT → OLPN → SKU)
+  // -------------------------------------------------------------------------
+  const wsBase = addExecutiveWorksheet(workbook, 'Base Detalhada', { freezeRow: 4 });
+  const linkRows: (string | number)[][] = [];
   for (const p of targetPlts) {
     for (const o of p.olpns) {
       for (const s of o.skus) {
-        linkRows.push({
-          Grupo: getExpedicaoOrderGroupLabel(p.orderGroup),
-          PLT: p.plt,
-          Onda: p.ondaLabel || '-',
-          'Tipo da Ordem': p.tipoOrdemLabel || '-',
-          Data: p.dateLabel || '-',
-          Dias: p.daysOld ?? '-',
-          Status: p.isPending ? 'PENDENTE (> 5 dias)' : 'No Prazo',
-          OLPN: o.olpn,
-          SKU: s.sku,
-          Peças: s.qty,
-        });
+        linkRows.push([
+          getExpedicaoOrderGroupLabel(p.orderGroup),
+          p.plt,
+          p.ondaLabel || '—',
+          p.tipoOrdemLabel || '—',
+          p.dateLabel || '—',
+          p.daysOld ?? '—',
+          p.isPending ? 'PENDENTE (> 5 dias)' : 'No Prazo',
+          o.olpn,
+          s.sku,
+          s.qty,
+        ]);
       }
     }
   }
-  const wsLink = XLSX.utils.json_to_sheet(
-    linkRows.length > 0
-      ? linkRows
-      : [
-          {
-            Grupo: '-',
-            PLT: '-',
-            Onda: '-',
-            'Tipo da Ordem': '-',
-            Data: '-',
-            Dias: '-',
-            Status: '-',
-            OLPN: '-',
-            SKU: '-',
-            Peças: 0,
-          },
-        ]
-  );
-  wsLink['!cols'] = [
-    { wch: 18 },
-    { wch: 22 },
-    { wch: 16 },
-    { wch: 20 },
-    { wch: 18 },
-    { wch: 8 },
-    { wch: 20 },
-    { wch: 22 },
-    { wch: 22 },
-    { wch: 14 },
-  ];
-  XLSX.utils.book_append_sheet(wb, wsLink, 'Vinculo PLT-OLPN-SKU');
 
-  const safeLabel = (snapshotLabel || 'expedicao')
-    .replace(/[^a-zA-Z0-9_-]+/g, '_')
-    .slice(0, 36);
+  applyExecutiveBanner(
+    wsBase,
+    10,
+    `EXPEDIÇÃO · ${scopeTitle} — BASE DETALHADA (PLT → OLPN → SKU)`,
+    `${subtitleBase}  |  ${linkRows.length.toLocaleString('pt-BR')} registros`,
+    accentHex
+  );
+
+  addExecutiveTable(wsBase, {
+    tableName: 'Tabela_Expedicao_Base',
+    startRow: 4,
+    columns: [
+      { name: 'Grupo', kind: 'bold', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 18 },
+      { name: 'PLT', kind: 'mono', minWidth: 18 },
+      { name: 'Onda', kind: 'mono', minWidth: 14 },
+      { name: 'Tipo da Ordem', kind: 'text', minWidth: 18 },
+      { name: 'Data', kind: 'center', minWidth: 13 },
+      { name: 'Dias', kind: 'center', minWidth: 8 },
+      { name: 'Status', kind: 'status', minWidth: 20 },
+      { name: 'OLPN', kind: 'mono', minWidth: 20 },
+      { name: 'SKU', kind: 'mono', minWidth: 20 },
+      { name: 'Peças', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+    ],
+    rows: linkRows,
+  });
+
   const suffix = onlyPending
     ? '_pendentes_5d'
     : filterGroup
       ? `_${filterGroup}`
-      : '';
-  XLSX.writeFile(wb, `expedicao${suffix}_${safeLabel}.xlsx`);
+      : '_cabide_b2b';
+  await downloadExecutiveWorkbook(workbook, `expedicao${suffix}_${safeLabel}.xlsx`);
 }
