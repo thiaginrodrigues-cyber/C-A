@@ -11,21 +11,67 @@ import {
 } from './excelParser';
 import {
   compileMappingLookup,
+  extractGeneralStockReportAnalytics,
   getReportDefaultIsoDate,
   mapDetailedCategoryToMacro,
   normalizeCategoryName,
   resolveEffectiveGeneralStockCategory,
   resolvePositionWithMapping,
 } from './generalStockEngine';
-import { getOngoingDayCutoffIso } from './snapshotStorage';
+import { formatIsoDatePtBr, getOngoingDayCutoffIso } from './snapshotStorage';
 import {
   classifyCalendarDateTier,
   type ActiveTimeAlertTier,
 } from './timeAlertTiers';
 
+export const MIN_ILPN_PER_PLT = 16;
+
+export interface LowIlpnPltItem {
+  plt: string;
+  positions: string[];
+  primaryPosition: string;
+  ruas: string[];
+  primaryRua: string;
+  ilpnCount: number;
+  missingToMin: number;
+  qtyL: number;
+  qtyM: number;
+  diff: number;
+  rowCount: number;
+}
+
+export interface PosicaoEstoqueLowIlpnReportStats {
+  reportId: string;
+  dateIso: string;
+  dateLabel: string;
+  hasPltIlpnData: boolean;
+  totalPlts: number;
+  belowMinCount: number;
+  atOrAboveMinCount: number;
+  belowMinPct: number;
+  belowMinPlts: LowIlpnPltItem[];
+  allPltIlpnCounts: Map<string, number>;
+}
+
+export type LowIlpnComparisonTrend = 'positive' | 'negative' | 'neutral' | 'unavailable';
+
+export interface PosicaoEstoqueLowIlpnComparison {
+  minIlpn: number;
+  current: PosicaoEstoqueLowIlpnReportStats;
+  previous: PosicaoEstoqueLowIlpnReportStats | null;
+  /** current.belowMinCount - previous.belowMinCount (negativo = redução = POSITIVO) */
+  delta: number | null;
+  deltaPct: number | null;
+  trend: LowIlpnComparisonTrend;
+  regularizedFromPrevCount: number;
+  persistedBelowCount: number;
+  newBelowCount: number;
+}
+
 export interface GeneralStockPositionExcelExportParams {
   category: GeneralStockCategorySummary;
   report: GeneralStockFileRecord;
+  previousReport?: GeneralStockFileRecord | null;
   mapping?: GeneralStockMappingConfig | null;
   viewMode?: 'macro' | 'detailed';
   reportDateLabel: string;
@@ -684,12 +730,285 @@ function buildConsolidatedPositionRows(
   );
 }
 
+/**
+ * Calcula quantos PLTs (Col. P) na categoria "Posição de estoque" possuem
+ * menos de 16 ILPNs distintos (Col. E) em um relatório de Estoque Geral.
+ */
+export function computePosicaoEstoqueLowIlpnStats(
+  report: GeneralStockFileRecord,
+  mapping?: GeneralStockMappingConfig | null,
+  options?: { selectedDateKeys?: string[] }
+): PosicaoEstoqueLowIlpnReportStats {
+  const dateIso = getReportDefaultIsoDate(report);
+  const dateLabel = formatIsoDatePtBr(dateIso);
+  const selectedDateKeys = options?.selectedDateKeys ?? [];
+  const selectedDaySet = new Set<string>(selectedDateKeys);
+
+  interface PltAgg {
+    ilpns: Set<string>;
+    positions: Set<string>;
+    ruas: Set<string>;
+    qtyL: number;
+    qtyM: number;
+    diff: number;
+    rowCount: number;
+  }
+
+  const pltMap = new Map<string, PltAgg>();
+  let hasPltIlpnData = false;
+
+  const pushRowToPlt = (
+    rawPlt: string | null | undefined,
+    rawIlpn: string | null | undefined,
+    rawPosition: string,
+    qtyL: number,
+    qtyM: number,
+    diff: number
+  ) => {
+    if (!isRealCode(rawPlt ?? undefined)) return;
+    const plt = (rawPlt as string).trim();
+    let agg = pltMap.get(plt);
+    if (!agg) {
+      agg = {
+        ilpns: new Set<string>(),
+        positions: new Set<string>(),
+        ruas: new Set<string>(),
+        qtyL: 0,
+        qtyM: 0,
+        diff: 0,
+        rowCount: 0,
+      };
+      pltMap.set(plt, agg);
+    }
+    if (isRealCode(rawIlpn ?? undefined)) {
+      agg.ilpns.add((rawIlpn as string).trim());
+    }
+    const cleanPos = (rawPosition || '').trim();
+    if (cleanPos && cleanPos !== '—') {
+      agg.positions.add(cleanPos);
+      const rua = extractRuaFromPosition(cleanPos);
+      if (rua !== '—') agg.ruas.add(rua);
+    }
+    agg.qtyL += qtyL;
+    agg.qtyM += qtyM;
+    agg.diff += diff;
+    agg.rowCount += 1;
+  };
+
+  // Caminho 1: Planilha bruta em memória
+  const sheet =
+    report?.workbook?.sheets?.[report.selectedSheetIndex] ?? report?.workbook?.sheets?.[0];
+  const sheetRows = sheet?.rows ?? [];
+
+  if (sheetRows.length > 0) {
+    hasPltIlpnData = true;
+    const analytics = extractGeneralStockReportAnalytics(
+      report,
+      mapping ?? null,
+      selectedDateKeys.length > 0 ? { selectedDateKeys } : undefined
+    );
+    const posCat = (analytics.categories || []).find(
+      (c) => c?.category === 'Posição de estoque'
+    );
+    const rows = posCat?.rows || [];
+    for (const row of rows) {
+      const rawSheetRow = sheetRows[row.rowNumber - 1];
+      const parsedPlt =
+        row.plt || (rawSheetRow ? normalizePltCode(rawSheetRow[PLT_COL_INDEX]) : null);
+      const parsedIlpn =
+        row.ilpn || (rawSheetRow ? normalizeIlpnCode(rawSheetRow[ILPN_COL_INDEX]) : null);
+      const qtyL = Number.isFinite(row.qtyL) ? row.qtyL : 0;
+      const qtyM = Number.isFinite(row.qtyM) ? row.qtyM : 0;
+      const diff = Number.isFinite(row.diff) ? row.diff : qtyL - qtyM;
+      if (qtyL < 0 || qtyM < 0 || diff < 0) continue;
+      pushRowToPlt(parsedPlt, parsedIlpn, row.rawPosition || '—', qtyL, qtyM, diff);
+    }
+  } else if (report.pltIlpnPacked && report.pltIlpnPacked.trim() !== '') {
+    // Caminho 2: Índice compactado pltIlpnPacked (nuvem / modo leitura)
+    hasPltIlpnData = true;
+    const compiledLookup = compileMappingLookup(mapping);
+    const categoryCache = new Map<string, string | null>();
+    const lines = report.pltIlpnPacked.split('\n');
+
+    const resolveDetailedCategory = (
+      rawPosition: string,
+      storedCatRaw: string
+    ): string | null => {
+      const cacheKey = `${rawPosition}\t${storedCatRaw}`;
+      if (categoryCache.has(cacheKey)) {
+        return categoryCache.get(cacheKey) ?? null;
+      }
+      const rawForLookup = rawPosition === '(Coluna C vazia)' ? '' : rawPosition;
+      const resolvedFromMapping = resolvePositionWithMapping(
+        rawForLookup,
+        compiledLookup,
+        true
+      ).category;
+      const storedCat = storedCatRaw ? normalizeCategoryName(storedCatRaw) : null;
+      const detailed = resolveEffectiveGeneralStockCategory(
+        rawForLookup,
+        resolvedFromMapping || storedCat
+      );
+      categoryCache.set(cacheKey, detailed);
+      return detailed;
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line) continue;
+      const parts = line.split('\t');
+      if (parts.length < 7) continue;
+
+      const rawPosition = parts[0] || '';
+      const storedCatRaw = (parts[10] || '').trim();
+      const detailedCategory = resolveDetailedCategory(rawPosition, storedCatRaw);
+      if (detailedCategory !== 'Posição de estoque') continue;
+
+      const dateKey = parts[1] || '';
+      if (selectedDaySet.size > 0 && !selectedDaySet.has(dateKey)) continue;
+
+      const rawPlt = (parts[3] || '').trim();
+      const rawIlpn = (parts[4] || '').trim();
+      const qtyL = Number(parts[5]) || 0;
+      const qtyM = Number(parts[6]) || 0;
+      const diff = qtyL - qtyM;
+      if (qtyL < 0 || qtyM < 0 || diff < 0) continue;
+
+      pushRowToPlt(rawPlt, rawIlpn, rawPosition, qtyL, qtyM, diff);
+    }
+  }
+
+  const allPltIlpnCounts = new Map<string, number>();
+  const belowMinPlts: LowIlpnPltItem[] = [];
+
+  for (const [plt, agg] of pltMap.entries()) {
+    const ilpnCount = agg.ilpns.size;
+    allPltIlpnCounts.set(plt, ilpnCount);
+    if (ilpnCount < MIN_ILPN_PER_PLT) {
+      const positions = Array.from(agg.positions).sort((a, b) =>
+        a.localeCompare(b, 'pt-BR', { numeric: true })
+      );
+      const ruas = Array.from(agg.ruas).sort((a, b) =>
+        a.localeCompare(b, 'pt-BR', { numeric: true })
+      );
+      belowMinPlts.push({
+        plt,
+        positions,
+        primaryPosition: positions[0] || '—',
+        ruas,
+        primaryRua: ruas[0] || '—',
+        ilpnCount,
+        missingToMin: Math.max(0, MIN_ILPN_PER_PLT - ilpnCount),
+        qtyL: agg.qtyL,
+        qtyM: agg.qtyM,
+        diff: agg.diff,
+        rowCount: agg.rowCount,
+      });
+    }
+  }
+
+  belowMinPlts.sort(
+    (a, b) =>
+      a.ilpnCount - b.ilpnCount ||
+      a.primaryPosition.localeCompare(b.primaryPosition, 'pt-BR', { numeric: true }) ||
+      a.plt.localeCompare(b.plt, 'pt-BR', { numeric: true })
+  );
+
+  const totalPlts = pltMap.size;
+  const belowMinCount = belowMinPlts.length;
+  const atOrAboveMinCount = Math.max(0, totalPlts - belowMinCount);
+  const belowMinPct = totalPlts > 0 ? (belowMinCount / totalPlts) * 100 : 0;
+
+  return {
+    reportId: report.id,
+    dateIso,
+    dateLabel,
+    hasPltIlpnData,
+    totalPlts,
+    belowMinCount,
+    atOrAboveMinCount,
+    belowMinPct,
+    belowMinPlts,
+    allPltIlpnCounts,
+  };
+}
+
+/**
+ * Compara a quantidade de PLTs abaixo de 16 ILPN na "Posição de estoque"
+ * entre o dia anterior e a data atual.
+ * Regra operacional: diminuir a quantidade de PLTs < 16 ILPN é POSITIVO.
+ */
+export function computePosicaoEstoqueLowIlpnComparison(
+  currentReport: GeneralStockFileRecord,
+  previousReport: GeneralStockFileRecord | null,
+  mapping?: GeneralStockMappingConfig | null,
+  options?: { selectedDateKeys?: string[] }
+): PosicaoEstoqueLowIlpnComparison {
+  const current = computePosicaoEstoqueLowIlpnStats(currentReport, mapping, {
+    selectedDateKeys: options?.selectedDateKeys,
+  });
+  const previous = previousReport
+    ? computePosicaoEstoqueLowIlpnStats(previousReport, mapping)
+    : null;
+
+  if (current.hasPltIlpnData && previous && previous.hasPltIlpnData) {
+    const delta = current.belowMinCount - previous.belowMinCount;
+    const deltaPct =
+      previous.belowMinCount > 0
+        ? (delta / previous.belowMinCount) * 100
+        : current.belowMinCount > 0
+          ? 100
+          : 0;
+    const trend: LowIlpnComparisonTrend =
+      delta < 0 ? 'positive' : delta > 0 ? 'negative' : 'neutral';
+
+    const prevBelowSet = new Set(previous.belowMinPlts.map((p) => p.plt));
+    const currBelowSet = new Set(current.belowMinPlts.map((p) => p.plt));
+
+    let persistedBelowCount = 0;
+    let newBelowCount = 0;
+    for (const plt of currBelowSet) {
+      if (prevBelowSet.has(plt)) persistedBelowCount++;
+      else newBelowCount++;
+    }
+    let regularizedFromPrevCount = 0;
+    for (const plt of prevBelowSet) {
+      if (!currBelowSet.has(plt)) regularizedFromPrevCount++;
+    }
+
+    return {
+      minIlpn: MIN_ILPN_PER_PLT,
+      current,
+      previous,
+      delta,
+      deltaPct,
+      trend,
+      regularizedFromPrevCount,
+      persistedBelowCount,
+      newBelowCount,
+    };
+  }
+
+  return {
+    minIlpn: MIN_ILPN_PER_PLT,
+    current,
+    previous,
+    delta: null,
+    deltaPct: null,
+    trend: 'unavailable',
+    regularizedFromPrevCount: 0,
+    persistedBelowCount: 0,
+    newBelowCount: 0,
+  };
+}
+
 export async function exportGeneralStockPositionToExcel(
   params: GeneralStockPositionExcelExportParams
 ): Promise<void> {
   const {
     category,
     report,
+    previousReport = null,
     mapping,
     viewMode = 'detailed',
     reportDateLabel,
@@ -1134,13 +1453,199 @@ export async function exportGeneralStockPositionToExcel(
 
   wsSummary.getRow(6).height = 14;
 
+  const isPosicaoEstoque = category.category === 'Posição de estoque';
+  const lowIlpnComparison = isPosicaoEstoque
+    ? computePosicaoEstoqueLowIlpnComparison(report, previousReport, mapping, {
+        selectedDateKeys,
+      })
+    : null;
+
+  let nextSummaryRow = 7;
+
+  // Bloco exclusivo para Posição de estoque: Comparativo PLTs inferior a 16 ILPN (Dia Anterior vs Data Atual)
+  if (lowIlpnComparison) {
+    wsSummary.mergeCells(nextSummaryRow, 1, nextSummaryRow, summaryColCount);
+    const compTitle = wsSummary.getCell(nextSummaryRow, 1);
+    compTitle.value = `COMPARATIVO · PLTs INFERIOR A ${MIN_ILPN_PER_PLT} ILPN (MÍNIMO OPERACIONAL: ${MIN_ILPN_PER_PLT} ILPNs/PLT · REDUÇÃO = POSITIVO)`;
+    compTitle.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FF0F172A' } };
+    compTitle.alignment = { vertical: 'middle', horizontal: 'left' };
+    wsSummary.getRow(nextSummaryRow).height = 22;
+
+    const compHeaderRow = nextSummaryRow + 1;
+    const compHeaders = [
+      'Referência',
+      'Data',
+      'Total PLTs',
+      `PLTs < ${MIN_ILPN_PER_PLT} ILPN`,
+      `PLTs ≥ ${MIN_ILPN_PER_PLT} ILPN`,
+      `% < ${MIN_ILPN_PER_PLT} ILPN`,
+      'Variação (vs Dia Anterior)',
+      'Resultado',
+    ];
+    compHeaders.forEach((h, i) => {
+      wsSummary.getCell(compHeaderRow, i + 1).value = h;
+    });
+    styleTableHeaderRow(wsSummary, compHeaderRow, summaryColCount);
+    wsSummary.getCell(compHeaderRow, 2).alignment = { vertical: 'middle', horizontal: 'center' };
+    for (let c = 3; c <= 7; c++) {
+      wsSummary.getCell(compHeaderRow, c).alignment = { vertical: 'middle', horizontal: 'right' };
+    }
+    wsSummary.getCell(compHeaderRow, 8).alignment = { vertical: 'middle', horizontal: 'center' };
+
+    const prevStats = lowIlpnComparison.previous;
+    const currStats = lowIlpnComparison.current;
+
+    const prevRowIdx = compHeaderRow + 1;
+    const currRowIdx = compHeaderRow + 2;
+
+    const formatDeltaLabel = (delta: number | null, deltaPct: number | null): string => {
+      if (delta === null) return '—';
+      const sign = delta > 0 ? '+' : '';
+      const pctStr =
+        deltaPct !== null && Number.isFinite(deltaPct)
+          ? ` (${delta > 0 ? '+' : ''}${deltaPct.toFixed(1).replace('.', ',')}%)`
+          : '';
+      return `${sign}${delta.toLocaleString('pt-BR')} PLTs${pctStr}`;
+    };
+
+    const statusLabel =
+      lowIlpnComparison.trend === 'positive'
+        ? 'POSITIVO (Reduziu)'
+        : lowIlpnComparison.trend === 'negative'
+          ? 'NEGATIVO (Aumentou)'
+          : lowIlpnComparison.trend === 'neutral'
+            ? 'ESTÁVEL (0)'
+            : 'SEM BASE ANTERIOR';
+
+    const compRowsData: {
+      rowIdx: number;
+      values: (string | number)[];
+      isCurrent: boolean;
+      hasData: boolean;
+    }[] = [
+      {
+        rowIdx: prevRowIdx,
+        isCurrent: false,
+        hasData: Boolean(prevStats?.hasPltIlpnData),
+        values: prevStats?.hasPltIlpnData
+          ? [
+              'Dia Anterior',
+              prevStats.dateLabel,
+              prevStats.totalPlts,
+              prevStats.belowMinCount,
+              prevStats.atOrAboveMinCount,
+              prevStats.belowMinPct / 100,
+              'Base comparativa',
+              'Referência',
+            ]
+          : [
+              'Dia Anterior',
+              prevStats ? prevStats.dateLabel : '—',
+              0,
+              0,
+              0,
+              0,
+              'Sem base PLT/ILPN',
+              'Indisponível',
+            ],
+      },
+      {
+        rowIdx: currRowIdx,
+        isCurrent: true,
+        hasData: currStats.hasPltIlpnData,
+        values: [
+          'Data Atual',
+          currStats.dateLabel,
+          currStats.totalPlts,
+          currStats.belowMinCount,
+          currStats.atOrAboveMinCount,
+          currStats.belowMinPct / 100,
+          formatDeltaLabel(lowIlpnComparison.delta, lowIlpnComparison.deltaPct),
+          statusLabel,
+        ],
+      },
+    ];
+
+    for (const item of compRowsData) {
+      const row = wsSummary.getRow(item.rowIdx);
+      row.height = 22;
+      item.values.forEach((v, idx) => {
+        const c = idx + 1;
+        const cell = row.getCell(c);
+        cell.value = v;
+        applyThinBorder(cell, BORDER_COLOR);
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: item.isCurrent ? 'FFFFFFFF' : `FF${ZEBRA_BG}` },
+        };
+        if (c === 1) {
+          cell.font = {
+            name: 'Calibri',
+            size: 10,
+            bold: true,
+            color: { argb: item.isCurrent ? 'FF0F172A' : 'FF475569' },
+          };
+          cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        } else if (c === 2) {
+          cell.font = { name: 'Calibri', size: 10, bold: item.isCurrent, color: { argb: 'FF334155' } };
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        } else if (c === 3 || c === 4 || c === 5) {
+          cell.numFmt = '#,##0';
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          cell.font = {
+            name: 'Calibri',
+            size: 10.5,
+            bold: c === 4,
+            color: {
+              argb: !item.hasData
+                ? 'FF94A3B8'
+                : c === 4
+                  ? 'FF0F172A'
+                  : 'FF334155',
+            },
+          };
+        } else if (c === 6) {
+          cell.numFmt = '0.0%';
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          cell.font = { name: 'Calibri', size: 10, color: { argb: item.hasData ? 'FF334155' : 'FF94A3B8' } };
+        } else if (c === 7) {
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          if (item.isCurrent && lowIlpnComparison.trend === 'positive') {
+            cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF166534' } };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
+          } else if (item.isCurrent && lowIlpnComparison.trend === 'negative') {
+            cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF991B1B' } };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+          } else {
+            cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF475569' } };
+          }
+        } else if (c === 8) {
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+          if (item.isCurrent && lowIlpnComparison.trend === 'positive') {
+            cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF166534' } };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
+          } else if (item.isCurrent && lowIlpnComparison.trend === 'negative') {
+            cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF991B1B' } };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+          } else {
+            cell.font = { name: 'Calibri', size: 10, bold: item.isCurrent, color: { argb: 'FF475569' } };
+          }
+        }
+      });
+    }
+
+    wsSummary.getRow(currRowIdx + 1).height = 14;
+    nextSummaryRow = currRowIdx + 2;
+  }
+
   // Section 1: Resumo por Posição (Menor → Maior)
-  wsSummary.mergeCells(7, 1, 7, summaryColCount);
-  const sec1 = wsSummary.getCell(7, 1);
+  wsSummary.mergeCells(nextSummaryRow, 1, nextSummaryRow, summaryColCount);
+  const sec1 = wsSummary.getCell(nextSummaryRow, 1);
   sec1.value = 'RESUMO POR POSIÇÃO (QUANTIDADE: MENOR → MAIOR)';
   sec1.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FF0F172A' } };
   sec1.alignment = { vertical: 'middle', horizontal: 'left' };
-  wsSummary.getRow(7).height = 22;
+  wsSummary.getRow(nextSummaryRow).height = 22;
 
   const posHeaders = ['Posição', 'RUA', 'PLTs', 'ILPNs', 'Quantidade', colMTitle, colNTitle, '% na Fase'];
   const posTableRows: (string | number)[][] =
@@ -1157,7 +1662,7 @@ export async function exportGeneralStockPositionToExcel(
         ])
       : [['Nenhuma posição', '—', 0, 0, 0, 0, 0, 0]];
 
-  const posTableStart = 8;
+  const posTableStart = nextSummaryRow + 1;
   wsSummary.addTable({
     name: 'Tabela_Resumo_Posicoes',
     ref: `A${posTableStart}`,
@@ -1328,9 +1833,373 @@ export async function exportGeneralStockPositionToExcel(
     styleTotalsRow(wsSummary, dateLastData + 1, summaryColCount, [4, 5, 6, 7], [8]);
   }
 
-  [24, 13, 15, 16, 18, 18, 18, 22].forEach((w, idx) => {
+  [24, 15, 16, 18, 18, 18, 24, 24].forEach((w, idx) => {
     wsSummary.getColumn(idx + 1).width = w;
   });
+
+  // =========================================================================
+  // ABA DEDICADA (somente Posição de estoque): PLTs < 16 ILPN (Comparativo + Detalhamento)
+  // =========================================================================
+  if (lowIlpnComparison) {
+    const wsLowIlpn = workbook.addWorksheet(`PLTs abaixo ${MIN_ILPN_PER_PLT} ILPN`, {
+      views: [{ state: 'frozen', ySplit: 9, showGridLines: true }],
+      pageSetup: {
+        orientation: 'landscape',
+        fitToPage: true,
+        fitToWidth: 1,
+        fitToHeight: 0,
+      },
+    });
+
+    const lowHeaders = [
+      'Posição',
+      'RUA',
+      'PLT',
+      'Qtd ILPNs',
+      `Mínimo (${MIN_ILPN_PER_PLT})`,
+      `Faltam p/ ${MIN_ILPN_PER_PLT}`,
+      'ILPNs Dia Anterior',
+      'Situação (vs Dia Anterior)',
+      'Quantidade',
+      colMTitle,
+      colNTitle,
+    ];
+    const lowColCount = lowHeaders.length;
+    const prevStats = lowIlpnComparison.previous;
+    const currStats = lowIlpnComparison.current;
+    const hasPrevComparison = Boolean(
+      currStats.hasPltIlpnData && prevStats && prevStats.hasPltIlpnData
+    );
+
+    const deltaSummaryText =
+      lowIlpnComparison.delta !== null
+        ? `${lowIlpnComparison.delta > 0 ? '+' : ''}${lowIlpnComparison.delta.toLocaleString('pt-BR')} PLTs (${
+            lowIlpnComparison.trend === 'positive'
+              ? 'POSITIVO · Redução'
+              : lowIlpnComparison.trend === 'negative'
+                ? 'NEGATIVO · Aumento'
+                : 'ESTÁVEL'
+          })`
+        : 'Sem base anterior para comparativo';
+
+    applyBanner(
+      wsLowIlpn,
+      lowColCount,
+      `POSIÇÃO DE ESTOQUE · PLTs INFERIOR A ${MIN_ILPN_PER_PLT} ILPN (COMPARATIVO DIÁRIO)`,
+      `Atual: ${currStats.dateLabel} (${currStats.belowMinCount.toLocaleString('pt-BR')} PLTs < ${MIN_ILPN_PER_PLT})  |  Anterior: ${
+        prevStats ? prevStats.dateLabel : '—'
+      } (${prevStats?.hasPltIlpnData ? prevStats.belowMinCount.toLocaleString('pt-BR') : '—'})  |  Variação: ${deltaSummaryText}`,
+      accentBarHex
+    );
+
+    // Mini-cards de comparativo (Linhas 4-5)
+    const lowKpiCards: {
+      colStart: number;
+      colEnd: number;
+      label: string;
+      value: string | number;
+      numFmt?: string;
+      tone?: 'positive' | 'negative' | 'neutral';
+    }[] = [
+      {
+        colStart: 1,
+        colEnd: 2,
+        label: `DIA ANTERIOR (${prevStats ? prevStats.dateLabel : '—'})`,
+        value: prevStats?.hasPltIlpnData ? prevStats.belowMinCount : '—',
+        numFmt: prevStats?.hasPltIlpnData ? '#,##0' : undefined,
+      },
+      {
+        colStart: 3,
+        colEnd: 4,
+        label: `DATA ATUAL (${currStats.dateLabel})`,
+        value: currStats.hasPltIlpnData ? currStats.belowMinCount : '—',
+        numFmt: currStats.hasPltIlpnData ? '#,##0' : undefined,
+      },
+      {
+        colStart: 5,
+        colEnd: 6,
+        label: 'VARIAÇÃO (MENOR = POSITIVO)',
+        value:
+          lowIlpnComparison.delta !== null
+            ? `${lowIlpnComparison.delta > 0 ? '+' : ''}${lowIlpnComparison.delta.toLocaleString('pt-BR')} (${
+                lowIlpnComparison.trend === 'positive'
+                  ? 'POSITIVO'
+                  : lowIlpnComparison.trend === 'negative'
+                    ? 'NEGATIVO'
+                    : 'ESTÁVEL'
+              })`
+            : 'Sem comparativo',
+        tone:
+          lowIlpnComparison.trend === 'positive'
+            ? 'positive'
+            : lowIlpnComparison.trend === 'negative'
+              ? 'negative'
+              : 'neutral',
+      },
+      {
+        colStart: 7,
+        colEnd: 7,
+        label: 'TOTAL PLTs (ATUAL)',
+        value: currStats.totalPlts,
+        numFmt: '#,##0',
+      },
+      {
+        colStart: 8,
+        colEnd: 8,
+        label: `% < ${MIN_ILPN_PER_PLT} ILPN`,
+        value: currStats.belowMinPct / 100,
+        numFmt: '0.0%',
+      },
+      {
+        colStart: 9,
+        colEnd: 9,
+        label: 'REGULARIZADOS',
+        value: hasPrevComparison ? lowIlpnComparison.regularizedFromPrevCount : '—',
+        numFmt: hasPrevComparison ? '#,##0' : undefined,
+        tone: hasPrevComparison && lowIlpnComparison.regularizedFromPrevCount > 0 ? 'positive' : 'neutral',
+      },
+      {
+        colStart: 10,
+        colEnd: 10,
+        label: `PERMANECEM < ${MIN_ILPN_PER_PLT}`,
+        value: hasPrevComparison ? lowIlpnComparison.persistedBelowCount : '—',
+        numFmt: hasPrevComparison ? '#,##0' : undefined,
+      },
+      {
+        colStart: 11,
+        colEnd: 11,
+        label: `NOVOS < ${MIN_ILPN_PER_PLT}`,
+        value: hasPrevComparison ? lowIlpnComparison.newBelowCount : '—',
+        numFmt: hasPrevComparison ? '#,##0' : undefined,
+        tone: hasPrevComparison && lowIlpnComparison.newBelowCount > 0 ? 'negative' : 'neutral',
+      },
+    ];
+
+    wsLowIlpn.getRow(4).height = 18;
+    wsLowIlpn.getRow(5).height = 28;
+    for (const card of lowKpiCards) {
+      if (card.colEnd > card.colStart) {
+        wsLowIlpn.mergeCells(4, card.colStart, 4, card.colEnd);
+        wsLowIlpn.mergeCells(5, card.colStart, 5, card.colEnd);
+      }
+      const lblCell = wsLowIlpn.getCell(4, card.colStart);
+      lblCell.value = card.label;
+      lblCell.font = { name: 'Calibri', size: 8.5, bold: true, color: { argb: 'FF475569' } };
+      lblCell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: `FF${SUBHEADER_BG}` },
+      };
+      lblCell.alignment = { vertical: 'middle', horizontal: 'center' };
+
+      const valCell = wsLowIlpn.getCell(5, card.colStart);
+      valCell.value = card.value;
+      if (card.numFmt) valCell.numFmt = card.numFmt;
+      const valBg =
+        card.tone === 'positive'
+          ? 'FFDCFCE7'
+          : card.tone === 'negative'
+            ? 'FFFEE2E2'
+            : 'FFFFFFFF';
+      const valColor =
+        card.tone === 'positive'
+          ? 'FF166534'
+          : card.tone === 'negative'
+            ? 'FF991B1B'
+            : 'FF0F172A';
+      valCell.font = { name: 'Calibri', size: 12.5, bold: true, color: { argb: valColor } };
+      valCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: valBg } };
+      valCell.alignment = { vertical: 'middle', horizontal: 'center' };
+
+      for (let c = card.colStart; c <= card.colEnd; c++) {
+        wsLowIlpn.getCell(4, c).border = {
+          top: { style: 'thin', color: { argb: `FF${BORDER_COLOR}` } },
+          left: { style: 'thin', color: { argb: `FF${BORDER_COLOR}` } },
+          right: { style: 'thin', color: { argb: `FF${BORDER_COLOR}` } },
+        };
+        wsLowIlpn.getCell(5, c).border = {
+          bottom: { style: 'medium', color: { argb: `FF${accentBarHex}` } },
+          left: { style: 'thin', color: { argb: `FF${BORDER_COLOR}` } },
+          right: { style: 'thin', color: { argb: `FF${BORDER_COLOR}` } },
+        };
+      }
+    }
+
+    wsLowIlpn.getRow(6).height = 10;
+
+    wsLowIlpn.mergeCells(7, 1, 7, lowColCount);
+    const lowListTitle = wsLowIlpn.getCell(7, 1);
+    lowListTitle.value = `RELAÇÃO DE PLTs COM MENOS DE ${MIN_ILPN_PER_PLT} ILPNs — DATA ATUAL (${currStats.dateLabel}) · ORDENADO POR MENOR QTD DE ILPNs`;
+    lowListTitle.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF0F172A' } };
+    lowListTitle.alignment = { vertical: 'middle', horizontal: 'left' };
+    wsLowIlpn.getRow(7).height = 20;
+    wsLowIlpn.getRow(8).height = 6;
+
+    const prevCountsMap = prevStats?.hasPltIlpnData ? prevStats.allPltIlpnCounts : null;
+    const lowTableRows: (string | number)[][] =
+      currStats.belowMinPlts.length > 0
+        ? currStats.belowMinPlts.map((item) => {
+            const prevIlpnCount = prevCountsMap ? prevCountsMap.get(item.plt) : undefined;
+            let situacao = 'Sem comparativo';
+            if (prevCountsMap) {
+              if (prevIlpnCount === undefined) {
+                situacao = `Novo < ${MIN_ILPN_PER_PLT}`;
+              } else if (prevIlpnCount < MIN_ILPN_PER_PLT) {
+                situacao = `Permaneceu < ${MIN_ILPN_PER_PLT}`;
+              } else {
+                situacao = `Caiu p/ < ${MIN_ILPN_PER_PLT}`;
+              }
+            }
+            return [
+              item.positions.length > 1
+                ? `${item.primaryPosition} (+${item.positions.length - 1})`
+                : item.primaryPosition,
+              item.primaryRua,
+              item.plt,
+              item.ilpnCount,
+              MIN_ILPN_PER_PLT,
+              item.missingToMin,
+              prevIlpnCount !== undefined ? prevIlpnCount : '—',
+              situacao,
+              item.qtyL,
+              item.qtyM,
+              item.diff,
+            ];
+          })
+        : [
+            [
+              currStats.hasPltIlpnData
+                ? `Nenhum PLT abaixo de ${MIN_ILPN_PER_PLT} ILPNs`
+                : 'Base PLT/ILPN indisponível',
+              '—',
+              '—',
+              0,
+              MIN_ILPN_PER_PLT,
+              0,
+              '—',
+              '—',
+              0,
+              0,
+              0,
+            ],
+          ];
+
+    const lowTableStart = 9;
+    const lowSumCols = [4, 6, 9, 10, 11];
+    wsLowIlpn.addTable({
+      name: 'Tabela_PLTs_Abaixo_16_ILPN',
+      ref: `A${lowTableStart}`,
+      headerRow: true,
+      totalsRow: true,
+      style: {
+        theme: 'TableStyleMedium2',
+        showRowStripes: true,
+        showFirstColumn: false,
+        showLastColumn: false,
+      },
+      columns: lowHeaders.map((name, idx) => {
+        const c = idx + 1;
+        if (c === 1) return { name, filterButton: true, totalsRowLabel: 'TOTAL GERAL' };
+        if (c === 3) return { name, filterButton: true, totalsRowFunction: 'count' };
+        if (lowSumCols.includes(c)) return { name, filterButton: true, totalsRowFunction: 'sum' };
+        return { name, filterButton: true };
+      }),
+      rows: lowTableRows,
+    });
+
+    styleTableHeaderRow(wsLowIlpn, lowTableStart, lowColCount);
+    wsLowIlpn.getCell(lowTableStart, 2).alignment = { vertical: 'middle', horizontal: 'center' };
+    wsLowIlpn.getCell(lowTableStart, 8).alignment = { vertical: 'middle', horizontal: 'center' };
+    [4, 5, 6, 7, 9, 10, 11].forEach((cIdx) => {
+      wsLowIlpn.getCell(lowTableStart, cIdx).alignment = { vertical: 'middle', horizontal: 'right' };
+    });
+
+    const lowFirstData = lowTableStart + 1;
+    const lowLastData = lowFirstData + lowTableRows.length - 1;
+    for (let r = lowFirstData; r <= lowLastData; r++) {
+      const row = wsLowIlpn.getRow(r);
+      row.height = 20;
+      const isEven = (r - lowFirstData) % 2 === 1;
+      for (let c = 1; c <= lowColCount; c++) {
+        const cell = row.getCell(c);
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: isEven ? `FF${ZEBRA_BG}` : 'FFFFFFFF' },
+        };
+        applyThinBorder(cell, BORDER_COLOR);
+        cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF1E293B' } };
+        cell.alignment = { vertical: 'middle', horizontal: 'left' };
+
+        if (c === 1) {
+          cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF0F172A' } };
+        } else if (c === 2) {
+          const txt = String(cell.value ?? '');
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+          cell.font =
+            txt === '—'
+              ? { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF94A3B8' } }
+              : { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF1E293B' } };
+        } else if (c === 3) {
+          cell.font = { name: 'Consolas', size: 9.5, bold: true, color: { argb: 'FF0F172A' } };
+        } else if (c === 4) {
+          cell.numFmt = '#,##0';
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFB91C1C' } };
+        } else if (c === 5 || c === 6) {
+          cell.numFmt = '#,##0';
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          cell.font = {
+            name: 'Calibri',
+            size: 10,
+            bold: c === 6,
+            color: { argb: c === 6 ? 'FF9A3412' : 'FF64748B' },
+          };
+        } else if (c === 7) {
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          if (typeof cell.value === 'number') {
+            cell.numFmt = '#,##0';
+            cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' } };
+          } else {
+            cell.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF94A3B8' } };
+          }
+        } else if (c === 8) {
+          const txt = String(cell.value ?? '');
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+          if (txt.startsWith('Novo') || txt.startsWith('Caiu')) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+            cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF991B1B' } };
+          } else if (txt.startsWith('Permaneceu')) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+            cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF92400E' } };
+          } else {
+            cell.font = { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF64748B' } };
+          }
+        } else if (c === 9 || c === 10 || c === 11) {
+          cell.numFmt = '#,##0';
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          cell.font = {
+            name: 'Calibri',
+            size: 10,
+            bold: c === 9,
+            color: { argb: c === 9 ? 'FF0F172A' : 'FF334155' },
+          };
+        }
+      }
+    }
+
+    styleTotalsRow(wsLowIlpn, lowLastData + 1, lowColCount, [3, 4, 6, 9, 10, 11]);
+
+    const lowWidths = computeColumnWidths(
+      lowHeaders,
+      lowTableRows,
+      [20, 12, 18, 12, 13, 14, 18, 22, 15, 15, 16],
+      [30, 16, 24, 16, 16, 18, 22, 26, 20, 20, 22]
+    );
+    lowWidths.forEach((w, idx) => {
+      wsLowIlpn.getColumn(idx + 1).width = w;
+    });
+  }
 
   // =========================================================================
   // ABA 3: BASE ILPNs (Posição, RUA, Data, PLT [P], ILPN [E], Commodities [G], Departamento [K])

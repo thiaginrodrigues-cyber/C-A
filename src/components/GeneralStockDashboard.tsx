@@ -4,13 +4,18 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Download,
   Eye,
   FileSpreadsheet,
   Loader2,
+  Minus,
   Search,
   ShieldAlert,
+  TrendingDown,
+  TrendingUp,
   Upload,
   X,
 } from 'lucide-react';
@@ -21,7 +26,11 @@ import {
   type GeneralStockMappingConfig,
 } from '../types/warehouse';
 import { exportRowsToXlsx, formatPtBrNumber } from '../utils/excelParser';
-import { exportGeneralStockPositionToExcel } from '../utils/generalStockPositionExcelExport';
+import {
+  computePosicaoEstoqueLowIlpnComparison,
+  exportGeneralStockPositionToExcel,
+  MIN_ILPN_PER_PLT,
+} from '../utils/generalStockPositionExcelExport';
 import { exportGeneralStockMappingToExcel } from '../utils/tabExcelExport';
 import {
   extractGeneralStockReportAnalytics,
@@ -103,6 +112,10 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
   const [tierModalSearch, setTierModalSearch] = useState('');
   const [tierModalPhaseFilter, setTierModalPhaseFilter] = useState<GeneralStockCategory | 'ALL'>('ALL');
   const [isExportingPositionExcel, setIsExportingPositionExcel] = useState(false);
+  const [isLoadingPreviousReportDetail, setIsLoadingPreviousReportDetail] = useState(false);
+  const [lowIlpnSearch, setLowIlpnSearch] = useState('');
+  const [showLowIlpnTable, setShowLowIlpnTable] = useState(true);
+  const [showAllLowIlpnRows, setShowAllLowIlpnRows] = useState(false);
 
   const openTierModal = (tierKey: ActiveTimeAlertTier) => {
     setTierModalSearch('');
@@ -123,9 +136,42 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
     return activeReport || (reports && reports.length > 0 ? reports[reports.length - 1] : null);
   }, [activeReport, reports]);
 
+  const previousReport = useMemo(() => {
+    if (!effectiveReport) return null;
+    const pool = historyReports && historyReports.length > 0 ? historyReports : reports || [];
+    const currentIso = getReportDefaultIsoDate(effectiveReport);
+    let best: GeneralStockFileRecord | null = null;
+    let bestIso = '';
+
+    for (const r of pool) {
+      if (!r || r.id === effectiveReport.id) continue;
+      const iso = getReportDefaultIsoDate(r);
+      if (!iso || iso >= currentIso) continue;
+      if (!best || iso > bestIso) {
+        best = r;
+        bestIso = iso;
+      } else if (iso === bestIso) {
+        const currHasDetail = Boolean(
+          r.pltIlpnPacked || r.workbook?.sheets?.[r.selectedSheetIndex ?? 0]?.rows?.length
+        );
+        const bestHasDetail = Boolean(
+          best.pltIlpnPacked || best.workbook?.sheets?.[best.selectedSheetIndex ?? 0]?.rows?.length
+        );
+        if (
+          (currHasDetail && !bestHasDetail) ||
+          (currHasDetail === bestHasDetail && (r.uploadedAtIso || '') > (best.uploadedAtIso || ''))
+        ) {
+          best = r;
+        }
+      }
+    }
+    return best;
+  }, [effectiveReport, historyReports, reports]);
+
   const onEnsureReportDetailRef = useRef(onEnsureReportDetail);
   onEnsureReportDetailRef.current = onEnsureReportDetail;
   const attemptedDetailSigRef = useRef<string>('');
+  const attemptedPrevDetailSigRef = useRef<string>('');
 
   useEffect(() => {
     const ensureFn = onEnsureReportDetailRef.current;
@@ -152,6 +198,34 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
     effectiveReport?.id,
     effectiveReport?.cloudDetailMeta?.sig,
     effectiveReport?.pltIlpnPacked,
+  ]);
+
+  // Hidrata sob demanda o relatório do dia anterior ao abrir o olho da "Posição de estoque"
+  useEffect(() => {
+    const ensureFn = onEnsureReportDetailRef.current;
+    if (auditCategoryKey !== 'Posição de estoque' || !previousReport || !ensureFn) return;
+    if (!previousReport.cloudDetailMeta || previousReport.cloudDetailMeta.chunkCount <= 0) return;
+    const hasRawSheetRows = Boolean(
+      previousReport.workbook?.sheets?.[previousReport.selectedSheetIndex ?? 0]?.rows?.length
+    );
+    const hasPackedIndex = Boolean(previousReport.pltIlpnPacked && previousReport.pltIlpnPacked.trim() !== '');
+    if (hasRawSheetRows || hasPackedIndex) return;
+    const attemptKey = `${previousReport.id}::${previousReport.cloudDetailMeta.sig}`;
+    if (attemptedPrevDetailSigRef.current === attemptKey) return;
+    attemptedPrevDetailSigRef.current = attemptKey;
+    let cancelled = false;
+    setIsLoadingPreviousReportDetail(true);
+    void ensureFn(previousReport).finally(() => {
+      if (!cancelled) setIsLoadingPreviousReportDetail(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    auditCategoryKey,
+    previousReport?.id,
+    previousReport?.cloudDetailMeta?.sig,
+    previousReport?.pltIlpnPacked,
   ]);
 
   const reportKey = effectiveReport?.id || '';
@@ -243,6 +317,27 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
     if (!auditCategoryKey || !analytics?.categories) return null;
     return (analytics.categories || []).find((c) => c?.category === auditCategoryKey) || null;
   }, [auditCategoryKey, analytics]);
+
+  const posicaoLowIlpnComparison = useMemo(() => {
+    if (auditCategory?.category !== 'Posição de estoque' || !effectiveReport) return null;
+    return computePosicaoEstoqueLowIlpnComparison(effectiveReport, previousReport, mapping, {
+      selectedDateKeys,
+    });
+  }, [auditCategory?.category, effectiveReport, previousReport, mapping, selectedDateKeys]);
+
+  const filteredLowIlpnPlts = useMemo(() => {
+    if (!posicaoLowIlpnComparison) return [];
+    const list = posicaoLowIlpnComparison.current.belowMinPlts;
+    const q = normalizePlainText(lowIlpnSearch);
+    if (!q) return list;
+    return list.filter(
+      (item) =>
+        normalizePlainText(item.plt).includes(q) ||
+        normalizePlainText(item.primaryPosition).includes(q) ||
+        normalizePlainText(item.primaryRua).includes(q) ||
+        item.positions.some((p) => normalizePlainText(p).includes(q))
+    );
+  }, [posicaoLowIlpnComparison, lowIlpnSearch]);
 
   const filteredMappingRules = useMemo(() => {
     if (!mapping) return [];
@@ -504,9 +599,27 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
         }
       }
 
+      let previousReportForExport = previousReport;
+      if (
+        auditCategory.category === 'Posição de estoque' &&
+        previousReport &&
+        onEnsureReportDetail &&
+        previousReport.cloudDetailMeta &&
+        previousReport.cloudDetailMeta.chunkCount > 0 &&
+        !previousReport.pltIlpnPacked &&
+        !(previousReport.workbook?.sheets?.[previousReport.selectedSheetIndex ?? 0]?.rows?.length)
+      ) {
+        const hydratedPrev = await onEnsureReportDetail(previousReport);
+        if (hydratedPrev) {
+          previousReportForExport = hydratedPrev;
+        }
+      }
+
       await exportGeneralStockPositionToExcel({
         category: auditCategory,
         report: reportForExport,
+        previousReport:
+          auditCategory.category === 'Posição de estoque' ? previousReportForExport : null,
         mapping,
         viewMode,
         reportDateLabel: formatIsoDatePtBr(reportIso),
@@ -1129,7 +1242,9 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
           onClick={() => setAuditCategoryKey(null)}
         >
           <div
-            className="flex h-full w-full max-w-2xl flex-col border-l border-white/10 bg-[#101217] text-slate-100 shadow-2xl"
+            className={`flex h-full w-full flex-col border-l border-white/10 bg-[#101217] text-slate-100 shadow-2xl ${
+              auditCategory.category === 'Posição de estoque' ? 'max-w-3xl' : 'max-w-2xl'
+            }`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-4 border-b border-white/10 px-6 py-4">
@@ -1221,6 +1336,327 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
             })()}
 
             <div className="flex-1 space-y-6 overflow-auto p-6">
+              {auditCategory.category === 'Posição de estoque' && posicaoLowIlpnComparison && (
+                <div className="rounded-xl border border-white/10 bg-[#0B0D11]/90 p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-mono text-[10.5px] font-semibold tracking-wider text-slate-300">
+                        PLTs ABAIXO DE {MIN_ILPN_PER_PLT} ILPN · COMPARATIVO DIÁRIO
+                      </div>
+                      <div className="mt-0.5 font-mono text-[10.5px] text-slate-500">
+                        Mínimo operacional: {MIN_ILPN_PER_PLT} ILPNs/PLT · Redução = Positivo
+                      </div>
+                    </div>
+
+                    {isLoadingPreviousReportDetail ? (
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-cyan-400/25 bg-cyan-500/10 px-2.5 py-1 font-mono text-[10.5px] text-cyan-200">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        Carregando dia anterior...
+                      </span>
+                    ) : posicaoLowIlpnComparison.trend === 'positive' ? (
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-1 font-mono text-[10.5px] font-semibold text-emerald-300">
+                        <TrendingDown className="h-3.5 w-3.5" />
+                        POSITIVO · Reduziu {formatPtBrNumber(Math.abs(posicaoLowIlpnComparison.delta ?? 0))} PLTs
+                      </span>
+                    ) : posicaoLowIlpnComparison.trend === 'negative' ? (
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-rose-400/35 bg-rose-500/15 px-2.5 py-1 font-mono text-[10.5px] font-semibold text-rose-300">
+                        <TrendingUp className="h-3.5 w-3.5" />
+                        NEGATIVO · Aumentou +{formatPtBrNumber(Math.abs(posicaoLowIlpnComparison.delta ?? 0))} PLTs
+                      </span>
+                    ) : posicaoLowIlpnComparison.trend === 'neutral' ? (
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/[0.06] px-2.5 py-1 font-mono text-[10.5px] font-semibold text-slate-300">
+                        <Minus className="h-3.5 w-3.5" />
+                        ESTÁVEL · 0 variação
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {/* 3 Cards de Comparativo: Dia Anterior | Data Atual | Variação */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    {/* Dia Anterior */}
+                    <div className="rounded-lg border border-white/[0.08] bg-[#131720] px-3.5 py-3">
+                      <div className="flex items-center justify-between gap-2 font-mono text-[10px] tracking-wider text-slate-400">
+                        <span>DIA ANTERIOR</span>
+                        <span className="text-slate-500">
+                          {posicaoLowIlpnComparison.previous
+                            ? posicaoLowIlpnComparison.previous.dateLabel
+                            : '—'}
+                        </span>
+                      </div>
+                      {posicaoLowIlpnComparison.previous?.hasPltIlpnData ? (
+                        <>
+                          <div className="mt-1.5 font-mono text-2xl font-bold text-slate-200 tabular-nums">
+                            {formatPtBrNumber(posicaoLowIlpnComparison.previous.belowMinCount)}
+                            <span className="ml-1.5 text-xs font-medium text-slate-400">PLTs</span>
+                          </div>
+                          <div className="mt-1 font-mono text-[10.5px] text-slate-500 tabular-nums">
+                            {posicaoLowIlpnComparison.previous.belowMinPct.toFixed(1).replace('.', ',')}% de{' '}
+                            {formatPtBrNumber(posicaoLowIlpnComparison.previous.totalPlts)} PLTs
+                          </div>
+                        </>
+                      ) : (
+                        <div className="mt-2 font-mono text-xs text-slate-500">
+                          {isLoadingPreviousReportDetail
+                            ? 'Carregando...'
+                            : previousReport
+                              ? 'Sem índice PLT/ILPN no arquivo anterior'
+                              : 'Nenhum relatório anterior encontrado'}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Data Atual */}
+                    <div className="rounded-lg border border-white/[0.12] bg-[#151A25] px-3.5 py-3">
+                      <div className="flex items-center justify-between gap-2 font-mono text-[10px] tracking-wider text-slate-300">
+                        <span>DATA ATUAL</span>
+                        <span className="text-cyan-300">
+                          {posicaoLowIlpnComparison.current.dateLabel}
+                        </span>
+                      </div>
+                      {posicaoLowIlpnComparison.current.hasPltIlpnData ? (
+                        <>
+                          <div className="mt-1.5 font-mono text-2xl font-bold text-white tabular-nums">
+                            {formatPtBrNumber(posicaoLowIlpnComparison.current.belowMinCount)}
+                            <span className="ml-1.5 text-xs font-medium text-slate-400">PLTs</span>
+                          </div>
+                          <div className="mt-1 font-mono text-[10.5px] text-slate-400 tabular-nums">
+                            {posicaoLowIlpnComparison.current.belowMinPct.toFixed(1).replace('.', ',')}% de{' '}
+                            {formatPtBrNumber(posicaoLowIlpnComparison.current.totalPlts)} PLTs
+                          </div>
+                        </>
+                      ) : (
+                        <div className="mt-2 font-mono text-xs text-slate-500">
+                          {isLoadingReportDetail
+                            ? 'Carregando base PLT/ILPN...'
+                            : 'Sem índice PLT/ILPN'}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Variação */}
+                    <div
+                      className={`rounded-lg border px-3.5 py-3 ${
+                        posicaoLowIlpnComparison.trend === 'positive'
+                          ? 'border-emerald-400/30 bg-emerald-500/[0.08]'
+                          : posicaoLowIlpnComparison.trend === 'negative'
+                            ? 'border-rose-400/30 bg-rose-500/[0.08]'
+                            : 'border-white/[0.08] bg-[#131720]'
+                      }`}
+                    >
+                      <div className="font-mono text-[10px] tracking-wider text-slate-400">
+                        VARIAÇÃO (DIAS)
+                      </div>
+                      {posicaoLowIlpnComparison.delta !== null ? (
+                        <>
+                          <div
+                            className={`mt-1.5 flex items-baseline gap-1.5 font-mono text-2xl font-bold tabular-nums ${
+                              posicaoLowIlpnComparison.trend === 'positive'
+                                ? 'text-emerald-300'
+                                : posicaoLowIlpnComparison.trend === 'negative'
+                                  ? 'text-rose-300'
+                                  : 'text-slate-200'
+                            }`}
+                          >
+                            <span>
+                              {posicaoLowIlpnComparison.delta > 0
+                                ? `+${formatPtBrNumber(posicaoLowIlpnComparison.delta)}`
+                                : posicaoLowIlpnComparison.delta < 0
+                                  ? `−${formatPtBrNumber(Math.abs(posicaoLowIlpnComparison.delta))}`
+                                  : '0'}
+                            </span>
+                            {posicaoLowIlpnComparison.deltaPct !== null && (
+                              <span className="text-xs font-semibold">
+                                ({posicaoLowIlpnComparison.delta > 0 ? '+' : ''}
+                                {posicaoLowIlpnComparison.deltaPct.toFixed(1).replace('.', ',')}%)
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className={`mt-1 font-mono text-[10.5px] font-medium ${
+                              posicaoLowIlpnComparison.trend === 'positive'
+                                ? 'text-emerald-300/90'
+                                : posicaoLowIlpnComparison.trend === 'negative'
+                                  ? 'text-rose-300/90'
+                                  : 'text-slate-400'
+                            }`}
+                          >
+                            {posicaoLowIlpnComparison.trend === 'positive'
+                              ? 'Positivo · Menos PLTs < 16 ILPN'
+                              : posicaoLowIlpnComparison.trend === 'negative'
+                                ? 'Negativo · Mais PLTs < 16 ILPN'
+                                : 'Estável · Mesmo volume'}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="mt-2 font-mono text-xs text-slate-500">
+                          Aguardando base do dia anterior
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Movimentação entre dias */}
+                  {posicaoLowIlpnComparison.trend !== 'unavailable' && (
+                    <div className="grid grid-cols-3 gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2 font-mono text-[11px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">Regularizados</span>
+                        <span className="font-semibold text-emerald-300 tabular-nums">
+                          {formatPtBrNumber(posicaoLowIlpnComparison.regularizedFromPrevCount)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 border-x border-white/[0.06] px-2.5">
+                        <span className="text-slate-400">Permanecem &lt; {MIN_ILPN_PER_PLT}</span>
+                        <span className="font-semibold text-amber-300 tabular-nums">
+                          {formatPtBrNumber(posicaoLowIlpnComparison.persistedBelowCount)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">Novos &lt; {MIN_ILPN_PER_PLT}</span>
+                        <span className="font-semibold text-rose-300 tabular-nums">
+                          {formatPtBrNumber(posicaoLowIlpnComparison.newBelowCount)}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Lista dos PLTs < 16 ILPN do dia atual */}
+                  {posicaoLowIlpnComparison.current.hasPltIlpnData && (
+                    <div className="border-t border-white/[0.08] pt-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowLowIlpnTable((v) => !v)}
+                          className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-wider text-slate-300 hover:text-white"
+                        >
+                          {showLowIlpnTable ? (
+                            <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                          )}
+                          <span>
+                            PLTs ABAIXO DE {MIN_ILPN_PER_PLT} ILPN (
+                            {formatPtBrNumber(filteredLowIlpnPlts.length)})
+                          </span>
+                        </button>
+
+                        {showLowIlpnTable && posicaoLowIlpnComparison.current.belowMinPlts.length > 0 && (
+                          <div className="relative">
+                            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
+                            <input
+                              type="text"
+                              value={lowIlpnSearch}
+                              onChange={(e) => {
+                                setLowIlpnSearch(e.target.value);
+                                setShowAllLowIlpnRows(false);
+                              }}
+                              placeholder="Filtrar PLT, posição ou rua..."
+                              className="h-7 w-52 rounded-md border border-white/10 bg-[#141822] pl-7 pr-2.5 font-mono text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-cyan-400/40 focus:outline-none"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {showLowIlpnTable && (
+                        <div className="mt-2.5 overflow-x-auto">
+                          {filteredLowIlpnPlts.length === 0 ? (
+                            <p className="py-2 font-mono text-xs text-slate-500">
+                              {posicaoLowIlpnComparison.current.belowMinPlts.length === 0
+                                ? `Todos os PLTs estão com ${MIN_ILPN_PER_PLT} ou mais ILPNs.`
+                                : 'Nenhum PLT encontrado para o filtro digitado.'}
+                            </p>
+                          ) : (
+                            <>
+                              <table className="w-full border-collapse text-left text-xs">
+                                <thead>
+                                  <tr className="border-b border-white/10 font-mono text-[10.5px] text-slate-400">
+                                    <th className="py-1.5 pr-2 font-medium">PLT</th>
+                                    <th className="py-1.5 px-2 font-medium">Posição</th>
+                                    <th className="py-1.5 px-2 text-center font-medium">RUA</th>
+                                    <th className="py-1.5 px-2 text-right font-medium">ILPNs</th>
+                                    <th className="py-1.5 px-2 text-right font-medium">Faltam</th>
+                                    {posicaoLowIlpnComparison.previous?.hasPltIlpnData && (
+                                      <th className="py-1.5 px-2 text-right font-medium">Anterior</th>
+                                    )}
+                                    <th className="py-1.5 pl-2 text-right font-medium">Qtd</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-white/[0.05]">
+                                  {(showAllLowIlpnRows
+                                    ? filteredLowIlpnPlts
+                                    : filteredLowIlpnPlts.slice(0, 15)
+                                  ).map((item) => {
+                                    const prevCount =
+                                      posicaoLowIlpnComparison.previous?.hasPltIlpnData
+                                        ? posicaoLowIlpnComparison.previous.allPltIlpnCounts.get(
+                                            item.plt
+                                          )
+                                        : undefined;
+                                    return (
+                                      <tr key={item.plt} className="hover:bg-white/[0.03]">
+                                        <td className="py-1.5 pr-2 font-mono font-semibold text-white">
+                                          {item.plt}
+                                        </td>
+                                        <td className="py-1.5 px-2 font-mono text-slate-300">
+                                          {item.primaryPosition}
+                                          {item.positions.length > 1 && (
+                                            <span className="ml-1 text-[10px] text-slate-500">
+                                              +{item.positions.length - 1}
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td className="py-1.5 px-2 text-center font-mono text-slate-400">
+                                          {item.primaryRua}
+                                        </td>
+                                        <td className="py-1.5 px-2 text-right font-mono font-bold text-rose-300 tabular-nums">
+                                          {item.ilpnCount}
+                                        </td>
+                                        <td className="py-1.5 px-2 text-right font-mono text-amber-300 tabular-nums">
+                                          {item.missingToMin}
+                                        </td>
+                                        {posicaoLowIlpnComparison.previous?.hasPltIlpnData && (
+                                          <td className="py-1.5 px-2 text-right font-mono tabular-nums">
+                                            {prevCount !== undefined ? (
+                                              <span className="text-slate-300">{prevCount}</span>
+                                            ) : (
+                                              <span className="text-[10.5px] text-rose-300">Novo</span>
+                                            )}
+                                          </td>
+                                        )}
+                                        <td className="py-1.5 pl-2 text-right font-mono text-cyan-300 tabular-nums">
+                                          {formatQty(item.qtyL)}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                              {filteredLowIlpnPlts.length > 15 && (
+                                <div className="mt-2 flex items-center justify-between font-mono text-[10.5px] text-slate-400">
+                                  <span>
+                                    Exibindo{' '}
+                                    {showAllLowIlpnRows
+                                      ? formatPtBrNumber(filteredLowIlpnPlts.length)
+                                      : 15}{' '}
+                                    de {formatPtBrNumber(filteredLowIlpnPlts.length)} PLTs
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowAllLowIlpnRows((v) => !v)}
+                                    className="text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+                                  >
+                                    {showAllLowIlpnRows ? 'Mostrar menos' : 'Ver todos'}
+                                  </button>
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div>
                 <div className="mb-2 font-mono text-[10px] font-semibold tracking-wider text-slate-400">
                   VARIAÇÕES ENCONTRADAS

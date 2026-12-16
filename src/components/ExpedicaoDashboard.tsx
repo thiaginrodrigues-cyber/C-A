@@ -30,7 +30,8 @@ import { formatIsoDatePtBr, getSnapshotReportDateKey } from '../utils/snapshotSt
 interface ExpedicaoDashboardProps {
   activeSnapshot: SavedSnapshot | null;
   snapshots: SavedSnapshot[];
-  section: 'overview' | 'recovered';
+  section: 'overview' | 'comparativo' | 'recovered';
+  onChangeSection?: (section: 'overview' | 'comparativo' | 'recovered') => void;
   readOnly?: boolean;
   onRequestUpload?: () => void;
   onSelectSnapshot?: (snapshotId: string) => void;
@@ -107,6 +108,7 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
   activeSnapshot,
   snapshots,
   section,
+  onChangeSection,
   readOnly = false,
   onRequestUpload,
   onSelectSnapshot,
@@ -359,9 +361,19 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
   const switchViewMode = (mode: ExplorerViewMode) => {
     setViewMode(mode);
     resetLimits();
+    if (section === 'overview' && onChangeSection) {
+      onChangeSection('comparativo');
+    }
   };
 
   const toggleOnlyPending = () => {
+    if (section === 'overview' && onChangeSection) {
+      setOnlyPending(true);
+      if (viewMode === 'sku') setViewMode('plt');
+      resetLimits();
+      onChangeSection('comparativo');
+      return;
+    }
     setOnlyPending((prev) => !prev);
     if (viewMode === 'sku') setViewMode('plt');
     resetLimits();
@@ -931,6 +943,7 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
   return (
     <div className="space-y-6">
       {/* 1. Executive Visão Geral — 4 KPI Cards + Alerta Pendentes (> 5 dias) */}
+      {section === 'overview' && (
       <section className="glow-card rounded-2xl border border-white/[0.08] bg-[#101217]/75 p-6 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
           <div className="flex items-center gap-2.5">
@@ -1169,8 +1182,10 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
           </div>
         </div>
       </section>
+      )}
 
-      {/* 2. Vínculo Hierárquico PLT -> OLPN -> SKU (Separado em 2 Colunas: CABIDE | B2B TRANSFERÊNCIA) */}
+      {/* 2. Aba COMPARATIVO — Vínculo Hierárquico CABIDE × B2B TRANSFERÊNCIA (PLT -> OLPN -> SKU) */}
+      {section === 'comparativo' && (
       <section className="glow-card rounded-2xl border border-white/[0.08] bg-[#101217]/75 p-6 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
           <h3 className="font-mono text-xs font-bold tracking-wider text-white">
@@ -1659,6 +1674,7 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
           </div>
         )}
       </section>
+      )}
     </div>
   );
 };

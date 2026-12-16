@@ -199,6 +199,7 @@ import {
 
 type ModuleTab = 'estoque_geral' | 'inventario' | 'sorter' | 'recebimento' | 'expedicao';
 type InventorySubTab = 'overview' | 'recovered';
+type ExpedicaoSubTab = 'overview' | 'comparativo' | 'recovered';
 type GeneralStockSubTab = 'overview' | 'history';
 
 const MODULE_TABS: {
@@ -869,7 +870,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
   const [sorterExpanded, setSorterExpanded] = useState(false);
   const [sorterSection, setSorterSection] = useState<SorterSubTab>('overview');
   const [expExpanded, setExpExpanded] = useState(false);
-  const [expSection, setExpSection] = useState<InventorySubTab>('overview');
+  const [expSection, setExpSection] = useState<ExpedicaoSubTab>('overview');
   const [sorterDateKeys, setSorterDateKeys] = useState<string[]>([]);
   const [sorterFilter, setSorterFilter] = useState<string>('ALL');
   const [globalFilter, setGlobalFilter] = useState<GlobalFilterState>(DEFAULT_GLOBAL_FILTER);
@@ -2441,7 +2442,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
         expActiveId,
         expBeforeId,
         expAfterId,
-        expSection,
+        expSection === 'recovered' ? 'recovered' : 'overview',
         expFilter,
         'expedicao',
         activeModuleTab === 'expedicao'
@@ -4913,10 +4914,30 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
                   disabled={!expDerived.activeSnapshot}
                   onClick={() => {
                     setActiveModuleTab('expedicao');
+                    setExpSection('comparativo');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
+                    !expDerived.activeSnapshot
+                      ? 'cursor-not-allowed text-slate-600'
+                      : activeModuleTab === 'expedicao' && expSection === 'comparativo'
+                        ? 'border border-[#DFC48F]/25 bg-white/[0.06] text-[#F3E1B9]'
+                        : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100'
+                  }`}
+                >
+                  <Layers className="h-3.5 w-3.5 shrink-0" />
+                  <span>COMPARATIVO</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!expDerived.activeSnapshot}
+                  onClick={() => {
+                    setActiveModuleTab('expedicao');
                     setExpSection('recovered');
                     setMobileMenuOpen(false);
                   }}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all ${
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-mono text-[10.5px] font-medium tracking-wider transition-all whitespace-nowrap shrink-0 ${
                     !expDerived.activeSnapshot
                       ? 'cursor-not-allowed text-slate-600'
                       : activeModuleTab === 'expedicao' && expSection === 'recovered'
@@ -4925,10 +4946,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
                   }`}
                 >
                   <History className="h-3.5 w-3.5 shrink-0" />
-                  <span className="leading-tight">
-                    HISTÓRICO E<br />
-                    COMPARATIVO
-                  </span>
+                  <span>HISTÓRICO</span>
                 </button>
               </div>
             )}
@@ -5143,7 +5161,9 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
                         : `EXPEDIÇÃO · ${
                             expSection === 'overview'
                               ? 'VISÃO GERAL'
-                              : 'HISTÓRICO E COMPARATIVO'
+                              : expSection === 'comparativo'
+                                ? 'COMPARATIVO'
+                                : 'HISTÓRICO'
                           }`}
               </span>
             </button>
@@ -5795,7 +5815,11 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
               const sectorSnapshots = sector === 'recebimento' ? recSnapshots : expSnapshots;
               const sectorDerived = sector === 'recebimento' ? recDerived : expDerived;
               const sectorSection: InventorySubTab =
-                sector === 'recebimento' ? 'overview' : expSection;
+                sector === 'recebimento'
+                  ? 'overview'
+                  : expSection === 'recovered'
+                    ? 'recovered'
+                    : 'overview';
               const setSectorSection = setExpSection;
               const sectorFilter = sector === 'recebimento' ? recFilter : expFilter;
               const setSectorFilter = sector === 'recebimento' ? setRecFilter : setExpFilter;
@@ -6058,10 +6082,11 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
                     />
                   ) : (
                     <ExpedicaoDashboard
-                      key={`expedicao_${sectorDerived.activeSnapshot!.id}_${sectorSection}`}
+                      key={`expedicao_${sectorDerived.activeSnapshot!.id}`}
                       activeSnapshot={sectorDerived.activeSnapshot}
                       snapshots={sectorDerived.orderedSnapshots}
-                      section={sectorSection === 'recovered' ? 'recovered' : 'overview'}
+                      section={expSection}
+                      onChangeSection={setExpSection}
                       readOnly={!canManageFiles}
                       onRequestUpload={() => fileInputRef.current?.click()}
                       onSelectSnapshot={(id) => {
