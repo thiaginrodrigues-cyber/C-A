@@ -828,7 +828,7 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
         <h2 className="mt-4 text-base font-bold text-white">
           Reanexe a planilha de EXPEDIÇÃO para ativar a leitura
         </h2>
-        {!readOnly && onRequestUpload && (
+        {onRequestUpload && (
           <button
             type="button"
             onClick={onRequestUpload}
@@ -841,6 +841,9 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
       </section>
     );
   }
+
+  const isSummaryMissingRows =
+    (summary.totalPecas > 0 || summary.totalRows > 0) && analytics.plts.length === 0;
 
   const { totals, pending } = analytics;
   const hasPendingAlerts = pending.totalPecas > 0 || pending.uniquePlts > 0;
@@ -1279,6 +1282,33 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
 
   return (
     <div className="space-y-6">
+      {isSummaryMissingRows && (
+        <section className="glow-card flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-amber-500/35 bg-amber-500/[0.08] p-5 backdrop-blur-md">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-amber-400/35 bg-amber-500/15 text-amber-300">
+              <AlertTriangle className="h-5 w-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-amber-200">
+                Planilha de Expedição incompleta na nuvem
+              </h3>
+              <p className="mt-1 text-xs text-slate-300">
+                Este arquivo foi salvo antes da correção de compressão da nuvem e está sem o detalhamento de PLT, OLPN, SKU e Destinos. Reanexe esta planilha uma única vez para restaurar 100% dos dados aqui e no link compartilhado.
+              </p>
+            </div>
+          </div>
+          {onRequestUpload && (
+            <button
+              type="button"
+              onClick={onRequestUpload}
+              className="inline-flex shrink-0 items-center gap-2 rounded-full border border-[#DFC48F]/50 bg-[#DFC48F]/15 px-4 py-2 font-mono text-xs font-semibold text-[#F3E1B9] transition-colors hover:bg-[#DFC48F]/25"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Reanexar Planilha
+            </button>
+          )}
+        </section>
+      )}
       {/* 1. Executive Visão Geral — 4 KPI Cards + Alerta Pendentes (> 5 dias) */}
       {section === 'overview' && (
       <section className="glow-card rounded-2xl border border-white/[0.08] bg-[#101217]/75 p-6 backdrop-blur-md">

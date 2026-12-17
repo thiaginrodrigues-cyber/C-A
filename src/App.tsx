@@ -992,23 +992,61 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     const recDocId = getTabDocIdForSnapshots(getSectorCloudPanelId(panelId, 'recebimento')).docId;
     const expDocId = getTabDocIdForSnapshots(getSectorCloudPanelId(panelId, 'expedicao')).docId;
 
+    const hasRichExpedicaoRows = (s: SavedSnapshot | undefined | null): boolean =>
+      Boolean(
+        s?.expedicaoData &&
+          typeof s.expedicaoData === 'object' &&
+          typeof s.expedicaoData.packedRows === 'string' &&
+          s.expedicaoData.packedRows.length > 0 &&
+          s.expedicaoData.packedRows.trim() !== '-'
+      );
+
     const mirrorSnapshotsToIdb = (
       tab: 'picking' | 'recebimento' | 'expedicao',
-      list: SavedSnapshot[]
+      list: SavedSnapshot[],
+      deletedIds?: string[],
+      clearedAtIso?: string
     ) => {
       void (async () => {
-        await clearAllSnapshots(tab);
-        for (const item of list) {
-          if (!isDemoIdFn(item.id)) {
-            await saveSnapshot(item, tab);
+        if (clearedAtIso && list.length === 0) {
+          await clearAllSnapshots(tab);
+          return;
+        }
+        if (Array.isArray(deletedIds)) {
+          for (const id of deletedIds) {
+            if (id) await deleteSnapshotById(id, tab);
           }
+        }
+        const existingLocal = tab === 'expedicao' ? await loadAllSnapshots('expedicao') : [];
+        const existingLocalById = new Map(existingLocal.map((s) => [sanitizeFirestoreId(s.id), s]));
+        for (const item of list) {
+          if (isDemoIdFn(item.id)) continue;
+          if (tab === 'expedicao' && !hasRichExpedicaoRows(item)) {
+            const localItem = existingLocalById.get(sanitizeFirestoreId(item.id));
+            if (hasRichExpedicaoRows(localItem)) {
+              continue;
+            }
+          }
+          await saveSnapshot(item, tab);
         }
       })().catch(() => {});
     };
 
-    const mirrorSorterToIdb = (list: SorterSavedSnapshot[]) => {
+    const mirrorSorterToIdb = (
+      list: SorterSavedSnapshot[],
+      deletedIds?: string[],
+      clearedAtIso?: string
+    ) => {
       void (async () => {
-        await clearAllSorterSnapshots();
+        if (clearedAtIso && list.length === 0) {
+          await clearAllSorterSnapshots();
+          return;
+        }
+        if (Array.isArray(deletedIds)) {
+          for (const id of deletedIds) {
+            if (id) await deleteSorterSnapshotById(id);
+          }
+        }
         for (const item of list) {
           if (!isDemoIdFn(item.id)) {
             await saveSorterSnapshot(item);
@@ -1017,9 +1055,21 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
       })().catch(() => {});
     };
 
-    const mirrorGeneralToIdb = (list: GeneralStockFileRecord[]) => {
+    const mirrorGeneralToIdb = (
+      list: GeneralStockFileRecord[],
+      deletedIds?: string[],
+      clearedAtIso?: string
+    ) => {
       void (async () => {
-        await clearAllGeneralStockFiles();
+        if (clearedAtIso && list.length === 0) {
+          await clearAllGeneralStockFiles();
+          return;
+        }
+        if (Array.isArray(deletedIds)) {
+          for (const id of deletedIds) {
+            if (id) await deleteGeneralStockFileById(id);
+          }
+        }
         for (const item of list) {
           if (!isDemoIdFn(item.id)) {
             await saveGeneralStockFile(item);
@@ -1071,7 +1121,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
             const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
             lastAutoSyncKeyRef.current = `${effOwner}::${incomingSig}`;
             applyCloudPickingResultRef.current(hydrated);
-            mirrorSnapshotsToIdb('picking', hydrated.snapshots);
+            mirrorSnapshotsToIdb('picking', hydrated.snapshots, hydrated.deletedIds, hydrated.clearedAtIso);
           })().catch(() => {});
         },
         onListenError
@@ -1123,7 +1173,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
             const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
             lastAutoSorterSyncKeyRef.current = `${effOwner}::${incomingSig}`;
             applyCloudSorterResultRef.current(hydrated);
-            mirrorSorterToIdb(hydrated.snapshots);
+            mirrorSorterToIdb(hydrated.snapshots, hydrated.deletedIds, hydrated.clearedAtIso);
           })().catch(() => {});
         },
         onListenError
@@ -1161,7 +1211,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
             const mapHash = computeGeneralStockMappingHash(currentMap);
             lastAutoGeneralSyncKeyRef.current = `${effOwner}::${mapHash}::${incomingReportsSig}`;
             applyCloudGeneralResultRef.current(hydrated);
-            mirrorGeneralToIdb(hydrated.reports);
+            mirrorGeneralToIdb(hydrated.reports, hydrated.deletedIds, hydrated.clearedAtIso);
           })().catch(() => {});
         },
         onListenError
@@ -1238,7 +1288,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
             const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
             lastAutoRecSyncKeyRef.current = `${effOwner}::${incomingSig}`;
             applyCloudSectorResultRef.current('recebimento', hydrated);
-            mirrorSnapshotsToIdb('recebimento', normalized);
+            mirrorSnapshotsToIdb('recebimento', normalized, hydrated.deletedIds, hydrated.clearedAtIso);
           })().catch(() => {});
         },
         onListenError
@@ -1269,7 +1319,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
             const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
             lastAutoExpSyncKeyRef.current = `${effOwner}::${incomingSig}`;
             applyCloudSectorResultRef.current('expedicao', hydrated);
-            mirrorSnapshotsToIdb('expedicao', hydrated.snapshots);
+            mirrorSnapshotsToIdb('expedicao', hydrated.snapshots, hydrated.deletedIds, hydrated.clearedAtIso);
           })().catch(() => {});
         },
         onListenError
@@ -1566,7 +1616,31 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
       setExpCloudHashes(syncedHashes);
       setHasExpCloudPanel(Boolean(cloudResult?.exists && syncedHashes.size > 0));
       if (cloudResult?.ownerUid) setExpCloudOwnerUid(cloudResult.ownerUid);
-      setExpSnapshots(list);
+      setExpSnapshots((prev) => {
+        const prevById = new Map(prev.map((s) => [sanitizeFirestoreId(s.id), s]));
+        return list.map((incoming) => {
+          const inHasRows = Boolean(
+            incoming.expedicaoData &&
+              typeof incoming.expedicaoData === 'object' &&
+              typeof incoming.expedicaoData.packedRows === 'string' &&
+              incoming.expedicaoData.packedRows.length > 0 &&
+              incoming.expedicaoData.packedRows.trim() !== '-'
+          );
+          if (inHasRows) return incoming;
+          const existing = prevById.get(sanitizeFirestoreId(incoming.id));
+          const exHasRows = Boolean(
+            existing?.expedicaoData &&
+              typeof existing.expedicaoData === 'object' &&
+              typeof existing.expedicaoData.packedRows === 'string' &&
+              existing.expedicaoData.packedRows.length > 0 &&
+              existing.expedicaoData.packedRows.trim() !== '-'
+          );
+          if (existing && exHasRows) {
+            return { ...incoming, expedicaoData: existing.expedicaoData };
+          }
+          return incoming;
+        });
+      });
       if (latest && baseline) {
         setExpActiveId(latest.id);
         setExpBeforeId((prev) => (list.some((s) => s.id === prev) ? prev : baseline.id));
@@ -1819,7 +1893,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
         for (const cs of cloudResult.snapshots) {
           const sid = sanitizeFirestoreId(cs.id);
           mergedMap.set(sid, cs);
-          if (isPickingCloudPackedV4 || isSharedLinkMode) {
+          if (!cloudResult.recoveredFromLegacy && (isPickingCloudPackedV4 || isSharedLinkMode)) {
             syncedHashes.set(sid, computePickingSnapshotHash(cs));
           }
         }
@@ -2128,6 +2202,14 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
         }
       }
       if (!isSharedLinkMode) {
+        const hasValidExpRows = (s: SavedSnapshot | undefined): boolean =>
+          Boolean(
+            s?.expedicaoData &&
+              typeof s.expedicaoData === 'object' &&
+              typeof s.expedicaoData.packedRows === 'string' &&
+              s.expedicaoData.packedRows.length > 0 &&
+              s.expedicaoData.packedRows.trim() !== '-'
+          );
         for (const ls of localExpLoaded) {
           const sid = sanitizeFirestoreId(ls.id);
           const localTs = ls.extractedAtIso || '';
@@ -2137,8 +2219,13 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
           }
           const existingCloud = mergedExpMap.get(sid);
           if (existingCloud) {
-            if (localTs >= (existingCloud.extractedAtIso || '')) {
+            const localHasRows = hasValidExpRows(ls);
+            const cloudHasRows = hasValidExpRows(existingCloud);
+            if ((localHasRows && !cloudHasRows) || localTs >= (existingCloud.extractedAtIso || '')) {
               mergedExpMap.set(sid, ls);
+              if (localHasRows && !cloudHasRows) {
+                syncedExpHashes.delete(sid);
+              }
             }
           } else {
             mergedExpMap.set(sid, ls);

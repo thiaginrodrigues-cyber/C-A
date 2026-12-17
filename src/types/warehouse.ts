@@ -196,6 +196,8 @@ export interface ExpedicaoCloudSummary {
     destino?: string;
     date?: string;
   };
+  /** Metadata pointer to gzip-compressed detail chunks in panels/expedicao/expedicao_details */
+  detailMeta?: GeneralStockCloudDetailMeta;
 }
 
 export interface SavedSnapshot {

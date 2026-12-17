@@ -1041,15 +1041,53 @@ export function trimExpedicaoSummaryToCharLimit(
   };
 }
 
+function sanitizeLegacyExpedicaoSummary(raw: unknown): ExpedicaoCloudSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const src = raw as ExpedicaoCloudSummary;
+  const rawPacked = typeof src.packedRows === 'string' ? src.packedRows : '';
+  const packedRows = rawPacked.trim() === '-' ? '' : rawPacked;
+  const rawMeta = typeof src.pltMetaPacked === 'string' ? src.pltMetaPacked : undefined;
+  const pltMetaPacked =
+    rawMeta !== undefined && rawMeta.trim() !== '-' && rawMeta.trim() !== '' ? rawMeta : undefined;
+  const rawMaxDate = typeof src.maxDateIso === 'string' ? src.maxDateIso.trim() : '';
+  const maxDateIso = /^\d{4}-\d{2}-\d{2}$/.test(rawMaxDate) ? rawMaxDate : undefined;
+  const rawDateCol = typeof src.dateColLetter === 'string' ? src.dateColLetter.trim() : '';
+  const dateColLetter = rawDateCol && rawDateCol !== '-' ? rawDateCol : undefined;
+  const rowFormat =
+    src.rowFormat === 'v3_destinos' || src.rowFormat === 'v2_grouped' ? src.rowFormat : undefined;
+  const detailMeta =
+    src.detailMeta &&
+    typeof src.detailMeta === 'object' &&
+    Number(src.detailMeta.chunkCount) > 0 &&
+    typeof src.detailMeta.docPrefix === 'string' &&
+    src.detailMeta.docPrefix.trim() !== '' &&
+    src.detailMeta.docPrefix.trim() !== '-'
+      ? src.detailMeta
+      : undefined;
+
+  return {
+    ...src,
+    packedRows,
+    rowFormat,
+    ...(pltMetaPacked !== undefined ? { pltMetaPacked } : { pltMetaPacked: undefined }),
+    ...(maxDateIso !== undefined ? { maxDateIso } : { maxDateIso: undefined }),
+    ...(dateColLetter !== undefined ? { dateColLetter } : { dateColLetter: undefined }),
+    ...(detailMeta !== undefined ? { detailMeta } : { detailMeta: undefined }),
+  };
+}
+
 export function getExpedicaoSummaryFromSnapshot(
   snapshot: SavedSnapshot | null | undefined
 ): ExpedicaoCloudSummary | null {
   if (!snapshot) return null;
+  const cleaned = sanitizeLegacyExpedicaoSummary(snapshot.expedicaoData);
   if (
-    snapshot.expedicaoData?.rowFormat === 'v3_destinos' &&
-    snapshot.expedicaoData.maxDateIso
+    cleaned &&
+    cleaned.rowFormat === 'v3_destinos' &&
+    cleaned.maxDateIso &&
+    cleaned.packedRows.length > 0
   ) {
-    return snapshot.expedicaoData;
+    return cleaned;
   }
   const sheet =
     snapshot.workbook?.sheets?.[snapshot.selectedSheetIndex] ||
@@ -1058,7 +1096,7 @@ export function getExpedicaoSummaryFromSnapshot(
     const extracted = extractExpedicaoFromSheet(sheet);
     if (extracted.totalRows > 0) return extracted;
   }
-  if (snapshot.expedicaoData) return snapshot.expedicaoData;
+  if (cleaned) return cleaned;
   return null;
 }
 
@@ -1072,17 +1110,32 @@ export function buildExpedicaoAnalytics(
   summary: ExpedicaoCloudSummary,
   reportDateIso?: string
 ): ExpedicaoAnalytics {
+  const safePackedRows =
+    typeof summary.packedRows === 'string' && summary.packedRows.trim() !== '-'
+      ? summary.packedRows
+      : '';
+  const safePltMetaPacked =
+    typeof summary.pltMetaPacked === 'string' &&
+    summary.pltMetaPacked.trim() !== '' &&
+    summary.pltMetaPacked.trim() !== '-'
+      ? summary.pltMetaPacked
+      : undefined;
+  const safeMaxDateIso =
+    typeof summary.maxDateIso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(summary.maxDateIso.trim())
+      ? summary.maxDateIso.trim()
+      : null;
+
   const isV2 = summary.rowFormat === 'v2_grouped' || summary.rowFormat === 'v3_destinos';
-  const rows = unpackExpedicaoRows(summary.packedRows, summary.rowFormat);
-  const pltMetaMap = unpackPltMetaMap(summary.pltMetaPacked, summary.rowFormat);
-  const hasPltMeta = summary.pltMetaPacked !== undefined;
+  const rows = unpackExpedicaoRows(safePackedRows, summary.rowFormat);
+  const pltMetaMap = unpackPltMetaMap(safePltMetaPacked, summary.rowFormat);
+  const hasPltMeta = safePltMetaPacked !== undefined;
   const hasDestinoData =
     summary.rowFormat === 'v3_destinos' || rows.some((r) => Boolean((r.destino || '').trim()));
 
   const allOndasSet = new Set<string>();
   const allTiposSet = new Set<string>();
   const allDatesSet = new Set<string>();
-  let detectedMaxDateIso: string | null = summary.maxDateIso || null;
+  let detectedMaxDateIso: string | null = safeMaxDateIso;
 
   for (const m of pltMetaMap.values()) {
     for (const o of m.ondas) allOndasSet.add(o);
@@ -1095,7 +1148,7 @@ export function buildExpedicaoAnalytics(
     }
   }
 
-  const hasDateData = allDatesSet.size > 0 || Boolean(summary.maxDateIso);
+  const hasDateData = allDatesSet.size > 0 || Boolean(safeMaxDateIso);
 
   // Reference date: use max(reportDateIso, detectedMaxDateIso) or today
   const validReportIso =

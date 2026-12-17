@@ -1,8 +1,12 @@
 import {
+  collection,
   doc,
   getDoc,
   getDocFromCache,
   getDocFromServer,
+  getDocs,
+  limit,
+  query,
   serverTimestamp,
   setDoc,
   type DocumentReference,
@@ -164,7 +168,7 @@ export interface CloudSnapshotDoc {
   expedicaoData?: ExpedicaoCloudSummary;
 }
 
-export const SNAPSHOT_BUNDLE_FORMAT_VERSION = 'packed_v7_all_snapshots';
+export const SNAPSHOT_BUNDLE_FORMAT_VERSION = 'packed_v8_exp_gzip_chunks';
 
 export interface CloudTabSnapshotsBundleDoc {
   id: string;
@@ -192,6 +196,7 @@ export interface CloudPanelLoadResult {
   snapshots: SavedSnapshot[];
   deletedIds?: string[];
   clearedAtIso?: string;
+  recoveredFromLegacy?: boolean;
 }
 
 export const SORTER_BUNDLE_FORMAT_VERSION = 'sorter_v2_all_snapshots';
@@ -523,25 +528,33 @@ async function readSingleDocQuietly(
 }
 
 function sanitizeFirestorePayload<T>(obj: T): T {
-  if (obj === undefined || obj === null) return '-' as unknown as T;
-  if (typeof obj === 'number' || typeof obj === 'boolean') return obj;
-  if (typeof obj === 'string') {
-    const trimmed = obj.trim();
-    return (trimmed === '' ? '-' : trimmed) as unknown as T;
+  if (obj === null || typeof obj === 'boolean' || typeof obj === 'string') {
+    return obj;
+  }
+  if (typeof obj === 'number') {
+    return (Number.isFinite(obj) ? obj : 0) as unknown as T;
+  }
+  if (obj === undefined) {
+    return null as unknown as T;
   }
   if (Array.isArray(obj)) {
-    return obj.map((item) => sanitizeFirestorePayload(item)) as unknown as T;
+    const out: unknown[] = [];
+    for (const item of obj) {
+      if (item === undefined) continue;
+      out.push(sanitizeFirestorePayload(item));
+    }
+    return out as unknown as T;
   }
   if (typeof obj === 'object') {
+    const proto = Object.getPrototypeOf(obj);
+    if (proto !== Object.prototype && proto !== null) {
+      // Preserve Firestore sentinels (e.g. serverTimestamp()) and special objects untouched
+      return obj;
+    }
     const cleaned: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-      if (v === undefined || v === null) {
-        cleaned[k] = '-';
-      } else if (typeof v === 'string' && v.trim() === '') {
-        cleaned[k] = '-';
-      } else {
-        cleaned[k] = sanitizeFirestorePayload(v);
-      }
+      if (v === undefined) continue;
+      cleaned[k] = sanitizeFirestorePayload(v);
     }
     return cleaned as unknown as T;
   }
@@ -631,11 +644,24 @@ export function computePickingSnapshotHash(s: SavedSnapshot): string {
     s.workbook.sheets[s.selectedSheetIndex] ||
     s.workbook.sheets[0];
   const sheetName = sheet?.name || '';
+  const isExp = Boolean(
+    (s.expedicaoData && typeof s.expedicaoData === 'object') ||
+      s.criteria?.positionMatchMode === 'expedicao'
+  );
+  const expDataFlag = isExp
+    ? s.expedicaoData &&
+      typeof s.expedicaoData === 'object' &&
+      typeof s.expedicaoData.packedRows === 'string' &&
+      s.expedicaoData.packedRows.length > 0 &&
+      s.expedicaoData.packedRows.trim() !== '-'
+      ? `exp_full_${s.expedicaoData.packedRows.length}`
+      : 'exp_empty'
+    : '';
   const hashVersion =
     s.criteria?.positionMatchMode === 'recebimento'
       ? 'recebimento_lmn_v6'
-      : s.expedicaoData || s.criteria?.positionMatchMode === 'expedicao'
-        ? 'expedicao_bcdjgk_v5'
+      : isExp
+        ? `expedicao_bcdjgk_v6_${expDataFlag}`
         : 'plts_ilpns_packed_v6';
   return [
     hashVersion,
@@ -1367,6 +1393,48 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     },
   };
 
+  const rawExp = data.expedicaoData as unknown;
+  let cleanExpedicaoData: ExpedicaoCloudSummary | undefined = undefined;
+  if (rawExp && typeof rawExp === 'object') {
+    const src = rawExp as ExpedicaoCloudSummary;
+    const rawPacked = typeof src.packedRows === 'string' ? src.packedRows : '';
+    const packedRows = rawPacked.trim() === '-' ? '' : rawPacked;
+    const rawMeta = typeof src.pltMetaPacked === 'string' ? src.pltMetaPacked : undefined;
+    const pltMetaPacked =
+      rawMeta !== undefined && rawMeta.trim() !== '' && rawMeta.trim() !== '-'
+        ? rawMeta
+        : undefined;
+    const rawMaxDate = typeof src.maxDateIso === 'string' ? src.maxDateIso.trim() : '';
+    const maxDateIso = /^\d{4}-\d{2}-\d{2}$/.test(rawMaxDate) ? rawMaxDate : undefined;
+    const rawDateCol = typeof src.dateColLetter === 'string' ? src.dateColLetter.trim() : '';
+    const dateColLetter = rawDateCol && rawDateCol !== '-' ? rawDateCol : undefined;
+    const rowFormat =
+      src.rowFormat === 'v3_destinos' || src.rowFormat === 'v2_grouped'
+        ? src.rowFormat
+        : undefined;
+    const detailMeta =
+      src.detailMeta &&
+      typeof src.detailMeta === 'object' &&
+      Number(src.detailMeta.chunkCount) > 0 &&
+      typeof src.detailMeta.docPrefix === 'string' &&
+      src.detailMeta.docPrefix.trim() !== '' &&
+      src.detailMeta.docPrefix.trim() !== '-'
+        ? src.detailMeta
+        : undefined;
+    cleanExpedicaoData = {
+      ...src,
+      packedRows,
+      rowFormat,
+      ...(pltMetaPacked !== undefined ? { pltMetaPacked } : { pltMetaPacked: undefined }),
+      ...(maxDateIso !== undefined ? { maxDateIso } : { maxDateIso: undefined }),
+      ...(dateColLetter !== undefined ? { dateColLetter } : { dateColLetter: undefined }),
+      ...(detailMeta !== undefined ? { detailMeta } : { detailMeta: undefined }),
+    };
+  }
+
+  const cleanIsBaseline =
+    typeof data.isBaseline === 'boolean' ? data.isBaseline : undefined;
+
   return {
     id: data.id,
     label: data.label,
@@ -1381,8 +1449,8 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     },
     selectedSheetIndex: 0,
     criteria,
-    isBaseline: data.isBaseline || undefined,
-    expedicaoData: data.expedicaoData,
+    isBaseline: cleanIsBaseline || undefined,
+    ...(cleanExpedicaoData ? { expedicaoData: cleanExpedicaoData } : {}),
   };
 }
 
@@ -1656,6 +1724,276 @@ function splitSnapshotsBundleWithOverflow(
   };
 }
 
+const EXPEDICAO_INLINE_MAX_CHARS = 120_000;
+const EXPEDICAO_DETAIL_MANIFEST_KEY = 'transitolog_exp_detail_manifest_v1';
+const expedicaoDetailSessionCache = new Map<
+  string,
+  { packedRows: string; pltMetaPacked?: string }
+>();
+let attemptedLegacyPickingRecovery = false;
+
+async function uploadExpedicaoDetailChunks(
+  docId: string,
+  snapId: string,
+  detailSig: string,
+  packedRows: string,
+  pltMetaPacked?: string
+): Promise<GeneralStockCloudDetailMeta | undefined> {
+  if (isFirestoreQuotaExceeded()) return undefined;
+
+  const manifest =
+    readLocalJson<Record<string, GeneralStockCloudDetailMeta>>(EXPEDICAO_DETAIL_MANIFEST_KEY) || {};
+  const existing = manifest[snapId];
+  if (existing && existing.sig === detailSig && existing.chunkCount > 0) {
+    expedicaoDetailSessionCache.set(`${snapId}::${detailSig}`, {
+      packedRows,
+      ...(pltMetaPacked !== undefined ? { pltMetaPacked } : {}),
+    });
+    return existing;
+  }
+
+  const payloadJson = JSON.stringify({
+    v: 1,
+    packedRows,
+    ...(pltMetaPacked !== undefined ? { pltMetaPacked } : {}),
+  });
+  const { b64, compressed } = await compressUtf8ToBase64(payloadJson);
+
+  const chunkCount = Math.ceil(b64.length / DETAIL_CHUNK_MAX_CHARS);
+  if (chunkCount <= 0 || chunkCount > DETAIL_MAX_CHUNKS_PER_REPORT) {
+    return undefined;
+  }
+
+  const chunks: string[] = [];
+  for (let i = 0; i < chunkCount; i++) {
+    chunks.push(b64.slice(i * DETAIL_CHUNK_MAX_CHARS, (i + 1) * DETAIL_CHUNK_MAX_CHARS));
+  }
+
+  for (let i = 0; i < chunks.length; i += 3) {
+    const batch = chunks.slice(i, i + 3);
+    const results = await Promise.all(
+      batch.map((chunkData, offset) => {
+        const chunkIdx = i + offset;
+        const chunkRef = doc(db, 'panels', docId, 'expedicao_details', `${snapId}__c${chunkIdx}`);
+        return writeSingleDocWithStatus(chunkRef, {
+          i: chunkIdx,
+          total: chunks.length,
+          sig: detailSig,
+          compressed,
+          data: chunkData,
+        });
+      })
+    );
+    if (results.some((r) => !r.ok)) {
+      return undefined;
+    }
+  }
+
+  const meta: GeneralStockCloudDetailMeta = {
+    docPrefix: snapId,
+    chunkCount: chunks.length,
+    compressed,
+    sig: detailSig,
+  };
+  manifest[snapId] = meta;
+  writeLocalJson(EXPEDICAO_DETAIL_MANIFEST_KEY, manifest);
+  expedicaoDetailSessionCache.set(`${snapId}::${detailSig}`, {
+    packedRows,
+    ...(pltMetaPacked !== undefined ? { pltMetaPacked } : {}),
+  });
+  return meta;
+}
+
+async function loadCloudExpedicaoDetail(
+  docId: string,
+  meta: GeneralStockCloudDetailMeta,
+  forceServer = false
+): Promise<{ packedRows: string; pltMetaPacked?: string } | null> {
+  if (!meta || !meta.docPrefix || !meta.chunkCount || meta.chunkCount <= 0) {
+    return null;
+  }
+  const cacheKey = `${meta.docPrefix}::${meta.sig}`;
+  if (!forceServer && expedicaoDetailSessionCache.has(cacheKey)) {
+    return expedicaoDetailSessionCache.get(cacheKey) || null;
+  }
+  if (isFirestoreQuotaExceeded()) return null;
+
+  const readChunk = async (idx: number, serverOnly: boolean) => {
+    const chunkRef = doc(db, 'panels', docId, 'expedicao_details', `${meta.docPrefix}__c${idx}`);
+    return readSingleDocQuietly(chunkRef, serverOnly);
+  };
+
+  let snaps = await Promise.all(
+    Array.from({ length: meta.chunkCount }, (_, idx) => readChunk(idx, forceServer))
+  );
+
+  const staleIndices: number[] = [];
+  for (let idx = 0; idx < snaps.length; idx++) {
+    const snap = snaps[idx];
+    if (!snap || !snap.exists()) {
+      staleIndices.push(idx);
+      continue;
+    }
+    const d = snap.data() as { data?: string; sig?: string };
+    if (!d || typeof d.data !== 'string' || d.data === '-' || (meta.sig && d.sig && d.sig !== meta.sig)) {
+      staleIndices.push(idx);
+    }
+  }
+  if (staleIndices.length > 0 && !forceServer && !isFirestoreQuotaExceeded()) {
+    const freshSnaps = await Promise.all(staleIndices.map((idx) => readChunk(idx, true)));
+    snaps = [...snaps];
+    staleIndices.forEach((chunkIdx, i) => {
+      if (freshSnaps[i]) {
+        snaps[chunkIdx] = freshSnaps[i];
+      }
+    });
+  }
+
+  const parts: string[] = [];
+  for (const snap of snaps) {
+    if (!snap || !snap.exists()) return null;
+    const d = snap.data() as { data?: string; sig?: string };
+    if (!d || typeof d.data !== 'string' || d.data === '-') return null;
+    if (meta.sig && d.sig && d.sig !== meta.sig) return null;
+    parts.push(d.data);
+  }
+
+  try {
+    const jsonStr = await decompressBase64ToUtf8(parts.join(''), Boolean(meta.compressed));
+    const parsed = JSON.parse(jsonStr) as {
+      packedRows?: string;
+      pltMetaPacked?: string;
+    };
+    if (!parsed || typeof parsed.packedRows !== 'string') return null;
+    const result = {
+      packedRows: parsed.packedRows,
+      ...(typeof parsed.pltMetaPacked === 'string' && parsed.pltMetaPacked.length > 0
+        ? { pltMetaPacked: parsed.pltMetaPacked }
+        : {}),
+    };
+    expedicaoDetailSessionCache.set(cacheKey, result);
+    return result;
+  } catch (err) {
+    console.warn('Falha ao descomprimir detalhamento da Expedição:', err);
+    return null;
+  }
+}
+
+async function hydrateExpedicaoDetailsOnResult(
+  docId: string,
+  result: CloudPanelLoadResult,
+  forceServer = false
+): Promise<CloudPanelLoadResult> {
+  if (!result.snapshots.length) return result;
+  const needsHydration = result.snapshots.some(
+    (s) =>
+      s.expedicaoData?.detailMeta &&
+      s.expedicaoData.detailMeta.chunkCount > 0 &&
+      (!s.expedicaoData.packedRows || s.expedicaoData.packedRows.length === 0)
+  );
+  if (!needsHydration) return result;
+
+  const hydratedSnapshots = await Promise.all(
+    result.snapshots.map(async (snap) => {
+      const exp = snap.expedicaoData;
+      if (
+        !exp ||
+        !exp.detailMeta ||
+        exp.detailMeta.chunkCount <= 0 ||
+        (exp.packedRows && exp.packedRows.length > 0)
+      ) {
+        return snap;
+      }
+      const detail = await loadCloudExpedicaoDetail(docId, exp.detailMeta, forceServer);
+      if (!detail) return snap;
+      return {
+        ...snap,
+        expedicaoData: {
+          ...exp,
+          packedRows: detail.packedRows,
+          ...(detail.pltMetaPacked !== undefined ? { pltMetaPacked: detail.pltMetaPacked } : {}),
+        },
+      };
+    })
+  );
+
+  return {
+    ...result,
+    snapshots: hydratedSnapshots,
+  };
+}
+
+async function recoverLegacyPickingSnapshotsFromCloud(
+  existing: CloudPanelLoadResult
+): Promise<CloudPanelLoadResult> {
+  if (
+    attemptedLegacyPickingRecovery ||
+    isFirestoreQuotaExceeded() ||
+    existing.snapshots.length > 3
+  ) {
+    return existing;
+  }
+  attemptedLegacyPickingRecovery = true;
+
+  const deletedSet = new Set(existing.deletedIds || []);
+  const recovered: SavedSnapshot[] = [];
+
+  const readSubcollection = async (panelName: string) => {
+    try {
+      const q = query(collection(db, 'panels', panelName, 'snapshots'), limit(100));
+      const snap = await getDocs(q);
+      snap.forEach((docSnap) => {
+        const raw = docSnap.data() as CloudSnapshotDoc;
+        if (
+          !raw ||
+          typeof raw !== 'object' ||
+          !raw.fileName ||
+          !Array.isArray(raw.records) ||
+          raw.records.length === 0
+        ) {
+          return;
+        }
+        const safeId = sanitizeFirestoreId(raw.id || docSnap.id);
+        if (safeId.includes('-demo-') || deletedSet.has(safeId)) return;
+        const panelLower = String(raw.panelId || panelName).toLowerCase();
+        if (
+          panelLower.includes('recebimento') ||
+          panelLower.includes('expedicao') ||
+          panelLower.includes('sorter')
+        ) {
+          return;
+        }
+        recovered.push(rehydrateCloudSnapshot({ ...raw, id: raw.id || docSnap.id }));
+      });
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExceeded();
+      }
+    }
+  };
+
+  await Promise.all([readSubcollection('principal'), readSubcollection('picking')]);
+
+  if (recovered.length === 0) {
+    return existing;
+  }
+
+  const merged = sortSnapshotsChronologically(
+    deduplicateSnapshotsByReportDate([...recovered, ...existing.snapshots])
+  );
+  if (merged.length <= existing.snapshots.length) {
+    return existing;
+  }
+
+  return {
+    ...existing,
+    exists: true,
+    isPublished: true,
+    snapshots: merged,
+    recoveredFromLegacy: true,
+  };
+}
+
 export async function hydrateSnapshotsBundleWithOverflow(
   docId: string,
   bundle: CloudTabSnapshotsBundleDoc | null,
@@ -1665,32 +2003,35 @@ export async function hydrateSnapshotsBundleWithOverflow(
     return hydrateSnapshotsBundle(bundle);
   }
   const chunkCount = Number(bundle.overflowChunkCount) || 0;
-  if (chunkCount <= 0) {
-    return hydrateSnapshotsBundle(bundle);
-  }
+  let overflowSnapshots: CloudSnapshotDoc[] | undefined = undefined;
 
-  const sig = String(bundle.overflowSig || '');
-  const cacheKey = `${docId}::${chunkCount}::${sig}`;
-  if (!forceServer && snapshotOverflowSessionCache.has(cacheKey)) {
-    return hydrateSnapshotsBundle(bundle, snapshotOverflowSessionCache.get(cacheKey));
-  }
-
-  const snaps = await Promise.all(
-    Array.from({ length: chunkCount }, (_, idx) =>
-      readSingleDocQuietly(doc(db, 'panels', docId, 'snapshot_overflow', `c${idx}`), forceServer)
-    )
-  );
-  const overflowSnapshots: CloudSnapshotDoc[] = [];
-  for (const snap of snaps) {
-    if (snap && snap.exists()) {
-      const data = snap.data() as { snapshots?: CloudSnapshotDoc[] };
-      if (Array.isArray(data?.snapshots)) {
-        overflowSnapshots.push(...data.snapshots);
+  if (chunkCount > 0) {
+    const sig = String(bundle.overflowSig || '');
+    const cacheKey = `${docId}::${chunkCount}::${sig}`;
+    if (!forceServer && snapshotOverflowSessionCache.has(cacheKey)) {
+      overflowSnapshots = snapshotOverflowSessionCache.get(cacheKey);
+    } else {
+      const snaps = await Promise.all(
+        Array.from({ length: chunkCount }, (_, idx) =>
+          readSingleDocQuietly(doc(db, 'panels', docId, 'snapshot_overflow', `c${idx}`), forceServer)
+        )
+      );
+      const loaded: CloudSnapshotDoc[] = [];
+      for (const snap of snaps) {
+        if (snap && snap.exists()) {
+          const data = snap.data() as { snapshots?: CloudSnapshotDoc[] };
+          if (Array.isArray(data?.snapshots)) {
+            loaded.push(...data.snapshots);
+          }
+        }
       }
+      snapshotOverflowSessionCache.set(cacheKey, loaded);
+      overflowSnapshots = loaded;
     }
   }
-  snapshotOverflowSessionCache.set(cacheKey, overflowSnapshots);
-  return hydrateSnapshotsBundle(bundle, overflowSnapshots);
+
+  const baseResult = hydrateSnapshotsBundle(bundle, overflowSnapshots);
+  return hydrateExpedicaoDetailsOnResult(docId, baseResult, forceServer);
 }
 
 export function readCachedCloudPanelSnapshots(
@@ -1719,19 +2060,25 @@ export async function loadCloudPanelSnapshots(
   if (snap && snap.exists()) {
     const raw = snap.data() as CloudTabSnapshotsBundleDoc;
     writeLocalJson(cacheKey, raw);
-    const hydrated = await hydrateSnapshotsBundleWithOverflow(docId, raw, forceServer);
+    let hydrated = await hydrateSnapshotsBundleWithOverflow(docId, raw, forceServer);
+    if (docId === PICKING_DOC_ID && hydrated.snapshots.length <= 3) {
+      hydrated = await recoverLegacyPickingSnapshotsFromCloud(hydrated);
+    }
     sessionReadCache.set(docId, hydrated);
     return hydrated;
   }
 
   const localCached = readLocalJson<CloudTabSnapshotsBundleDoc>(cacheKey);
   if (localCached) {
-    const hydrated = await hydrateSnapshotsBundleWithOverflow(docId, localCached, forceServer);
+    let hydrated = await hydrateSnapshotsBundleWithOverflow(docId, localCached, forceServer);
+    if (docId === PICKING_DOC_ID && hydrated.snapshots.length <= 3) {
+      hydrated = await recoverLegacyPickingSnapshotsFromCloud(hydrated);
+    }
     sessionReadCache.set(docId, hydrated);
     return hydrated;
   }
 
-  const empty: CloudPanelLoadResult = {
+  let empty: CloudPanelLoadResult = {
     exists: false,
     isPublished: false,
     ownerUid: null,
@@ -1739,6 +2086,9 @@ export async function loadCloudPanelSnapshots(
     latestSnapshotId: '',
     snapshots: [],
   };
+  if (docId === PICKING_DOC_ID) {
+    empty = await recoverLegacyPickingSnapshotsFromCloud(empty);
+  }
   sessionReadCache.set(docId, empty);
   return empty;
 }
@@ -1783,7 +2133,34 @@ export async function publishSnapshotsToCloud(
     publishedHashesMap.set(snapId, snapHash);
     orderedDateLabels.push(formatIsoDatePtBr(cutoffDate).slice(0, 5) || snap.label);
     const isLatest = i === orderedSnapshots.length - 1;
-    compactItems.push(compactSnapshotForCloud(snap, safePanelId, safeOwnerUid, isLatest));
+    const compactDoc = compactSnapshotForCloud(snap, safePanelId, safeOwnerUid, isLatest);
+
+    // Offload large Expedição detail strings to gzip-compressed chunks so ZERO rows are ever trimmed or lost
+    if (tab === 'expedicao' && compactDoc.expedicaoData) {
+      const rawPacked = compactDoc.expedicaoData.packedRows || '';
+      const rawMeta = compactDoc.expedicaoData.pltMetaPacked;
+      const totalChars = rawPacked.length + (rawMeta?.length || 0);
+      if (totalChars > EXPEDICAO_INLINE_MAX_CHARS) {
+        const detailSig = `exp_v1::${compactDoc.id}::${compactDoc.extractedDate}::${compactDoc.extractedAtIso}::r${rawPacked.length}::m${rawMeta?.length || 0}`;
+        const uploadedMeta = await uploadExpedicaoDetailChunks(
+          docId,
+          compactDoc.id,
+          detailSig,
+          rawPacked,
+          rawMeta
+        );
+        if (uploadedMeta) {
+          compactDoc.expedicaoData = {
+            ...compactDoc.expedicaoData,
+            packedRows: '',
+            pltMetaPacked: undefined,
+            detailMeta: uploadedMeta,
+          };
+        }
+      }
+    }
+
+    compactItems.push(compactDoc);
   }
 
   const activeIds = new Set(compactItems.map((c) => sanitizeFirestoreId(c.id)));
@@ -1868,7 +2245,12 @@ export async function publishSnapshotsToCloud(
     );
   }
   writeLocalJson(cacheKey, mainBundle);
-  sessionReadCache.set(docId, hydrateSnapshotsBundle(mainBundle, allOverflow));
+  const hydratedAfterPublish = await hydrateExpedicaoDetailsOnResult(
+    docId,
+    hydrateSnapshotsBundle(mainBundle, allOverflow),
+    false
+  );
+  sessionReadCache.set(docId, hydratedAfterPublish);
 
   return { publishedDatesMap, publishedHashesMap, orderedDateLabels };
 }
