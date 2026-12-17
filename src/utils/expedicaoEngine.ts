@@ -1,9 +1,12 @@
 import type {
   ExpedicaoCloudSummary,
   ExpedicaoCompactRow,
+  ExpedicaoDestinoMappingConfig,
+  ExpedicaoDestinoMappingRule,
   ExpedicaoGroupTotals,
   ParsedCell,
   ParsedSheetData,
+  ParsedWorkbookData,
   SavedSnapshot,
 } from '../types/warehouse';
 import { colIndexToLetter, parseFlexibleDate, parseFlexibleNumber } from './excelParser';
@@ -27,6 +30,7 @@ import { formatIsoDatePtBr, getTodayIsoDate } from './snapshotStorage';
 // Coluna C (2)  = SKU
 // Coluna D (3)  = PLT (Pallet)
 // Coluna G (6)  = Número da Onda
+// Coluna I (8)  = Destino (Código / Referência DE/PARA)
 // Coluna J (9)  = Peças / Quantidade
 // Coluna K (10) = Tipo da Ordem
 // Data          = Detectada automaticamente na planilha
@@ -34,6 +38,7 @@ const COL_OLPN_IDX = 1;
 const COL_SKU_IDX = 2;
 const COL_PLT_IDX = 3;
 const COL_ONDA_IDX = 6;
+const COL_DESTINO_IDX = 8;
 const COL_QTY_IDX = 9;
 const COL_TIPO_ORDEM_IDX = 10;
 
@@ -42,6 +47,7 @@ const RESERVED_NON_DATE_COLS = new Set<number>([
   COL_SKU_IDX,
   COL_PLT_IDX,
   COL_ONDA_IDX,
+  COL_DESTINO_IDX,
   COL_QTY_IDX,
   COL_TIPO_ORDEM_IDX,
 ]);
@@ -51,6 +57,7 @@ export const EXPEDICAO_PENDING_DAYS_THRESHOLD = 5;
 export const UNASSIGNED_PLT_LABEL = '(Sem PLT)';
 export const UNASSIGNED_OLPN_LABEL = '(Sem OLPN)';
 export const UNASSIGNED_SKU_LABEL = '(Sem SKU)';
+export const UNASSIGNED_DESTINO_LABEL = '(Sem Destino)';
 
 export type ExpedicaoOrderGroup = 'cabide' | 'b2b_transferencia' | 'outros';
 
@@ -235,6 +242,7 @@ export interface ExpedicaoAnalytics {
     qty: string;
     onda: string;
     tipoOrdem: string;
+    destino: string;
     date: string;
   };
   plts: ExpedicaoPltNode[];
@@ -245,6 +253,7 @@ export interface ExpedicaoAnalytics {
   availableDates: { iso: string; label: string; daysOld: number | null; isPending: boolean }[];
   hasPltMeta: boolean;
   hasRowGroupSplit: boolean;
+  hasDestinoData: boolean;
   hasDateData: boolean;
   rows: ExpedicaoCompactRow[];
   isDetailTruncated: boolean;
@@ -409,10 +418,20 @@ function detectExpedicaoDateColIndex(
   return bestIdx;
 }
 
-export function packExpedicaoRows(rows: ExpedicaoCompactRow[], v2Grouped = true): string {
+export function packExpedicaoRows(
+  rows: ExpedicaoCompactRow[],
+  mode: boolean | 'v2_grouped' | 'v3_destinos' = 'v3_destinos'
+): string {
   if (rows.length === 0) return '';
 
-  if (!v2Grouped) {
+  const format: 'v1' | 'v2_grouped' | 'v3_destinos' =
+    mode === 'v3_destinos'
+      ? 'v3_destinos'
+      : mode === 'v2_grouped' || mode === true
+        ? 'v2_grouped'
+        : 'v1';
+
+  if (format === 'v1') {
     const sorted = [...rows].sort((a, b) => {
       if (a.plt !== b.plt) return a.plt.localeCompare(b.plt, 'pt-BR', { numeric: true });
       if (a.olpn !== b.olpn) return a.olpn.localeCompare(b.olpn, 'pt-BR', { numeric: true });
@@ -441,6 +460,56 @@ export function packExpedicaoRows(rows: ExpedicaoCompactRow[], v2Grouped = true)
       const cnt = r.rowCount > 1 ? `\t${r.rowCount}` : '';
       lines.push(`${outPlt}\t${outOlpn}\t${skuTok}\t${qtyRounded}${cnt}`);
     }
+    return lines.join('\n');
+  }
+
+  if (format === 'v3_destinos') {
+    // v3_destinos: GROUP\tDESTINO\tPLT\tOLPN\tSKU\tQTY[\tROWS]
+    const sorted = [...rows].sort((a, b) => {
+      const ga = encodeGroupCode(a.orderGroup || 'outros');
+      const gb = encodeGroupCode(b.orderGroup || 'outros');
+      if (ga !== gb) return ga.localeCompare(gb);
+      const da = a.destino || '';
+      const db = b.destino || '';
+      if (da !== db) return da.localeCompare(db, 'pt-BR', { numeric: true });
+      if (a.plt !== b.plt) return a.plt.localeCompare(b.plt, 'pt-BR', { numeric: true });
+      if (a.olpn !== b.olpn) return a.olpn.localeCompare(b.olpn, 'pt-BR', { numeric: true });
+      return a.sku.localeCompare(b.sku, 'pt-BR', { numeric: true });
+    });
+
+    const lines: string[] = [];
+    let prevGroup: string | null = null;
+    let prevDest: string | null = null;
+    let prevPlt: string | null = null;
+    let prevOlpn: string | null = null;
+
+    for (const r of sorted) {
+      const grpTok = encodeGroupCode(r.orderGroup || 'outros');
+      const destTok = sanitizeTokenForPack(r.destino || '');
+      const pltTok = sanitizeTokenForPack(r.plt);
+      const olpnTok = sanitizeTokenForPack(r.olpn);
+      const skuTok = sanitizeTokenForPack(r.sku);
+
+      const sameGroup = prevGroup !== null && grpTok === prevGroup;
+      const sameDest = sameGroup && prevDest !== null && destTok === prevDest;
+      const samePlt = sameDest && prevPlt !== null && pltTok === prevPlt;
+      const sameOlpn = samePlt && prevOlpn !== null && olpnTok === prevOlpn;
+
+      const outGrp = sameGroup ? '=' : grpTok;
+      const outDest = sameDest ? '=' : destTok;
+      const outPlt = samePlt ? '=' : pltTok;
+      const outOlpn = sameOlpn ? '=' : olpnTok;
+
+      prevGroup = grpTok;
+      prevDest = destTok;
+      prevPlt = pltTok;
+      prevOlpn = olpnTok;
+
+      const qtyRounded = Number.isFinite(r.qty) ? Number(r.qty.toFixed(4)) : 0;
+      const cnt = r.rowCount > 1 ? `\t${r.rowCount}` : '';
+      lines.push(`${outGrp}\t${outDest}\t${outPlt}\t${outOlpn}\t${skuTok}\t${qtyRounded}${cnt}`);
+    }
+
     return lines.join('\n');
   }
 
@@ -487,11 +556,52 @@ export function packExpedicaoRows(rows: ExpedicaoCompactRow[], v2Grouped = true)
 
 export function unpackExpedicaoRows(
   packedRows: string | undefined,
-  rowFormat?: 'v2_grouped'
+  rowFormat?: 'v2_grouped' | 'v3_destinos'
 ): ExpedicaoCompactRow[] {
   if (!packedRows || typeof packedRows !== 'string') return [];
   const rows: ExpedicaoCompactRow[] = [];
   const lines = packedRows.split('\n');
+
+  if (rowFormat === 'v3_destinos') {
+    let prevGrp = 'O';
+    let prevDest = '';
+    let prevPlt = '';
+    let prevOlpn = '';
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line) continue;
+      const parts = line.split('\t');
+      if (parts.length < 6) continue;
+      const rawGrp = parts[0] ?? 'O';
+      const rawDest = parts[1] ?? '';
+      const rawPlt = parts[2] ?? '';
+      const rawOlpn = parts[3] ?? '';
+      const sku = parts[4] ?? '';
+      const qty = Number(parts[5]);
+      const rowCount = parts.length >= 7 ? Number(parts[6]) : 1;
+
+      const grp = rawGrp === '=' ? prevGrp : rawGrp;
+      const dest = rawDest === '=' ? prevDest : rawDest;
+      const plt = rawPlt === '=' ? prevPlt : rawPlt;
+      const olpn = rawOlpn === '=' ? prevOlpn : rawOlpn;
+      prevGrp = grp;
+      prevDest = dest;
+      prevPlt = plt;
+      prevOlpn = olpn;
+
+      rows.push({
+        orderGroup: decodeGroupCode(grp),
+        destino: dest,
+        plt,
+        olpn,
+        sku,
+        qty: Number.isFinite(qty) ? qty : 0,
+        rowCount: Number.isFinite(rowCount) && rowCount > 0 ? rowCount : 1,
+      });
+    }
+    return rows;
+  }
 
   if (rowFormat === 'v2_grouped') {
     let prevGrp = 'O';
@@ -603,13 +713,13 @@ function packPltMetaMapV2(metaMap: Map<string, PltMetaPackedEntry>): string {
 
 function unpackPltMetaMap(
   pltMetaPacked: string | undefined,
-  rowFormat?: 'v2_grouped'
+  rowFormat?: 'v2_grouped' | 'v3_destinos'
 ): Map<string, { ondas: string[]; tiposOrdem: string[]; dates: string[] }> {
   const map = new Map<string, { ondas: string[]; tiposOrdem: string[]; dates: string[] }>();
   if (!pltMetaPacked || typeof pltMetaPacked !== 'string') return map;
   const lines = pltMetaPacked.split('\n');
 
-  if (rowFormat === 'v2_grouped') {
+  if (rowFormat === 'v2_grouped' || rowFormat === 'v3_destinos') {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (!line) continue;
@@ -674,6 +784,7 @@ export function extractExpedicaoFromSheet(sheet: ParsedSheetData): ExpedicaoClou
     qty: (hasHeader && getCellText(firstRow?.[COL_QTY_IDX])) || 'Peças',
     onda: (hasHeader && getCellText(firstRow?.[COL_ONDA_IDX])) || 'Onda',
     tipoOrdem: (hasHeader && getCellText(firstRow?.[COL_TIPO_ORDEM_IDX])) || 'Tipo da Ordem',
+    destino: (hasHeader && getCellText(firstRow?.[COL_DESTINO_IDX])) || 'Destino (Col. I)',
     date:
       (dateColIdx !== null && hasHeader && getCellText(firstRow?.[dateColIdx])) ||
       (dateColLetter ? `Data (Col. ${dateColLetter})` : 'Data'),
@@ -710,6 +821,7 @@ export function extractExpedicaoFromSheet(sheet: ParsedSheetData): ExpedicaoClou
     const sku = cleanExpedicaoCode(row[COL_SKU_IDX]);
     const plt = cleanExpedicaoCode(row[COL_PLT_IDX]);
     const onda = cleanExpedicaoCode(row[COL_ONDA_IDX]);
+    const destino = cleanExpedicaoCode(row[COL_DESTINO_IDX]);
     const tipoOrdem = cleanExpedicaoCode(row[COL_TIPO_ORDEM_IDX]);
     const qtyCell = row[COL_QTY_IDX];
     const qtyText = getCellText(qtyCell);
@@ -756,7 +868,7 @@ export function extractExpedicaoFromSheet(sheet: ParsedSheetData): ExpedicaoClou
       if (dateIso) meta.dates.add(dateIso);
     }
 
-    const key = `${rowGroup}\u0000${plt}\u0000${olpn}\u0000${sku}`;
+    const key = `${rowGroup}\u0000${destino}\u0000${plt}\u0000${olpn}\u0000${sku}`;
     const existing = aggMap.get(key);
     if (existing) {
       existing.qty += qty;
@@ -764,6 +876,7 @@ export function extractExpedicaoFromSheet(sheet: ParsedSheetData): ExpedicaoClou
     } else {
       aggMap.set(key, {
         orderGroup: rowGroup,
+        destino,
         plt,
         olpn,
         sku,
@@ -789,8 +902,8 @@ export function extractExpedicaoFromSheet(sheet: ParsedSheetData): ExpedicaoClou
     uniqueSkus: skuSet.size,
     uniquePlts: pltSet.size,
     totalRows,
-    rowFormat: 'v2_grouped',
-    packedRows: packExpedicaoRows(Array.from(aggMap.values()), true),
+    rowFormat: 'v3_destinos',
+    packedRows: packExpedicaoRows(Array.from(aggMap.values()), 'v3_destinos'),
     pltMetaPacked: packPltMetaMapV2(pltMetaMap),
     ...(maxDateIso ? { maxDateIso } : {}),
     ...(dateColLetter ? { dateColLetter } : {}),
@@ -845,13 +958,13 @@ export function trimExpedicaoSummaryToCharLimit(
     return { ...summary, packedRows: '' };
   }
 
-  const isV2 = summary.rowFormat === 'v2_grouped';
+  const isGrouped = summary.rowFormat === 'v2_grouped' || summary.rowFormat === 'v3_destinos';
   const rows = unpackExpedicaoRows(summary.packedRows, summary.rowFormat);
 
   const sliceTotals = new Map<string, number>();
   const bySlice = new Map<string, ExpedicaoCompactRow[]>();
   for (const r of rows) {
-    const sliceKey = isV2 ? makeGroupPltKey(r.orderGroup || 'outros', r.plt) : r.plt;
+    const sliceKey = isGrouped ? makeGroupPltKey(r.orderGroup || 'outros', r.plt) : r.plt;
     sliceTotals.set(sliceKey, (sliceTotals.get(sliceKey) || 0) + r.qty);
     let arr = bySlice.get(sliceKey);
     if (!arr) {
@@ -871,7 +984,7 @@ export function trimExpedicaoSummaryToCharLimit(
   for (const sliceKey of orderedSlices) {
     const group = bySlice.get(sliceKey) || [];
     const groupEst = group.reduce(
-      (acc, r) => acc + r.sku.length + r.olpn.length + 16,
+      (acc, r) => acc + r.sku.length + r.olpn.length + (r.destino?.length || 0) + 18,
       sliceKey.length + 6
     );
     if (approxChars + groupEst > maxPackedChars && kept.length > 0) {
@@ -883,7 +996,7 @@ export function trimExpedicaoSummaryToCharLimit(
     if (approxChars >= maxPackedChars) break;
   }
 
-  let packed = packExpedicaoRows(kept, isV2);
+  let packed = packExpedicaoRows(kept, summary.rowFormat || false);
   if (packed.length > maxPackedChars) {
     const cut = packed.lastIndexOf('\n', maxPackedChars);
     packed = cut > 0 ? packed.slice(0, cut) : '';
@@ -892,7 +1005,7 @@ export function trimExpedicaoSummaryToCharLimit(
   let nextPltMetaPacked = summary.pltMetaPacked;
   if (typeof summary.pltMetaPacked === 'string' && summary.pltMetaPacked.length > 0) {
     const metaMap = unpackPltMetaMap(summary.pltMetaPacked, summary.rowFormat);
-    if (isV2) {
+    if (isGrouped) {
       const filteredMeta = new Map<string, PltMetaPackedEntry>();
       for (const sliceKey of keptSliceKeys) {
         const m = metaMap.get(sliceKey);
@@ -933,7 +1046,7 @@ export function getExpedicaoSummaryFromSnapshot(
 ): ExpedicaoCloudSummary | null {
   if (!snapshot) return null;
   if (
-    snapshot.expedicaoData?.rowFormat === 'v2_grouped' &&
+    snapshot.expedicaoData?.rowFormat === 'v3_destinos' &&
     snapshot.expedicaoData.maxDateIso
   ) {
     return snapshot.expedicaoData;
@@ -959,10 +1072,12 @@ export function buildExpedicaoAnalytics(
   summary: ExpedicaoCloudSummary,
   reportDateIso?: string
 ): ExpedicaoAnalytics {
-  const isV2 = summary.rowFormat === 'v2_grouped';
+  const isV2 = summary.rowFormat === 'v2_grouped' || summary.rowFormat === 'v3_destinos';
   const rows = unpackExpedicaoRows(summary.packedRows, summary.rowFormat);
   const pltMetaMap = unpackPltMetaMap(summary.pltMetaPacked, summary.rowFormat);
   const hasPltMeta = summary.pltMetaPacked !== undefined;
+  const hasDestinoData =
+    summary.rowFormat === 'v3_destinos' || rows.some((r) => Boolean((r.destino || '').trim()));
 
   const allOndasSet = new Set<string>();
   const allTiposSet = new Set<string>();
@@ -1450,6 +1565,7 @@ export function buildExpedicaoAnalytics(
       qty: summary.headers?.qty || 'Peças',
       onda: summary.headers?.onda || 'Onda',
       tipoOrdem: summary.headers?.tipoOrdem || 'Tipo da Ordem',
+      destino: summary.headers?.destino || 'Destino (Col. I)',
       date: summary.headers?.date || 'Data',
     },
     plts,
@@ -1464,6 +1580,7 @@ export function buildExpedicaoAnalytics(
     availableDates,
     hasPltMeta,
     hasRowGroupSplit: isV2,
+    hasDestinoData,
     hasDateData,
     rows,
     isDetailTruncated,
@@ -2083,4 +2200,1075 @@ export async function exportExpedicaoToExcel(
       ? `_${filterGroup}`
       : '_cabide_b2b';
   await downloadExecutiveWorkbook(workbook, `expedicao${suffix}_${safeLabel}.xlsx`);
+}
+
+// ============================================================================
+// EXPEDIÇÃO · DESTINOS (COLUNA I) + DE/PARA
+// ============================================================================
+
+export function normalizeDestinoCodeKey(raw: string | undefined | null): string {
+  if (!raw) return '';
+  let s = String(raw)
+    .replace(/[\t\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+  if (!s) return '';
+  // Strip trailing .0 from numeric Excel values like "104.0"
+  if (/^\d+\.0+$/.test(s)) {
+    s = s.replace(/\.0+$/, '');
+  }
+  return s;
+}
+
+export function buildDestinoLookupMap(
+  mapping: ExpedicaoDestinoMappingConfig | null | undefined
+): Map<string, ExpedicaoDestinoMappingRule> {
+  const map = new Map<string, ExpedicaoDestinoMappingRule>();
+  if (!mapping?.rules || mapping.rules.length === 0) return map;
+  for (const rule of mapping.rules) {
+    const key = normalizeDestinoCodeKey(rule.code);
+    if (!key || !rule.label?.trim()) continue;
+    map.set(key, rule);
+    if (/^0+\d+$/.test(key)) {
+      const stripped = key.replace(/^0+/, '');
+      if (stripped && !map.has(stripped)) {
+        map.set(stripped, rule);
+      }
+    }
+  }
+  return map;
+}
+
+export function resolveDestinoRule(
+  rawCode: string | undefined | null,
+  lookupMap: Map<string, ExpedicaoDestinoMappingRule>
+): ExpedicaoDestinoMappingRule | null {
+  if (lookupMap.size === 0) return null;
+  const key = normalizeDestinoCodeKey(rawCode);
+  if (!key) return null;
+  const exact = lookupMap.get(key);
+  if (exact) return exact;
+  if (/^0+\d+$/.test(key)) {
+    const stripped = key.replace(/^0+/, '');
+    if (stripped) {
+      const found = lookupMap.get(stripped);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+export function parseExpedicaoDestinoDeParaWorkbook(
+  workbook: ParsedWorkbookData
+): ExpedicaoDestinoMappingConfig {
+  // Pick the sheet with the most populated rows (minimum 2 columns)
+  let bestSheet = workbook.sheets[0];
+  let bestScore = -1;
+  for (const sheet of workbook.sheets) {
+    if (!sheet || !sheet.rows || sheet.rows.length === 0) continue;
+    let nonEmptyTwoCol = 0;
+    const lim = Math.min(sheet.rows.length, 80);
+    for (let r = 0; r < lim; r++) {
+      const row = sheet.rows[r];
+      if (!row) continue;
+      let filled = 0;
+      for (let c = 0; c < Math.min(row.length, 12); c++) {
+        if (getCellText(row[c])) filled++;
+      }
+      if (filled >= 2) nonEmptyTwoCol++;
+    }
+    const score = nonEmptyTwoCol * 100 + Math.min(sheet.rowCount, 50000);
+    if (score > bestScore) {
+      bestScore = score;
+      bestSheet = sheet;
+    }
+  }
+
+  if (!bestSheet || !bestSheet.rows || bestSheet.rows.length === 0) {
+    throw new Error('A planilha de De/Para está vazia ou não possui colunas legíveis.');
+  }
+
+  // Find first non-empty row as candidate header
+  let firstRowIdx = 0;
+  while (firstRowIdx < bestSheet.rows.length) {
+    const row = bestSheet.rows[firstRowIdx];
+    if (row && row.some((cell) => getCellText(cell) !== '')) break;
+    firstRowIdx++;
+  }
+  const firstRow = bestSheet.rows[firstRowIdx];
+  if (!firstRow) {
+    throw new Error('Nenhuma linha válida encontrada na planilha de De/Para.');
+  }
+
+  const maxCols = Math.min(
+    Math.max(bestSheet.colCount || 0, firstRow.length, 2),
+    20
+  );
+
+  const normHeaders = Array.from({ length: maxCols }, (_, c) =>
+    getCellText(firstRow[c])
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase()
+      .replace(/[_\-.]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
+
+  const codeHeaderRe =
+    /^(?:DE|COD|CODIGO|NUM|NUMERO|ID|COLUNA I|COL I|LOJA|FILIAL|SITE|STORE|CD|DESTINO COD|COD DESTINO|CHAVE|REF|REFERENCIA)$|\b(?:CODIGO|COD|NUMERO|COLUNA I|COL I|ID DESTINO|COD LOJA|COD FILIAL|COD DESTINO)\b/;
+  const nameHeaderRe =
+    /^(?:PARA|DESTINO|NOME|DESCRICAO|DESC|LOJA|FILIAL|RAZAO|RAZAO SOCIAL|UNIDADE|LOCAL|CLIENTE|CIDADE|NOME DESTINO|DESCRICAO DESTINO)$|\b(?:DESTINO|DESCRICAO|NOME|RAZAO|UNIDADE|CLIENTE|LOCAL)\b/;
+  const extraHeaderRe =
+    /\b(?:UF|ESTADO|REGIAO|CIDADE|ROTA|CANAL|TIPO|TRANSPORTADORA|OBSERVACAO|OBS|ENDERECO|GRUPO)\b/;
+
+  let codeColIdx = -1;
+  let nameColIdx = -1;
+  let extraColIdx = -1;
+
+  for (let c = 0; c < maxCols; c++) {
+    const h = normHeaders[c] || '';
+    if (!h) continue;
+    if (codeColIdx < 0 && codeHeaderRe.test(h)) {
+      codeColIdx = c;
+    }
+  }
+  for (let c = 0; c < maxCols; c++) {
+    if (c === codeColIdx) continue;
+    const h = normHeaders[c] || '';
+    if (!h) continue;
+    if (nameColIdx < 0 && nameHeaderRe.test(h)) {
+      nameColIdx = c;
+    }
+  }
+  for (let c = 0; c < maxCols; c++) {
+    if (c === codeColIdx || c === nameColIdx) continue;
+    const h = normHeaders[c] || '';
+    if (!h) continue;
+    if (extraColIdx < 0 && extraHeaderRe.test(h)) {
+      extraColIdx = c;
+    }
+  }
+
+  const hasDetectedHeader = codeColIdx >= 0 || nameColIdx >= 0;
+
+  if (codeColIdx < 0) codeColIdx = 0;
+  if (nameColIdx < 0) {
+    nameColIdx = codeColIdx === 0 ? 1 : 0;
+  }
+
+  // Fallback check: if row 0 has text in both cols and row 1 has a numeric code in codeColIdx, treat row 0 as header
+  let startIdx = firstRowIdx;
+  if (hasDetectedHeader) {
+    startIdx = firstRowIdx + 1;
+  } else if (bestSheet.rows.length > firstRowIdx + 1) {
+    const c0 = getCellText(firstRow[codeColIdx]);
+    const c1 = getCellText(bestSheet.rows[firstRowIdx + 1]?.[codeColIdx]);
+    if (c0 && !/^\d+$/.test(c0) && c1 && /^\d+$/.test(c1)) {
+      startIdx = firstRowIdx + 1;
+    }
+  }
+
+  const rulesByKey = new Map<string, ExpedicaoDestinoMappingRule>();
+  for (let r = startIdx; r < bestSheet.rows.length; r++) {
+    const row = bestSheet.rows[r];
+    if (!row) continue;
+    const rawCode = cleanExpedicaoCode(row[codeColIdx]);
+    const rawLabel = getCellText(row[nameColIdx]).replace(/[\t\r\n]+/g, ' ').trim();
+    const rawExtra =
+      extraColIdx >= 0
+        ? getCellText(row[extraColIdx]).replace(/[\t\r\n]+/g, ' ').trim()
+        : '';
+
+    const normKey = normalizeDestinoCodeKey(rawCode);
+    if (!normKey || !rawLabel) continue;
+    rulesByKey.set(normKey, {
+      code: normKey,
+      label: rawLabel.slice(0, 120),
+      ...(rawExtra ? { extra: rawExtra.slice(0, 80) } : {}),
+    });
+  }
+
+  const rules = Array.from(rulesByKey.values()).sort((a, b) =>
+    a.code.localeCompare(b.code, 'pt-BR', { numeric: true })
+  );
+
+  if (rules.length === 0) {
+    throw new Error(
+      'Nenhum par Código (Coluna I) → Destino foi encontrado na planilha. Verifique se a Coluna A possui o código/número e a Coluna B possui o nome do destino.'
+    );
+  }
+
+  return {
+    fileName: workbook.fileName || 'depara_destinos.xlsx',
+    sheetName: bestSheet.name || 'DePara',
+    uploadedAtIso: new Date().toISOString(),
+    rules,
+  };
+}
+
+export interface ExpedicaoDestinoPltNode extends ExpedicaoPltNode {
+  destinoCode: string;
+  destinoDisplayCode: string;
+  destinoName: string | null;
+  destinoExtra: string | null;
+  isDestinoMapped: boolean;
+  isDestinoUnassigned: boolean;
+}
+
+export interface ExpedicaoDestinoGroup {
+  destinoKey: string;
+  code: string;
+  displayCode: string;
+  mappedName: string | null;
+  extraInfo: string | null;
+  displayTitle: string;
+  isMapped: boolean;
+  isUnassigned: boolean;
+  totalPecas: number;
+  uniquePlts: number;
+  uniqueOlpns: number;
+  uniqueSkus: number;
+  rowCount: number;
+  sharePecas: number;
+  pendingPlts: number;
+  pendingPecas: number;
+  plts: ExpedicaoDestinoPltNode[];
+}
+
+export interface ExpedicaoDestinoOlpnItem extends ExpedicaoOlpnSummaryItem {
+  destinoCode: string;
+  destinoDisplayCode: string;
+  destinoName: string | null;
+  isDestinoMapped: boolean;
+}
+
+export interface ExpedicaoDestinoSkuItem {
+  sku: string;
+  isUnassigned: boolean;
+  uniqueDestinos: number;
+  uniquePlts: number;
+  uniqueOlpns: number;
+  totalPecas: number;
+  rowCount: number;
+  sharePecas: number;
+  destinos: { code: string; label: string }[];
+  plts: string[];
+  olpns: string[];
+}
+
+export interface ExpedicaoDestinosAnalytics {
+  totals: {
+    totalPecas: number;
+    uniqueDestinos: number;
+    mappedDestinos: number;
+    unmappedDestinos: number;
+    uniquePlts: number;
+    uniqueOlpns: number;
+    uniqueSkus: number;
+    pendingPlts: number;
+    pendingPecas: number;
+  };
+  destinos: ExpedicaoDestinoGroup[];
+  flatPlts: ExpedicaoDestinoPltNode[];
+  flatOlpns: ExpedicaoDestinoOlpnItem[];
+  flatSkus: ExpedicaoDestinoSkuItem[];
+  availableDestinos: { code: string; label: string; isMapped: boolean; totalPecas: number }[];
+  availableOndas: string[];
+  availableTiposOrdem: string[];
+  availableDates: { iso: string; label: string; daysOld: number | null; isPending: boolean }[];
+  hasDestinoData: boolean;
+  hasDateData: boolean;
+  referenceDateIso: string;
+  referenceDateLabel: string;
+  destinoHeader: string;
+}
+
+export function buildExpedicaoDestinosAnalytics(
+  summary: ExpedicaoCloudSummary,
+  mapping: ExpedicaoDestinoMappingConfig | null | undefined,
+  reportDateIso?: string
+): ExpedicaoDestinosAnalytics {
+  const isGrouped = summary.rowFormat === 'v2_grouped' || summary.rowFormat === 'v3_destinos';
+  const rows = unpackExpedicaoRows(summary.packedRows, summary.rowFormat);
+  const pltMetaMap = unpackPltMetaMap(summary.pltMetaPacked, summary.rowFormat);
+  const lookupMap = buildDestinoLookupMap(mapping);
+
+  const hasDestinoData =
+    summary.rowFormat === 'v3_destinos' || rows.some((r) => Boolean((r.destino || '').trim()));
+
+  const allOndasSet = new Set<string>();
+  const allTiposSet = new Set<string>();
+  const allDatesSet = new Set<string>();
+  let detectedMaxDateIso: string | null = summary.maxDateIso || null;
+
+  for (const m of pltMetaMap.values()) {
+    for (const o of m.ondas) allOndasSet.add(o);
+    for (const t of m.tiposOrdem) allTiposSet.add(t);
+    for (const d of m.dates) {
+      allDatesSet.add(d);
+      if (detectedMaxDateIso === null || d > detectedMaxDateIso) {
+        detectedMaxDateIso = d;
+      }
+    }
+  }
+
+  const hasDateData = allDatesSet.size > 0 || Boolean(summary.maxDateIso);
+  const validReportIso =
+    reportDateIso && /^\d{4}-\d{2}-\d{2}$/.test(reportDateIso) ? reportDateIso : null;
+  let referenceDateIso = validReportIso || detectedMaxDateIso || getTodayIsoDate();
+  if (validReportIso && detectedMaxDateIso && detectedMaxDateIso > validReportIso) {
+    referenceDateIso = detectedMaxDateIso;
+  }
+  const referenceDateLabel = formatIsoDatePtBr(referenceDateIso);
+
+  const lookupPltMeta = (group: ExpedicaoOrderGroup, rawPlt: string) =>
+    isGrouped ? pltMetaMap.get(makeGroupPltKey(group, rawPlt)) : pltMetaMap.get(rawPlt);
+
+  interface AccSku {
+    sku: string;
+    isUnassigned: boolean;
+    qty: number;
+    rowCount: number;
+  }
+  interface AccOlpn {
+    olpn: string;
+    isUnassigned: boolean;
+    totalPecas: number;
+    rowCount: number;
+    skuSet: Set<string>;
+    skuMap: Map<string, AccSku>;
+  }
+  interface AccDestPlt {
+    nodeKey: string;
+    destinoCode: string;
+    orderGroup: ExpedicaoOrderGroup;
+    plt: string;
+    rawPltKey: string;
+    isUnassigned: boolean;
+    totalPecas: number;
+    rowCount: number;
+    olpnSet: Set<string>;
+    skuSet: Set<string>;
+    olpnMap: Map<string, AccOlpn>;
+  }
+  interface AccDestGroup {
+    code: string;
+    isUnassigned: boolean;
+    totalPecas: number;
+    rowCount: number;
+    pltSet: Set<string>;
+    olpnSet: Set<string>;
+    skuSet: Set<string>;
+    pltMap: Map<string, AccDestPlt>;
+  }
+
+  const destMap = new Map<string, AccDestGroup>();
+  const flatOlpnMap = new Map<
+    string,
+    {
+      nodeKey: string;
+      destinoCode: string;
+      orderGroup: ExpedicaoOrderGroup;
+      olpn: string;
+      isUnassigned: boolean;
+      pltSet: Set<string>;
+      rawPltKeys: Set<string>;
+      skuSet: Set<string>;
+      totalPecas: number;
+      rowCount: number;
+      skuMap: Map<string, { sku: string; isUnassigned: boolean; qty: number; rowCount: number }>;
+    }
+  >();
+  const flatSkuMap = new Map<
+    string,
+    {
+      sku: string;
+      isUnassigned: boolean;
+      destinoSet: Set<string>;
+      pltSet: Set<string>;
+      olpnSet: Set<string>;
+      totalPecas: number;
+      rowCount: number;
+    }
+  >();
+
+  let totalPecasAcc = 0;
+  const globalPltSet = new Set<string>();
+  const globalOlpnSet = new Set<string>();
+  const globalSkuSet = new Set<string>();
+
+  for (const r of rows) {
+    const qty = Number.isFinite(r.qty) ? r.qty : 0;
+    const rc = Number.isFinite(r.rowCount) && r.rowCount > 0 ? r.rowCount : 1;
+    totalPecasAcc += qty;
+
+    const destCode = normalizeDestinoCodeKey(r.destino);
+    const destUnassigned = !destCode;
+    const pltDisplay = r.plt || UNASSIGNED_PLT_LABEL;
+    const pltUnassigned = !r.plt;
+    const olpnDisplay = r.olpn || UNASSIGNED_OLPN_LABEL;
+    const olpnUnassigned = !r.olpn;
+    const skuDisplay = r.sku || UNASSIGNED_SKU_LABEL;
+    const skuUnassigned = !r.sku;
+
+    if (!pltUnassigned) globalPltSet.add(r.plt);
+    if (!olpnUnassigned) globalOlpnSet.add(r.olpn);
+    if (!skuUnassigned) globalSkuSet.add(r.sku);
+
+    const rowGroup: ExpedicaoOrderGroup = isGrouped
+      ? r.orderGroup || 'outros'
+      : classifyExpedicaoOrderTypes(pltMetaMap.get(r.plt)?.tiposOrdem || []);
+
+    let dGroup = destMap.get(destCode);
+    if (!dGroup) {
+      dGroup = {
+        code: destCode,
+        isUnassigned: destUnassigned,
+        totalPecas: 0,
+        rowCount: 0,
+        pltSet: new Set(),
+        olpnSet: new Set(),
+        skuSet: new Set(),
+        pltMap: new Map(),
+      };
+      destMap.set(destCode, dGroup);
+    }
+    dGroup.totalPecas += qty;
+    dGroup.rowCount += rc;
+    if (!pltUnassigned) dGroup.pltSet.add(r.plt);
+    if (!olpnUnassigned) dGroup.olpnSet.add(r.olpn);
+    if (!skuUnassigned) dGroup.skuSet.add(r.sku);
+
+    const pltNodeKey = `${destCode || '__NONE__'}::${rowGroup}::${pltDisplay}`;
+    let pltNode = dGroup.pltMap.get(pltNodeKey);
+    if (!pltNode) {
+      pltNode = {
+        nodeKey: pltNodeKey,
+        destinoCode: destCode,
+        orderGroup: rowGroup,
+        plt: pltDisplay,
+        rawPltKey: r.plt,
+        isUnassigned: pltUnassigned,
+        totalPecas: 0,
+        rowCount: 0,
+        olpnSet: new Set(),
+        skuSet: new Set(),
+        olpnMap: new Map(),
+      };
+      dGroup.pltMap.set(pltNodeKey, pltNode);
+    }
+    pltNode.totalPecas += qty;
+    pltNode.rowCount += rc;
+    if (!olpnUnassigned) pltNode.olpnSet.add(r.olpn);
+    if (!skuUnassigned) pltNode.skuSet.add(r.sku);
+
+    let olpnNode = pltNode.olpnMap.get(olpnDisplay);
+    if (!olpnNode) {
+      olpnNode = {
+        olpn: olpnDisplay,
+        isUnassigned: olpnUnassigned,
+        totalPecas: 0,
+        rowCount: 0,
+        skuSet: new Set(),
+        skuMap: new Map(),
+      };
+      pltNode.olpnMap.set(olpnDisplay, olpnNode);
+    }
+    olpnNode.totalPecas += qty;
+    olpnNode.rowCount += rc;
+    if (!skuUnassigned) olpnNode.skuSet.add(r.sku);
+
+    let skuNode = olpnNode.skuMap.get(skuDisplay);
+    if (!skuNode) {
+      skuNode = { sku: skuDisplay, isUnassigned: skuUnassigned, qty: 0, rowCount: 0 };
+      olpnNode.skuMap.set(skuDisplay, skuNode);
+    }
+    skuNode.qty += qty;
+    skuNode.rowCount += rc;
+
+    const flatOlpnKey = `${destCode || '__NONE__'}::${rowGroup}::${olpnDisplay}`;
+    let fOlpn = flatOlpnMap.get(flatOlpnKey);
+    if (!fOlpn) {
+      fOlpn = {
+        nodeKey: flatOlpnKey,
+        destinoCode: destCode,
+        orderGroup: rowGroup,
+        olpn: olpnDisplay,
+        isUnassigned: olpnUnassigned,
+        pltSet: new Set(),
+        rawPltKeys: new Set(),
+        skuSet: new Set(),
+        totalPecas: 0,
+        rowCount: 0,
+        skuMap: new Map(),
+      };
+      flatOlpnMap.set(flatOlpnKey, fOlpn);
+    }
+    fOlpn.totalPecas += qty;
+    fOlpn.rowCount += rc;
+    fOlpn.rawPltKeys.add(r.plt);
+    if (!pltUnassigned) fOlpn.pltSet.add(r.plt);
+    if (!skuUnassigned) fOlpn.skuSet.add(r.sku);
+    let fOlpnSku = fOlpn.skuMap.get(skuDisplay);
+    if (!fOlpnSku) {
+      fOlpnSku = { sku: skuDisplay, isUnassigned: skuUnassigned, qty: 0, rowCount: 0 };
+      fOlpn.skuMap.set(skuDisplay, fOlpnSku);
+    }
+    fOlpnSku.qty += qty;
+    fOlpnSku.rowCount += rc;
+
+    let fSku = flatSkuMap.get(skuDisplay);
+    if (!fSku) {
+      fSku = {
+        sku: skuDisplay,
+        isUnassigned: skuUnassigned,
+        destinoSet: new Set(),
+        pltSet: new Set(),
+        olpnSet: new Set(),
+        totalPecas: 0,
+        rowCount: 0,
+      };
+      flatSkuMap.set(skuDisplay, fSku);
+    }
+    fSku.totalPecas += qty;
+    fSku.rowCount += rc;
+    if (!destUnassigned) fSku.destinoSet.add(destCode);
+    if (!pltUnassigned) fSku.pltSet.add(r.plt);
+    if (!olpnUnassigned) fSku.olpnSet.add(r.olpn);
+  }
+
+  const grandTotal = summary.totalPecas > 0 ? summary.totalPecas : totalPecasAcc;
+  const flatPlts: ExpedicaoDestinoPltNode[] = [];
+  let mappedDestinosCount = 0;
+  let unmappedDestinosCount = 0;
+  const pendingPltSet = new Set<string>();
+  let pendingPecasTotal = 0;
+
+  const destinos: ExpedicaoDestinoGroup[] = Array.from(destMap.values())
+    .sort((a, b) => {
+      if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+      if (b.totalPecas !== a.totalPecas) return b.totalPecas - a.totalPecas;
+      return a.code.localeCompare(b.code, 'pt-BR', { numeric: true });
+    })
+    .map((d) => {
+      const rule = d.isUnassigned ? null : resolveDestinoRule(d.code, lookupMap);
+      const mappedName = rule?.label || null;
+      const extraInfo = rule?.extra || null;
+      const isMapped = Boolean(mappedName);
+      if (!d.isUnassigned) {
+        if (isMapped) mappedDestinosCount++;
+        else unmappedDestinosCount++;
+      }
+
+      const displayCode = d.isUnassigned ? UNASSIGNED_DESTINO_LABEL : d.code;
+      const displayTitle = d.isUnassigned
+        ? UNASSIGNED_DESTINO_LABEL
+        : mappedName
+          ? `${d.code} · ${mappedName}`
+          : d.code;
+
+      let dPendingPlts = 0;
+      let dPendingPecas = 0;
+
+      const plts: ExpedicaoDestinoPltNode[] = Array.from(d.pltMap.values())
+        .sort((a, b) => {
+          if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+          if (b.totalPecas !== a.totalPecas) return b.totalPecas - a.totalPecas;
+          return a.plt.localeCompare(b.plt, 'pt-BR', { numeric: true });
+        })
+        .map((p) => {
+          const meta = lookupPltMeta(p.orderGroup, p.rawPltKey);
+          const ondas = meta?.ondas || [];
+          const tiposOrdem = meta?.tiposOrdem || [];
+          const dates = meta?.dates || [];
+          const oldestDateIso = dates.length > 0 ? dates[0]! : null;
+          const daysOld = oldestDateIso ? computeDaysDiff(referenceDateIso, oldestDateIso) : null;
+          const isPending = daysOld !== null && daysOld > EXPEDICAO_PENDING_DAYS_THRESHOLD;
+
+          if (isPending) {
+            dPendingPlts++;
+            dPendingPecas += p.totalPecas;
+            if (!p.isUnassigned) pendingPltSet.add(p.plt);
+            pendingPecasTotal += p.totalPecas;
+          }
+
+          const olpns: ExpedicaoOlpnNode[] = Array.from(p.olpnMap.values())
+            .sort((a, b) => {
+              if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+              if (b.totalPecas !== a.totalPecas) return b.totalPecas - a.totalPecas;
+              return a.olpn.localeCompare(b.olpn, 'pt-BR', { numeric: true });
+            })
+            .map((o) => {
+              const skus: ExpedicaoSkuNode[] = Array.from(o.skuMap.values())
+                .sort((a, b) => {
+                  if (b.qty !== a.qty) return b.qty - a.qty;
+                  return a.sku.localeCompare(b.sku, 'pt-BR', { numeric: true });
+                })
+                .map((s) => ({
+                  sku: s.sku,
+                  isUnassigned: s.isUnassigned,
+                  qty: s.qty,
+                  rowCount: s.rowCount,
+                  shareInOlpn: o.totalPecas > 0 ? (s.qty / o.totalPecas) * 100 : 0,
+                }));
+
+              return {
+                olpn: o.olpn,
+                isUnassigned: o.isUnassigned,
+                totalPecas: o.totalPecas,
+                uniqueSkus: o.skuSet.size,
+                rowCount: o.rowCount,
+                shareInPlt: p.totalPecas > 0 ? (o.totalPecas / p.totalPecas) * 100 : 0,
+                skus,
+              };
+            });
+
+          const node: ExpedicaoDestinoPltNode = {
+            nodeKey: p.nodeKey,
+            plt: p.plt,
+            isUnassigned: p.isUnassigned,
+            ondas,
+            tiposOrdem,
+            dates,
+            oldestDateIso,
+            dateLabel: formatDateRangeLabel(dates),
+            daysOld,
+            isPending,
+            ondaLabel: ondas.join(', '),
+            tipoOrdemLabel: tiposOrdem.join(', '),
+            orderGroup: p.orderGroup,
+            totalPecas: p.totalPecas,
+            uniqueOlpns: p.olpnSet.size,
+            uniqueSkus: p.skuSet.size,
+            rowCount: p.rowCount,
+            sharePecas: grandTotal > 0 ? (p.totalPecas / grandTotal) * 100 : 0,
+            olpns,
+            destinoCode: d.code,
+            destinoDisplayCode: displayCode,
+            destinoName: mappedName,
+            destinoExtra: extraInfo,
+            isDestinoMapped: isMapped,
+            isDestinoUnassigned: d.isUnassigned,
+          };
+          flatPlts.push(node);
+          return node;
+        });
+
+      return {
+        destinoKey: d.code || '__NONE__',
+        code: d.code,
+        displayCode,
+        mappedName,
+        extraInfo,
+        displayTitle,
+        isMapped,
+        isUnassigned: d.isUnassigned,
+        totalPecas: Number(d.totalPecas.toFixed(4)),
+        uniquePlts: d.pltSet.size,
+        uniqueOlpns: d.olpnSet.size,
+        uniqueSkus: d.skuSet.size,
+        rowCount: d.rowCount,
+        sharePecas: grandTotal > 0 ? (d.totalPecas / grandTotal) * 100 : 0,
+        pendingPlts: dPendingPlts,
+        pendingPecas: Number(dPendingPecas.toFixed(4)),
+        plts,
+      };
+    });
+
+  flatPlts.sort((a, b) => {
+    if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+    if (b.totalPecas !== a.totalPecas) return b.totalPecas - a.totalPecas;
+    return a.plt.localeCompare(b.plt, 'pt-BR', { numeric: true });
+  });
+
+  const flatOlpns: ExpedicaoDestinoOlpnItem[] = Array.from(flatOlpnMap.values())
+    .sort((a, b) => {
+      if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+      if (b.totalPecas !== a.totalPecas) return b.totalPecas - a.totalPecas;
+      return a.olpn.localeCompare(b.olpn, 'pt-BR', { numeric: true });
+    })
+    .map((o) => {
+      const rule = o.destinoCode ? resolveDestinoRule(o.destinoCode, lookupMap) : null;
+      const ondaSet = new Set<string>();
+      const tipoSet = new Set<string>();
+      const dateSet = new Set<string>();
+      for (const rawPlt of o.rawPltKeys) {
+        const meta = lookupPltMeta(o.orderGroup, rawPlt);
+        if (meta) {
+          for (const v of meta.ondas) ondaSet.add(v);
+          for (const v of meta.tiposOrdem) tipoSet.add(v);
+          for (const dt of meta.dates) dateSet.add(dt);
+        }
+      }
+      const dates = Array.from(dateSet).sort();
+      const oldestDateIso = dates.length > 0 ? dates[0]! : null;
+      const daysOld = oldestDateIso ? computeDaysDiff(referenceDateIso, oldestDateIso) : null;
+      const isPending = daysOld !== null && daysOld > EXPEDICAO_PENDING_DAYS_THRESHOLD;
+
+      return {
+        nodeKey: o.nodeKey,
+        olpn: o.olpn,
+        isUnassigned: o.isUnassigned,
+        plts: Array.from(o.pltSet).sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true })),
+        ondas: Array.from(ondaSet).sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true })),
+        tiposOrdem: Array.from(tipoSet).sort((a, b) =>
+          a.localeCompare(b, 'pt-BR', { numeric: true })
+        ),
+        dates,
+        oldestDateIso,
+        dateLabel: formatDateRangeLabel(dates),
+        daysOld,
+        isPending,
+        orderGroup: o.orderGroup,
+        uniqueSkus: o.skuSet.size,
+        totalPecas: o.totalPecas,
+        rowCount: o.rowCount,
+        sharePecas: grandTotal > 0 ? (o.totalPecas / grandTotal) * 100 : 0,
+        skus: Array.from(o.skuMap.values()).sort((a, b) => b.qty - a.qty),
+        destinoCode: o.destinoCode,
+        destinoDisplayCode: o.destinoCode || UNASSIGNED_DESTINO_LABEL,
+        destinoName: rule?.label || null,
+        isDestinoMapped: Boolean(rule?.label),
+      };
+    });
+
+  const flatSkus: ExpedicaoDestinoSkuItem[] = Array.from(flatSkuMap.values())
+    .sort((a, b) => {
+      if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+      if (b.totalPecas !== a.totalPecas) return b.totalPecas - a.totalPecas;
+      return a.sku.localeCompare(b.sku, 'pt-BR', { numeric: true });
+    })
+    .map((s) => {
+      const destList = Array.from(s.destinoSet)
+        .sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true }))
+        .map((code) => {
+          const rule = resolveDestinoRule(code, lookupMap);
+          return {
+            code,
+            label: rule?.label ? `${code} · ${rule.label}` : code,
+          };
+        });
+      return {
+        sku: s.sku,
+        isUnassigned: s.isUnassigned,
+        uniqueDestinos: s.destinoSet.size,
+        uniquePlts: s.pltSet.size,
+        uniqueOlpns: s.olpnSet.size,
+        totalPecas: s.totalPecas,
+        rowCount: s.rowCount,
+        sharePecas: grandTotal > 0 ? (s.totalPecas / grandTotal) * 100 : 0,
+        destinos: destList,
+        plts: Array.from(s.pltSet).sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true })),
+        olpns: Array.from(s.olpnSet).sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true })),
+      };
+    });
+
+  const availableDates = Array.from(allDatesSet)
+    .sort()
+    .map((iso) => {
+      const daysOld = computeDaysDiff(referenceDateIso, iso);
+      return {
+        iso,
+        label: formatIsoDatePtBr(iso),
+        daysOld,
+        isPending: daysOld !== null && daysOld > EXPEDICAO_PENDING_DAYS_THRESHOLD,
+      };
+    });
+
+  const uniqueDestinosCount = destinos.filter((d) => !d.isUnassigned).length;
+
+  return {
+    totals: {
+      totalPecas: summary.totalPecas,
+      uniqueDestinos: uniqueDestinosCount,
+      mappedDestinos: mappedDestinosCount,
+      unmappedDestinos: unmappedDestinosCount,
+      uniquePlts: globalPltSet.size,
+      uniqueOlpns: globalOlpnSet.size,
+      uniqueSkus: globalSkuSet.size,
+      pendingPlts: pendingPltSet.size,
+      pendingPecas: Number(pendingPecasTotal.toFixed(4)),
+    },
+    destinos,
+    flatPlts,
+    flatOlpns,
+    flatSkus,
+    availableDestinos: destinos.map((d) => ({
+      code: d.destinoKey,
+      label: d.displayTitle,
+      isMapped: d.isMapped,
+      totalPecas: d.totalPecas,
+    })),
+    availableOndas: Array.from(allOndasSet).sort((a, b) =>
+      a.localeCompare(b, 'pt-BR', { numeric: true })
+    ),
+    availableTiposOrdem: Array.from(allTiposSet).sort((a, b) =>
+      a.localeCompare(b, 'pt-BR', { numeric: true })
+    ),
+    availableDates,
+    hasDestinoData,
+    hasDateData,
+    referenceDateIso,
+    referenceDateLabel,
+    destinoHeader: summary.headers?.destino || 'Destino (Col. I)',
+  };
+}
+
+export async function exportExpedicaoDestinosToExcel(
+  summary: ExpedicaoCloudSummary,
+  snapshotLabel: string,
+  mapping: ExpedicaoDestinoMappingConfig | null | undefined,
+  options?: {
+    reportDateIso?: string;
+    filterDestinoKey?: string;
+    onlyPending?: boolean;
+    accentHex?: string;
+  }
+): Promise<void> {
+  const analytics = buildExpedicaoDestinosAnalytics(summary, mapping, options?.reportDateIso);
+  const workbook = await createExecutiveWorkbook();
+  const onlyPending = Boolean(options?.onlyPending);
+  const filterDestKey = options?.filterDestinoKey && options.filterDestinoKey !== 'ALL'
+    ? options.filterDestinoKey
+    : null;
+  const generatedAt = formatPtBrTimestamp(new Date());
+  const accentHex = options?.accentHex || (onlyPending ? 'F43F5E' : '38BDF8');
+
+  const targetDestinos = analytics.destinos
+    .filter((d) => !filterDestKey || d.destinoKey === filterDestKey)
+    .map((d) => {
+      if (!onlyPending) return d;
+      const pendPlts = d.plts.filter((p) => p.isPending);
+      const pltSet = new Set<string>();
+      const olpnSet = new Set<string>();
+      const skuSet = new Set<string>();
+      let pecas = 0;
+      for (const p of pendPlts) {
+        pecas += p.totalPecas;
+        if (!p.isUnassigned) pltSet.add(p.plt);
+        for (const o of p.olpns) {
+          if (!o.isUnassigned) olpnSet.add(o.olpn);
+          for (const s of o.skus) {
+            if (!s.isUnassigned) skuSet.add(s.sku);
+          }
+        }
+      }
+      return {
+        ...d,
+        plts: pendPlts,
+        totalPecas: pecas,
+        uniquePlts: pltSet.size,
+        uniqueOlpns: olpnSet.size,
+        uniqueSkus: skuSet.size,
+        pendingPlts: pltSet.size,
+        pendingPecas: pecas,
+      };
+    })
+    .filter((d) => d.plts.length > 0);
+
+  const totalPecasScope = targetDestinos.reduce((s, d) => s + d.totalPecas, 0);
+  const totalPltsScope = new Set(
+    targetDestinos.flatMap((d) => d.plts.filter((p) => !p.isUnassigned).map((p) => p.plt))
+  ).size;
+  const totalOlpnsScope = new Set(
+    targetDestinos.flatMap((d) =>
+      d.plts.flatMap((p) => p.olpns.filter((o) => !o.isUnassigned).map((o) => o.olpn))
+    )
+  ).size;
+  const totalSkusScope = new Set(
+    targetDestinos.flatMap((d) =>
+      d.plts.flatMap((p) =>
+        p.olpns.flatMap((o) => o.skus.filter((s) => !s.isUnassigned).map((s) => s.sku))
+      )
+    )
+  ).size;
+  const mappedCountScope = targetDestinos.filter((d) => !d.isUnassigned && d.isMapped).length;
+
+  const deParaNote = mapping
+    ? `De/Para: ${mapping.fileName} (${mapping.rules.length.toLocaleString('pt-BR')} regras)`
+    : 'Sem De/Para anexado';
+  const subtitle = `Relatório: ${snapshotLabel || 'Expedição'}  |  ${deParaNote}  |  Gerado em ${generatedAt}  |  ${targetDestinos.length.toLocaleString('pt-BR')} destinos · ${totalPltsScope.toLocaleString('pt-BR')} PLTs · ${totalPecasScope.toLocaleString('pt-BR')} peças`;
+
+  // ABA 1: RESUMO POR DESTINO
+  const wsResumo = addExecutiveWorksheet(workbook, 'Resumo Destinos', {
+    freezeRow: 7,
+    showGridLines: false,
+  });
+  const resumoCols = 11;
+  applyExecutiveBanner(
+    wsResumo,
+    resumoCols,
+    `EXPEDIÇÃO · DESTINOS (COLUNA I)${onlyPending ? ' — PENDENTES (> 5 DIAS)' : ''}`,
+    subtitle,
+    accentHex
+  );
+
+  const kpiCards: ExecutiveKpiCard[] = [
+    { label: 'DESTINOS (COL. I)', value: targetDestinos.length, numFmt: '#,##0', colSpan: 2 },
+    {
+      label: 'IDENTIFICADOS (DE/PARA)',
+      value: mappedCountScope,
+      numFmt: '#,##0',
+      colSpan: 2,
+      tone: mappedCountScope > 0 ? 'positive' : 'warning',
+    },
+    { label: 'PLTs ÚNICOS', value: totalPltsScope, numFmt: '#,##0' },
+    { label: 'OLPNs ÚNICOS', value: totalOlpnsScope, numFmt: '#,##0' },
+    { label: 'SKUs ÚNICOS', value: totalSkusScope, numFmt: '#,##0' },
+    { label: 'PEÇAS TOTAL', value: totalPecasScope, numFmt: '#,##0', colSpan: 2 },
+    {
+      label: 'PEÇAS > 5 DIAS',
+      value: targetDestinos.reduce((s, d) => s + d.pendingPecas, 0),
+      numFmt: '#,##0',
+      colSpan: 2,
+      tone: targetDestinos.some((d) => d.pendingPecas > 0) ? 'negative' : 'positive',
+    },
+  ];
+  const resumoTableStart = applyExecutiveKpiStrip(wsResumo, 4, kpiCards, accentHex);
+
+  const resumoRows: (string | number)[][] = targetDestinos.map((d) => [
+    d.displayCode,
+    d.mappedName || 'Não mapeado',
+    d.extraInfo || '—',
+    d.isUnassigned ? 'Sem Destino' : d.isMapped ? 'Mapeado' : 'Sem De/Para',
+    d.uniquePlts,
+    d.uniqueOlpns,
+    d.uniqueSkus,
+    d.totalPecas,
+    totalPecasScope > 0 ? d.totalPecas / totalPecasScope : 0,
+    d.pendingPlts,
+    d.pendingPecas,
+  ]);
+
+  addExecutiveTable(wsResumo, {
+    tableName: 'Tabela_Expedicao_Destinos_Resumo',
+    startRow: resumoTableStart,
+    columns: [
+      { name: 'Cód. Col. I', kind: 'mono', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 14 },
+      { name: 'Destino (De/Para)', kind: 'bold', minWidth: 26, maxWidth: 42 },
+      { name: 'Complemento', kind: 'text', minWidth: 16, maxWidth: 28 },
+      { name: 'Status De/Para', kind: 'status', minWidth: 15 },
+      { name: 'PLTs', kind: 'number', totals: 'sum', minWidth: 10 },
+      { name: 'OLPNs', kind: 'number', totals: 'sum', minWidth: 11 },
+      { name: 'SKUs', kind: 'number', totals: 'sum', minWidth: 11 },
+      { name: 'Peças', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+      { name: '% Peças', kind: 'percent', totals: 'sum', minWidth: 11 },
+      { name: 'PLTs > 5d', kind: 'number', totals: 'sum', minWidth: 12 },
+      { name: 'Peças > 5d', kind: 'number', totals: 'sum', minWidth: 13 },
+    ],
+    rows: resumoRows,
+  });
+
+  // ABA 2: CONSOLIDADO POR PLT (Destino -> PLT -> OLPNs)
+  const wsPlts = addExecutiveWorksheet(workbook, 'Consolidado PLT', { freezeRow: 4 });
+  applyExecutiveBanner(
+    wsPlts,
+    13,
+    'EXPEDIÇÃO · DESTINOS — CONSOLIDADO POR PLT',
+    subtitle,
+    accentHex
+  );
+
+  const pltRows: (string | number)[][] = [];
+  for (const d of targetDestinos) {
+    for (const p of d.plts) {
+      const { text: olpnsText } = truncateCellList(p.olpns.map((o) => o.olpn));
+      pltRows.push([
+        d.displayCode,
+        d.mappedName || 'Não mapeado',
+        getExpedicaoOrderGroupLabel(p.orderGroup),
+        p.plt,
+        p.ondaLabel || '—',
+        p.tipoOrdemLabel || '—',
+        p.dateLabel || '—',
+        p.daysOld !== null ? p.daysOld : '—',
+        p.isPending ? 'PENDENTE (> 5 dias)' : 'No Prazo',
+        p.uniqueOlpns,
+        olpnsText,
+        p.uniqueSkus,
+        p.totalPecas,
+      ]);
+    }
+  }
+
+  addExecutiveTable(wsPlts, {
+    tableName: 'Tabela_Expedicao_Destinos_PLT',
+    startRow: 4,
+    columns: [
+      { name: 'Cód. Col. I', kind: 'mono', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 13 },
+      { name: 'Destino (De/Para)', kind: 'bold', minWidth: 24, maxWidth: 38 },
+      { name: 'Grupo', kind: 'text', minWidth: 16 },
+      { name: 'PLT', kind: 'mono', totals: 'count', minWidth: 18 },
+      { name: 'Onda', kind: 'mono', minWidth: 13 },
+      { name: 'Tipo da Ordem', kind: 'text', minWidth: 17 },
+      { name: 'Data', kind: 'center', minWidth: 13 },
+      { name: 'Dias', kind: 'center', minWidth: 8 },
+      { name: 'Status', kind: 'status', minWidth: 20 },
+      { name: 'Qtd OLPNs', kind: 'number', totals: 'sum', minWidth: 12 },
+      { name: 'OLPNs', kind: 'monoWrap', minWidth: 24, maxWidth: 34 },
+      { name: 'Qtd SKUs', kind: 'number', totals: 'sum', minWidth: 11 },
+      { name: 'Peças', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+    ],
+    rows: pltRows,
+  });
+
+  // ABA 3: BASE DETALHADA (Destino -> PLT -> OLPN -> SKU)
+  const wsDetail = addExecutiveWorksheet(workbook, 'Base Detalhada', { freezeRow: 4 });
+  const detailRows: (string | number)[][] = [];
+  for (const d of targetDestinos) {
+    for (const p of d.plts) {
+      for (const o of p.olpns) {
+        for (const s of o.skus) {
+          detailRows.push([
+            d.displayCode,
+            d.mappedName || 'Não mapeado',
+            getExpedicaoOrderGroupLabel(p.orderGroup),
+            p.plt,
+            p.ondaLabel || '—',
+            p.tipoOrdemLabel || '—',
+            p.dateLabel || '—',
+            p.daysOld ?? '—',
+            p.isPending ? 'PENDENTE (> 5 dias)' : 'No Prazo',
+            o.olpn,
+            s.sku,
+            s.qty,
+          ]);
+        }
+      }
+    }
+  }
+
+  applyExecutiveBanner(
+    wsDetail,
+    12,
+    'EXPEDIÇÃO · DESTINOS — BASE DETALHADA (DESTINO → PLT → OLPN → SKU)',
+    `${subtitle}  |  ${detailRows.length.toLocaleString('pt-BR')} registros`,
+    accentHex
+  );
+
+  addExecutiveTable(wsDetail, {
+    tableName: 'Tabela_Expedicao_Destinos_Base',
+    startRow: 4,
+    columns: [
+      { name: 'Cód. Col. I', kind: 'mono', totals: 'label', totalsLabel: 'TOTAL GERAL', minWidth: 13 },
+      { name: 'Destino (De/Para)', kind: 'bold', minWidth: 24, maxWidth: 38 },
+      { name: 'Grupo', kind: 'text', minWidth: 16 },
+      { name: 'PLT', kind: 'mono', minWidth: 18 },
+      { name: 'Onda', kind: 'mono', minWidth: 13 },
+      { name: 'Tipo da Ordem', kind: 'text', minWidth: 17 },
+      { name: 'Data', kind: 'center', minWidth: 13 },
+      { name: 'Dias', kind: 'center', minWidth: 8 },
+      { name: 'Status', kind: 'status', minWidth: 20 },
+      { name: 'OLPN', kind: 'mono', minWidth: 20 },
+      { name: 'SKU', kind: 'mono', minWidth: 20 },
+      { name: 'Peças', kind: 'boldNumber', totals: 'sum', minWidth: 14 },
+    ],
+    rows: detailRows,
+  });
+
+  const safeLabel = sanitizeExcelFileSlug(snapshotLabel || 'expedicao', 36);
+  const suffix = filterDestKey ? `_${sanitizeExcelFileSlug(filterDestKey, 20)}` : '';
+  await downloadExecutiveWorkbook(workbook, `expedicao_destinos${suffix}_${safeLabel}.xlsx`);
 }

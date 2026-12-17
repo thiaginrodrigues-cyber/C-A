@@ -24,6 +24,7 @@ interface StackedTrendChartProps {
   onSelectLocation: (code: string | null) => void;
   accentHex?: string;
   accentSoftHex?: string;
+  hideTitle?: boolean;
 }
 
 function formatCompactYAxis(val: number): string {
@@ -56,6 +57,7 @@ export const StackedTrendChart: React.FC<StackedTrendChartProps> = ({
   onSelectLocation,
   accentHex = '#2563EB',
   accentSoftHex = '#60A5FA',
+  hideTitle = false,
 }) => {
   const uid = useId().replace(/:/g, '');
   const [granularity, setGranularity] = useState<'day' | 'week'>('day');
@@ -119,9 +121,9 @@ export const StackedTrendChart: React.FC<StackedTrendChartProps> = ({
   }, [visibleBuckets, activeLocations]);
 
   const viewWidth = 760;
-  const chartHeight = 352;
-  const paddingTop = 36;
-  const paddingBottom = 52;
+  const chartHeight = 326;
+  const paddingTop = 32;
+  const paddingBottom = 42;
   const paddingLeft = 56;
   const paddingRight = 28;
   const plotHeight = chartHeight - paddingTop - paddingBottom;
@@ -144,14 +146,16 @@ export const StackedTrendChart: React.FC<StackedTrendChartProps> = ({
 
   return (
     <div
-      className="glow-card relative z-10 flex h-full flex-col rounded-2xl border border-white/[0.08] bg-[#101217]/55 p-6 backdrop-blur-md"
+      className="glow-card relative z-10 flex h-full flex-col rounded-2xl border border-white/[0.08] bg-[#101217]/55 p-5 backdrop-blur-md"
       style={{ '--beam-delay': '-2.2s', '--beam-speed': '8s' } as React.CSSProperties}
     >
       {/* Card Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="text-base font-semibold text-white">Comparativo por data</h3>
-          <p className="mt-0.5 text-xs text-slate-400">
+          {!hideTitle && (
+            <h3 className="text-base font-semibold text-white">Comparativo por data</h3>
+          )}
+          <p className={`${hideTitle ? '' : 'mt-0.5 '}text-xs text-slate-400`}>
             {dateFilter === 'ALL'
               ? granularity === 'day'
                 ? 'Últimos 5 dias por local'
@@ -309,7 +313,7 @@ export const StackedTrendChart: React.FC<StackedTrendChartProps> = ({
       </div>
 
       {/* Legend Row */}
-      <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] font-mono">
+      <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] font-mono">
         {locations.slice(0, 10).map((loc) => {
           const isDimmed = highlightedCode !== null && highlightedCode !== loc.code;
           return (
@@ -345,14 +349,14 @@ export const StackedTrendChart: React.FC<StackedTrendChartProps> = ({
 
       {/* Floating 3D Chart Area (no enclosing box, no dashed lines) */}
       {visibleBuckets.length === 0 ? (
-        <div className="flex flex-1 min-h-[300px] items-center justify-center text-xs text-slate-500">
+        <div className="flex flex-1 min-h-[260px] items-center justify-center text-xs text-slate-500">
           Nenhuma data disponível para exibição.
         </div>
       ) : (
-        <div className="relative mt-4 flex-1">
+        <div className="relative mt-2 flex flex-1 items-center">
           <svg
             viewBox={`0 0 ${viewWidth} ${chartHeight}`}
-            className="h-[346px] w-full overflow-visible"
+            className="h-[300px] w-full overflow-visible"
             role="img"
             aria-label="Gráfico 3D flutuante comparativo por data"
           >

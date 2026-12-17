@@ -565,9 +565,6 @@ export const RecebimentoDashboard: React.FC<RecebimentoDashboardProps> = ({
               <h2 className="font-mono text-xs font-bold tracking-wider text-white">
                 RECEBIMENTO · SALDOS POR SETOR
               </h2>
-              <p className="mt-0.5 text-[11px] text-slate-400">
-                Coluna C (Setor) · Colunas L (On Hand), M (Allocated) e N (QTY Alocável) · Prazo pela Coluna S
-              </p>
             </div>
           </div>
 
@@ -591,16 +588,11 @@ export const RecebimentoDashboard: React.FC<RecebimentoDashboardProps> = ({
         </div>
 
         <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">
-          {/* On Hand (Col. L) */}
+          {/* On Hand */}
           <div className="rounded-xl border border-white/[0.07] bg-[#0B0D11]/70 p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-[10.5px] font-semibold tracking-wider text-slate-400">
-                ON HAND
-              </span>
-              <span className="rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                COL. L
-              </span>
-            </div>
+            <span className="font-mono text-[10.5px] font-semibold tracking-wider text-slate-400">
+              ON HAND
+            </span>
             <div className="mt-2 font-mono text-3xl font-bold tracking-tight text-white tabular-nums">
               {formatPtBrNumber(totals.onHand)}
             </div>
@@ -610,16 +602,11 @@ export const RecebimentoDashboard: React.FC<RecebimentoDashboardProps> = ({
             </div>
           </div>
 
-          {/* Allocated (Col. M) */}
+          {/* Allocated */}
           <div className="rounded-xl border border-amber-500/20 bg-amber-500/[0.04] p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-[10.5px] font-semibold tracking-wider text-amber-300/90">
-                ALLOCATED
-              </span>
-              <span className="rounded-md border border-amber-400/25 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
-                COL. M
-              </span>
-            </div>
+            <span className="font-mono text-[10.5px] font-semibold tracking-wider text-amber-300/90">
+              ALLOCATED
+            </span>
             <div className="mt-2 font-mono text-3xl font-bold tracking-tight text-amber-200 tabular-nums">
               {formatPtBrNumber(totals.allocated)}
             </div>
@@ -631,16 +618,11 @@ export const RecebimentoDashboard: React.FC<RecebimentoDashboardProps> = ({
             </div>
           </div>
 
-          {/* QTY Alocável (Col. N) */}
+          {/* QTY Alocável */}
           <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-[10.5px] font-semibold tracking-wider text-emerald-300/90">
-                QTY ALOCÁVEL
-              </span>
-              <span className="rounded-md border border-emerald-400/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
-                COL. N
-              </span>
-            </div>
+            <span className="font-mono text-[10.5px] font-semibold tracking-wider text-emerald-300/90">
+              QTY ALOCÁVEL
+            </span>
             <div className="mt-2 font-mono text-3xl font-bold tracking-tight text-emerald-200 tabular-nums">
               {formatPtBrNumber(totals.allocatable)}
             </div>
@@ -660,12 +642,9 @@ export const RecebimentoDashboard: React.FC<RecebimentoDashboardProps> = ({
           <div className="flex items-center gap-2">
             <Clock className="h-3.5 w-3.5 text-slate-400" />
             <h3 className="font-mono text-[11px] font-bold tracking-wider text-slate-300">
-              ALERTAS DE PRAZO (COLUNA S)
+              ALERTAS DE PRAZO
             </h3>
           </div>
-          <span className="text-[11px] text-slate-500">
-            Clique em um alerta para abrir o detalhamento por setor e data
-          </span>
         </div>
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
@@ -759,14 +738,9 @@ export const RecebimentoDashboard: React.FC<RecebimentoDashboardProps> = ({
       {/* 3. Visão por Setor — Tabela Limpa (On Hand, Allocated, QTY Alocável) */}
       <section className="glow-card overflow-hidden rounded-2xl border border-white/[0.08] bg-[#101217]/70 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] px-6 py-4">
-          <div>
-            <h3 className="font-mono text-xs font-bold tracking-wider text-white">
-              QUANTIDADE POR SETOR
-            </h3>
-            <p className="mt-0.5 text-[11px] text-slate-400">
-              Clique em qualquer setor para visualizar o saldo por data (Coluna S)
-            </p>
-          </div>
+          <h3 className="font-mono text-xs font-bold tracking-wider text-white">
+            QUANTIDADE POR SETOR
+          </h3>
 
           <div className="relative w-full sm:w-64">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
@@ -805,12 +779,12 @@ export const RecebimentoDashboard: React.FC<RecebimentoDashboardProps> = ({
             <table className="w-full min-w-[740px] border-collapse text-left">
               <thead>
                 <tr className="border-b border-white/[0.07] bg-white/[0.02] font-mono text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">
-                  <th className="px-6 py-3.5">Setor (Col. C)</th>
-                  <th className="px-4 py-3.5 text-right">On Hand (L)</th>
-                  <th className="px-4 py-3.5 text-right">Allocated (M)</th>
-                  <th className="px-4 py-3.5 text-right">QTY Alocável (N)</th>
+                  <th className="px-6 py-3.5">Setor</th>
+                  <th className="px-4 py-3.5 text-right">On Hand</th>
+                  <th className="px-4 py-3.5 text-right">Allocated</th>
+                  <th className="px-4 py-3.5 text-right">QTY Alocável</th>
                   <th className="px-4 py-3.5 text-right">Participação</th>
-                  <th className="px-6 py-3.5 text-right">Prazos (48h · 1 Sem · &gt;1 Sem)</th>
+                  <th className="px-6 py-3.5 text-right">Prazos</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.05] text-sm">
@@ -1016,19 +990,19 @@ export const RecebimentoDashboard: React.FC<RecebimentoDashboardProps> = ({
               {/* Modal KPI Strip */}
               <div className="grid grid-cols-2 gap-4 border-b border-white/[0.07] bg-white/[0.02] px-6 py-4 sm:grid-cols-4">
                 <div>
-                  <div className="text-[11px] text-slate-400">On Hand (Col. L)</div>
+                  <div className="text-[11px] text-slate-400">On Hand</div>
                   <div className="mt-1 font-mono text-xl font-bold text-white tabular-nums">
                     {formatPtBrNumber(activeTierModalData.onHand)}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-400">Allocated (Col. M)</div>
+                  <div className="text-[11px] text-slate-400">Allocated</div>
                   <div className="mt-1 font-mono text-xl font-bold text-amber-200 tabular-nums">
                     {formatPtBrNumber(activeTierModalData.allocated)}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-400">QTY Alocável (Col. N)</div>
+                  <div className="text-[11px] text-slate-400">QTY Alocável</div>
                   <div className="mt-1 font-mono text-xl font-bold text-emerald-300 tabular-nums">
                     {formatPtBrNumber(activeTierModalData.allocatable)}
                   </div>
@@ -1235,19 +1209,19 @@ export const RecebimentoDashboard: React.FC<RecebimentoDashboardProps> = ({
 
               <div className="grid grid-cols-3 gap-4 border-b border-white/[0.07] bg-white/[0.02] px-6 py-4">
                 <div>
-                  <div className="text-[11px] text-slate-400">On Hand (L)</div>
+                  <div className="text-[11px] text-slate-400">On Hand</div>
                   <div className="mt-1 font-mono text-xl font-bold text-white tabular-nums">
                     {formatPtBrNumber(detailSector.onHand)}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-400">Allocated (M)</div>
+                  <div className="text-[11px] text-slate-400">Allocated</div>
                   <div className="mt-1 font-mono text-xl font-bold text-amber-200 tabular-nums">
                     {formatPtBrNumber(detailSector.allocated)}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-400">QTY Alocável (N)</div>
+                  <div className="text-[11px] text-slate-400">QTY Alocável</div>
                   <div className="mt-1 font-mono text-xl font-bold text-emerald-300 tabular-nums">
                     {formatPtBrNumber(detailSector.allocatable)}
                   </div>
@@ -1258,11 +1232,11 @@ export const RecebimentoDashboard: React.FC<RecebimentoDashboardProps> = ({
                 <table className="w-full border-collapse text-left">
                   <thead>
                     <tr className="border-b border-white/[0.08] font-mono text-[10.5px] uppercase tracking-wider text-slate-400">
-                      <th className="py-2.5 pr-4">Data (Col. S)</th>
+                      <th className="py-2.5 pr-4">Data</th>
                       <th className="px-3 py-2.5">Prazo</th>
-                      <th className="px-3 py-2.5 text-right">On Hand (L)</th>
-                      <th className="px-3 py-2.5 text-right">Allocated (M)</th>
-                      <th className="py-2.5 pl-3 text-right">QTY Alocável (N)</th>
+                      <th className="px-3 py-2.5 text-right">On Hand</th>
+                      <th className="px-3 py-2.5 text-right">Allocated</th>
+                      <th className="py-2.5 pl-3 text-right">QTY Alocável</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/[0.05] text-xs">

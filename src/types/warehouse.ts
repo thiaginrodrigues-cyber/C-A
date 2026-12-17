@@ -139,6 +139,21 @@ export interface ExpedicaoCompactRow {
   rowCount: number;
   /** Grupo da ordem (Coluna K): Cabide vs B2B Transferência vs Outros */
   orderGroup?: 'cabide' | 'b2b_transferencia' | 'outros';
+  /** Código de Destino (Coluna I) — '' when blank */
+  destino?: string;
+}
+
+export interface ExpedicaoDestinoMappingRule {
+  code: string;
+  label: string;
+  extra?: string;
+}
+
+export interface ExpedicaoDestinoMappingConfig {
+  fileName: string;
+  sheetName: string;
+  uploadedAtIso: string;
+  rules: ExpedicaoDestinoMappingRule[];
 }
 
 export interface ExpedicaoGroupTotals {
@@ -155,9 +170,9 @@ export interface ExpedicaoCloudSummary {
   uniqueSkus: number;
   uniquePlts: number;
   totalRows: number;
-  /** 'v2_grouped' indicates packedRows and pltMetaPacked are split per (orderGroup, PLT) */
-  rowFormat?: 'v2_grouped';
-  /** Compact TSV with prefix-omission ('=' repeats previous group/PLT/OLPN) */
+  /** 'v2_grouped' splits by (group, PLT); 'v3_destinos' also preserves Coluna I (destino) */
+  rowFormat?: 'v2_grouped' | 'v3_destinos';
+  /** Compact TSV with prefix-omission ('=' repeats previous group/destino/PLT/OLPN) */
   packedRows: string;
   /** Compact TSV per (group, PLT): GROUP\tPLT\tONDAS\tTIPOS[\tDATES_ISO] */
   pltMetaPacked?: string;
@@ -178,6 +193,7 @@ export interface ExpedicaoCloudSummary {
     qty: string;
     onda?: string;
     tipoOrdem?: string;
+    destino?: string;
     date?: string;
   };
 }

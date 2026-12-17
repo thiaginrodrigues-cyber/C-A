@@ -1,26 +1,41 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Barcode,
   Box,
   Calendar,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Download,
+  FileSpreadsheet,
   History,
   Layers,
+  MapPin,
   Package,
   Search,
+  Trash2,
   Truck,
   Upload,
   X,
 } from 'lucide-react';
-import type { ExpedicaoGroupTotals, SavedSnapshot } from '../types/warehouse';
-import { formatPtBrNumber } from '../utils/excelParser';
+import type {
+  ExpedicaoDestinoMappingConfig,
+  ExpedicaoGroupTotals,
+  SavedSnapshot,
+} from '../types/warehouse';
+import { formatPtBrNumber, parseSpreadsheetFile } from '../utils/excelParser';
 import {
   buildExpedicaoAnalytics,
+  buildExpedicaoDestinosAnalytics,
+  exportExpedicaoDestinosToExcel,
   exportExpedicaoToExcel,
+  getExpedicaoOrderGroupLabel,
   getExpedicaoSummaryFromSnapshot,
+  parseExpedicaoDestinoDeParaWorkbook,
+  type ExpedicaoDestinoGroup,
+  type ExpedicaoDestinoOlpnItem,
+  type ExpedicaoDestinoPltNode,
   type ExpedicaoOlpnSummaryItem,
   type ExpedicaoOrderGroup,
   type ExpedicaoPltNode,
@@ -30,14 +45,18 @@ import { formatIsoDatePtBr, getSnapshotReportDateKey } from '../utils/snapshotSt
 interface ExpedicaoDashboardProps {
   activeSnapshot: SavedSnapshot | null;
   snapshots: SavedSnapshot[];
-  section: 'overview' | 'comparativo' | 'recovered';
-  onChangeSection?: (section: 'overview' | 'comparativo' | 'recovered') => void;
+  section: 'overview' | 'comparativo' | 'destinos' | 'recovered';
+  onChangeSection?: (section: 'overview' | 'comparativo' | 'destinos' | 'recovered') => void;
   readOnly?: boolean;
   onRequestUpload?: () => void;
   onSelectSnapshot?: (snapshotId: string) => void;
+  destinoMapping?: ExpedicaoDestinoMappingConfig | null;
+  onSaveDestinoMapping?: (mapping: ExpedicaoDestinoMappingConfig) => Promise<void> | void;
+  onClearDestinoMapping?: () => Promise<void> | void;
 }
 
 type ExplorerViewMode = 'plt' | 'olpn' | 'sku';
+type DestinoViewMode = 'destino' | 'plt' | 'olpn' | 'sku';
 
 const INITIAL_COLUMN_LIMIT = 40;
 const INITIAL_SKU_LIMIT = 60;
@@ -112,6 +131,9 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
   readOnly = false,
   onRequestUpload,
   onSelectSnapshot,
+  destinoMapping = null,
+  onSaveDestinoMapping,
+  onClearDestinoMapping,
 }) => {
   const [viewMode, setViewMode] = useState<ExplorerViewMode>('plt');
   const [searchQuery, setSearchQuery] = useState('');
@@ -127,6 +149,27 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
   const [otherLimit, setOtherLimit] = useState(INITIAL_COLUMN_LIMIT);
   const [skuLimit, setSkuLimit] = useState(INITIAL_SKU_LIMIT);
 
+  // DESTINOS (Coluna I + De/Para) state
+  const [destinoViewMode, setDestinoViewMode] = useState<DestinoViewMode>('destino');
+  const [destinoSearch, setDestinoSearch] = useState('');
+  const [selectedDestinoFilter, setSelectedDestinoFilter] = useState<string>('ALL');
+  const [selectedDestinoOnda, setSelectedDestinoOnda] = useState<string>('ALL');
+  const [selectedDestinoTipo, setSelectedDestinoTipo] = useState<string>('ALL');
+  const [selectedDestinoDate, setSelectedDestinoDate] = useState<string>('ALL');
+  const [destinoOnlyPending, setDestinoOnlyPending] = useState<boolean>(false);
+  const [expandedDestinos, setExpandedDestinos] = useState<Record<string, boolean>>({});
+  const [expandedDestPlts, setExpandedDestPlts] = useState<Record<string, boolean>>({});
+  const [expandedDestOlpns, setExpandedDestOlpns] = useState<Record<string, boolean>>({});
+  const [expandedDestFlatOlpns, setExpandedDestFlatOlpns] = useState<Record<string, boolean>>({});
+  const [destinoListLimit, setDestinoListLimit] = useState(INITIAL_COLUMN_LIMIT);
+  const [destinoSkuLimit, setDestinoSkuLimit] = useState(INITIAL_SKU_LIMIT);
+  const [showDeParaTable, setShowDeParaTable] = useState(false);
+  const [deParaSearch, setDeParaSearch] = useState('');
+  const [isUploadingDePara, setIsUploadingDePara] = useState(false);
+  const [deParaError, setDeParaError] = useState<string | null>(null);
+  const [deParaNotice, setDeParaNotice] = useState<string | null>(null);
+  const deParaInputRef = useRef<HTMLInputElement | null>(null);
+
   const summary = useMemo(
     () => getExpedicaoSummaryFromSnapshot(activeSnapshot),
     [activeSnapshot]
@@ -140,6 +183,11 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
   const analytics = useMemo(
     () => (summary ? buildExpedicaoAnalytics(summary, reportDateIso) : null),
     [summary, reportDateIso]
+  );
+
+  const destinosAnalytics = useMemo(
+    () => (summary ? buildExpedicaoDestinosAnalytics(summary, destinoMapping, reportDateIso) : null),
+    [summary, destinoMapping, reportDateIso]
   );
 
   const reportDateLabel = useMemo(() => {
@@ -377,6 +425,295 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
     setOnlyPending((prev) => !prev);
     if (viewMode === 'sku') setViewMode('plt');
     resetLimits();
+  };
+
+  // --- DESTINOS (Coluna I + DE/PARA) memos & handlers ---
+  const normalizedDestinoQuery = destinoSearch.trim().toLowerCase();
+  const hasDestinoActiveFilter =
+    Boolean(normalizedDestinoQuery) ||
+    selectedDestinoFilter !== 'ALL' ||
+    selectedDestinoOnda !== 'ALL' ||
+    selectedDestinoTipo !== 'ALL' ||
+    selectedDestinoDate !== 'ALL' ||
+    destinoOnlyPending;
+
+  const resetDestinoLimits = () => {
+    setDestinoListLimit(INITIAL_COLUMN_LIMIT);
+    setDestinoSkuLimit(INITIAL_SKU_LIMIT);
+  };
+
+  const activeDestinoCodesInSheet = useMemo(() => {
+    const set = new Set<string>();
+    if (!destinosAnalytics) return set;
+    for (const d of destinosAnalytics.destinos) {
+      if (!d.isUnassigned && d.code) {
+        set.add(d.code);
+        if (/^0+\d+$/.test(d.code)) {
+          set.add(d.code.replace(/^0+/, ''));
+        }
+      }
+    }
+    return set;
+  }, [destinosAnalytics]);
+
+  const filteredDestinos = useMemo<ExpedicaoDestinoGroup[]>(() => {
+    if (!destinosAnalytics) return [];
+    const results: ExpedicaoDestinoGroup[] = [];
+
+    for (const d of destinosAnalytics.destinos) {
+      if (selectedDestinoFilter === '__UNMAPPED__') {
+        if (d.isUnassigned || d.isMapped) continue;
+      } else if (selectedDestinoFilter !== 'ALL') {
+        if (d.destinoKey !== selectedDestinoFilter) continue;
+      }
+
+      const destHeaderMatches =
+        Boolean(normalizedDestinoQuery) &&
+        (d.displayCode.toLowerCase().includes(normalizedDestinoQuery) ||
+          (d.mappedName || '').toLowerCase().includes(normalizedDestinoQuery) ||
+          (d.extraInfo || '').toLowerCase().includes(normalizedDestinoQuery) ||
+          d.displayTitle.toLowerCase().includes(normalizedDestinoQuery));
+
+      const filteredGroupPlts: ExpedicaoDestinoPltNode[] = [];
+      for (const pltNode of d.plts) {
+        if (destinoOnlyPending && !pltNode.isPending) continue;
+        if (selectedDestinoDate !== 'ALL' && !pltNode.dates.includes(selectedDestinoDate)) continue;
+        if (selectedDestinoOnda !== 'ALL' && !pltNode.ondas.includes(selectedDestinoOnda)) continue;
+        if (selectedDestinoTipo !== 'ALL' && !pltNode.tiposOrdem.includes(selectedDestinoTipo)) {
+          continue;
+        }
+
+        if (!normalizedDestinoQuery || destHeaderMatches) {
+          filteredGroupPlts.push(pltNode);
+          continue;
+        }
+
+        const pltMatches =
+          pltNode.plt.toLowerCase().includes(normalizedDestinoQuery) ||
+          pltNode.ondaLabel.toLowerCase().includes(normalizedDestinoQuery) ||
+          pltNode.tipoOrdemLabel.toLowerCase().includes(normalizedDestinoQuery) ||
+          pltNode.dateLabel.toLowerCase().includes(normalizedDestinoQuery) ||
+          getExpedicaoOrderGroupLabel(pltNode.orderGroup)
+            .toLowerCase()
+            .includes(normalizedDestinoQuery);
+
+        if (pltMatches) {
+          filteredGroupPlts.push(pltNode);
+          continue;
+        }
+
+        const matchingOlpns = [];
+        for (const olpnNode of pltNode.olpns) {
+          if (olpnNode.olpn.toLowerCase().includes(normalizedDestinoQuery)) {
+            matchingOlpns.push(olpnNode);
+            continue;
+          }
+          const matchingSkus = olpnNode.skus.filter((s) =>
+            s.sku.toLowerCase().includes(normalizedDestinoQuery)
+          );
+          if (matchingSkus.length > 0) {
+            const skuSum = matchingSkus.reduce((acc, s) => acc + s.qty, 0);
+            matchingOlpns.push({
+              ...olpnNode,
+              skus: matchingSkus,
+              uniqueSkus: matchingSkus.filter((s) => !s.isUnassigned).length,
+              totalPecas: skuSum,
+            });
+          }
+        }
+
+        if (matchingOlpns.length > 0) {
+          const pltSum = matchingOlpns.reduce((acc, o) => acc + o.totalPecas, 0);
+          const skuSet = new Set<string>();
+          for (const o of matchingOlpns) {
+            for (const s of o.skus) {
+              if (!s.isUnassigned) skuSet.add(s.sku);
+            }
+          }
+          filteredGroupPlts.push({
+            ...pltNode,
+            olpns: matchingOlpns,
+            uniqueOlpns: matchingOlpns.filter((o) => !o.isUnassigned).length,
+            uniqueSkus: skuSet.size,
+            totalPecas: pltSum,
+          });
+        }
+      }
+
+      if (filteredGroupPlts.length === 0) continue;
+
+      const pltSet = new Set<string>();
+      const olpnSet = new Set<string>();
+      const skuSet = new Set<string>();
+      let pecas = 0;
+      let pendingPltsCount = 0;
+      let pendingPecasSum = 0;
+      for (const p of filteredGroupPlts) {
+        pecas += p.totalPecas;
+        if (!p.isUnassigned) pltSet.add(p.plt);
+        if (p.isPending) {
+          pendingPltsCount++;
+          pendingPecasSum += p.totalPecas;
+        }
+        for (const o of p.olpns) {
+          if (!o.isUnassigned) olpnSet.add(o.olpn);
+          for (const s of o.skus) {
+            if (!s.isUnassigned) skuSet.add(s.sku);
+          }
+        }
+      }
+
+      results.push({
+        ...d,
+        plts: filteredGroupPlts,
+        totalPecas: pecas,
+        uniquePlts: pltSet.size,
+        uniqueOlpns: olpnSet.size,
+        uniqueSkus: skuSet.size,
+        pendingPlts: pendingPltsCount,
+        pendingPecas: pendingPecasSum,
+      });
+    }
+
+    return results;
+  }, [
+    destinosAnalytics,
+    selectedDestinoFilter,
+    normalizedDestinoQuery,
+    selectedDestinoOnda,
+    selectedDestinoTipo,
+    selectedDestinoDate,
+    destinoOnlyPending,
+  ]);
+
+  const filteredDestFlatPlts = useMemo<ExpedicaoDestinoPltNode[]>(() => {
+    const all: ExpedicaoDestinoPltNode[] = [];
+    for (const d of filteredDestinos) {
+      for (const p of d.plts) all.push(p);
+    }
+    return all.sort((a, b) => {
+      if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+      if (b.totalPecas !== a.totalPecas) return b.totalPecas - a.totalPecas;
+      return a.plt.localeCompare(b.plt, 'pt-BR', { numeric: true });
+    });
+  }, [filteredDestinos]);
+
+  const filteredDestFlatOlpns = useMemo<ExpedicaoDestinoOlpnItem[]>(() => {
+    if (!destinosAnalytics) return [];
+    const base = destinosAnalytics.flatOlpns.filter((item) => {
+      if (selectedDestinoFilter === '__UNMAPPED__') {
+        if (!item.destinoCode || item.isDestinoMapped) return false;
+      } else if (selectedDestinoFilter !== 'ALL') {
+        const key = item.destinoCode || '__NONE__';
+        if (key !== selectedDestinoFilter) return false;
+      }
+      if (destinoOnlyPending && !item.isPending) return false;
+      if (selectedDestinoDate !== 'ALL' && !item.dates.includes(selectedDestinoDate)) return false;
+      if (selectedDestinoOnda !== 'ALL' && !item.ondas.includes(selectedDestinoOnda)) return false;
+      if (selectedDestinoTipo !== 'ALL' && !item.tiposOrdem.includes(selectedDestinoTipo)) {
+        return false;
+      }
+      return true;
+    });
+    if (!normalizedDestinoQuery) return base;
+    return base.filter(
+      (item) =>
+        item.olpn.toLowerCase().includes(normalizedDestinoQuery) ||
+        item.destinoDisplayCode.toLowerCase().includes(normalizedDestinoQuery) ||
+        (item.destinoName || '').toLowerCase().includes(normalizedDestinoQuery) ||
+        item.plts.some((p) => p.toLowerCase().includes(normalizedDestinoQuery)) ||
+        item.ondas.some((o) => o.toLowerCase().includes(normalizedDestinoQuery)) ||
+        item.tiposOrdem.some((t) => t.toLowerCase().includes(normalizedDestinoQuery)) ||
+        item.dateLabel.toLowerCase().includes(normalizedDestinoQuery) ||
+        item.skus.some((s) => s.sku.toLowerCase().includes(normalizedDestinoQuery))
+    );
+  }, [
+    destinosAnalytics,
+    selectedDestinoFilter,
+    normalizedDestinoQuery,
+    selectedDestinoOnda,
+    selectedDestinoTipo,
+    selectedDestinoDate,
+    destinoOnlyPending,
+  ]);
+
+  const filteredDestFlatSkus = useMemo(() => {
+    if (!destinosAnalytics) return [];
+    let base = destinosAnalytics.flatSkus;
+    if (selectedDestinoFilter === '__UNMAPPED__') {
+      const unmappedCodes = new Set(
+        destinosAnalytics.destinos
+          .filter((d) => !d.isUnassigned && !d.isMapped)
+          .map((d) => d.code)
+      );
+      base = base.filter((s) => s.destinos.some((d) => unmappedCodes.has(d.code)));
+    } else if (selectedDestinoFilter !== 'ALL') {
+      base = base.filter((s) =>
+        selectedDestinoFilter === '__NONE__'
+          ? s.destinos.length === 0
+          : s.destinos.some((d) => d.code === selectedDestinoFilter)
+      );
+    }
+    if (!normalizedDestinoQuery) return base;
+    return base.filter(
+      (item) =>
+        item.sku.toLowerCase().includes(normalizedDestinoQuery) ||
+        item.destinos.some(
+          (d) =>
+            d.code.toLowerCase().includes(normalizedDestinoQuery) ||
+            d.label.toLowerCase().includes(normalizedDestinoQuery)
+        ) ||
+        item.plts.some((p) => p.toLowerCase().includes(normalizedDestinoQuery)) ||
+        item.olpns.some((o) => o.toLowerCase().includes(normalizedDestinoQuery))
+    );
+  }, [destinosAnalytics, selectedDestinoFilter, normalizedDestinoQuery]);
+
+  const filteredDeParaRules = useMemo(() => {
+    if (!destinoMapping) return [];
+    const q = deParaSearch.trim().toLowerCase();
+    if (!q) return destinoMapping.rules;
+    return destinoMapping.rules.filter(
+      (r) =>
+        r.code.toLowerCase().includes(q) ||
+        r.label.toLowerCase().includes(q) ||
+        (r.extra || '').toLowerCase().includes(q)
+    );
+  }, [destinoMapping, deParaSearch]);
+
+  const handleDeParaFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    setIsUploadingDePara(true);
+    setDeParaError(null);
+    setDeParaNotice(null);
+    try {
+      const workbook = await parseSpreadsheetFile(file);
+      const parsedMapping = parseExpedicaoDestinoDeParaWorkbook(workbook);
+      if (onSaveDestinoMapping) {
+        await onSaveDestinoMapping(parsedMapping);
+      }
+      setDeParaNotice(
+        `De/Para "${parsedMapping.fileName}" carregado com ${formatPtBrNumber(parsedMapping.rules.length)} códigos.`
+      );
+    } catch (err) {
+      setDeParaError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível ler o arquivo de De/Para. Use Excel (.xlsx/.xls) ou CSV.'
+      );
+    } finally {
+      setIsUploadingDePara(false);
+    }
+  };
+
+  const handleClearDePara = async () => {
+    if (!onClearDestinoMapping) return;
+    setDeParaError(null);
+    setDeParaNotice(null);
+    setShowDeParaTable(false);
+    await onClearDestinoMapping();
   };
 
   // History & Comparison view
@@ -1189,7 +1526,7 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
       <section className="glow-card rounded-2xl border border-white/[0.08] bg-[#101217]/75 p-6 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
           <h3 className="font-mono text-xs font-bold tracking-wider text-white">
-            CABIDE × B2B TRANSFERÊNCIA · PLT → OLPN → SKU
+            CABIDE × B2B TRANSFERÊNCIA
           </h3>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1694,6 +2031,1389 @@ export const ExpedicaoDashboard: React.FC<ExpedicaoDashboardProps> = ({
           </div>
         )}
       </section>
+      )}
+
+      {/* 3. Aba DESTINOS — Coluna I + De/Para (DESTINO → PLT → OLPN → SKU) */}
+      {section === 'destinos' && destinosAnalytics && (
+        <section className="glow-card rounded-2xl border border-white/[0.08] bg-[#101217]/75 p-6 backdrop-blur-md">
+          <input
+            ref={deParaInputRef}
+            type="file"
+            accept=".xlsx,.xls,.csv,.tsv"
+            onChange={handleDeParaFileChange}
+            className="hidden"
+          />
+
+          {/* Top Header */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-sky-400/25 bg-sky-500/10 text-sky-300">
+                <MapPin className="h-4 w-4" />
+              </div>
+              <h3 className="font-mono text-xs font-bold tracking-wider text-white">
+                DESTINOS
+              </h3>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {/* View mode switcher */}
+              <div className="inline-flex items-center rounded-xl border border-white/[0.08] bg-[#0B0D11]/85 p-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDestinoViewMode('destino');
+                    resetDestinoLimits();
+                  }}
+                  className={`rounded-lg px-2.5 py-1.5 font-mono text-[10.5px] font-semibold transition-colors ${
+                    destinoViewMode === 'destino'
+                      ? 'border border-sky-400/35 bg-sky-500/20 text-sky-200'
+                      : 'border border-transparent text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Por Destino ({formatPtBrNumber(destinosAnalytics.totals.uniqueDestinos)})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDestinoViewMode('plt');
+                    resetDestinoLimits();
+                  }}
+                  className={`rounded-lg px-2.5 py-1.5 font-mono text-[10.5px] font-semibold transition-colors ${
+                    destinoViewMode === 'plt'
+                      ? 'border border-emerald-400/35 bg-emerald-500/20 text-emerald-200'
+                      : 'border border-transparent text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Por PLT ({formatPtBrNumber(destinosAnalytics.totals.uniquePlts)})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDestinoViewMode('olpn');
+                    resetDestinoLimits();
+                  }}
+                  className={`rounded-lg px-2.5 py-1.5 font-mono text-[10.5px] font-semibold transition-colors ${
+                    destinoViewMode === 'olpn'
+                      ? 'border border-cyan-400/35 bg-cyan-500/20 text-cyan-200'
+                      : 'border border-transparent text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Por OLPN ({formatPtBrNumber(destinosAnalytics.totals.uniqueOlpns)})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDestinoViewMode('sku');
+                    resetDestinoLimits();
+                  }}
+                  className={`rounded-lg px-2.5 py-1.5 font-mono text-[10.5px] font-semibold transition-colors ${
+                    destinoViewMode === 'sku'
+                      ? 'border border-amber-400/35 bg-amber-500/20 text-amber-200'
+                      : 'border border-transparent text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Por SKU ({formatPtBrNumber(destinosAnalytics.totals.uniqueSkus)})
+                </button>
+              </div>
+
+              {/* DE/PARA actions */}
+              {!readOnly && (
+                <button
+                  type="button"
+                  disabled={isUploadingDePara}
+                  onClick={() => deParaInputRef.current?.click()}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 font-mono text-[10.5px] font-semibold tracking-wider text-sky-200 transition-colors hover:border-sky-300/60 hover:bg-sky-500/25 hover:text-white whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  {isUploadingDePara
+                    ? 'Lendo...'
+                    : destinoMapping
+                      ? 'Trocar De/Para'
+                      : 'Anexar De/Para'}
+                </button>
+              )}
+
+              {destinoMapping && (
+                <button
+                  type="button"
+                  onClick={() => setShowDeParaTable((prev) => !prev)}
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 font-mono text-[10.5px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    showDeParaTable
+                      ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-100'
+                      : 'border-white/10 bg-[#0B0D11]/80 text-slate-200 hover:border-white/25 hover:text-white'
+                  }`}
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-300" />
+                  De/Para ({formatPtBrNumber(destinoMapping.rules.length)})
+                </button>
+              )}
+
+              {!readOnly && destinoMapping && onClearDestinoMapping && (
+                <button
+                  type="button"
+                  onClick={() => void handleClearDePara()}
+                  title="Remover De/Para de Destinos"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-[#0B0D11]/80 text-slate-400 transition-colors hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-200 shrink-0"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() =>
+                  void exportExpedicaoDestinosToExcel(
+                    summary,
+                    activeSnapshot?.label || 'expedicao',
+                    destinoMapping,
+                    {
+                      reportDateIso,
+                      filterDestinoKey:
+                        selectedDestinoFilter !== 'ALL' && selectedDestinoFilter !== '__UNMAPPED__'
+                          ? selectedDestinoFilter
+                          : undefined,
+                      onlyPending: destinoOnlyPending,
+                    }
+                  )
+                }
+                title="Exportar aba Destinos em Excel formatado"
+                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#DFC48F]/35 bg-[#DFC48F]/12 px-3.5 font-mono text-[10.5px] font-semibold tracking-wider text-[#F3E1B9] transition-colors hover:border-[#DFC48F]/60 hover:bg-[#DFC48F]/20 hover:text-white whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Exportar Excel
+              </button>
+            </div>
+          </div>
+
+          {/* Alerts / Notices */}
+          {!destinosAnalytics.hasDestinoData && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-2.5 text-xs text-amber-200">
+              <span>Reanexe a planilha de Expedição para carregar os destinos.</span>
+              {!readOnly && onRequestUpload && (
+                <button
+                  type="button"
+                  onClick={onRequestUpload}
+                  className="rounded-lg border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 font-mono text-[10.5px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                >
+                  Reanexar
+                </button>
+              )}
+            </div>
+          )}
+
+          {destinosAnalytics.hasDestinoData && !destinoMapping && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#0B0D11]/70 px-4 py-2.5 text-xs text-slate-300">
+              <span>Anexe a planilha De/Para para identificar o nome de cada destino.</span>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={() => deParaInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-1 font-mono text-[10.5px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                >
+                  <Upload className="h-3 w-3" />
+                  Anexar De/Para
+                </button>
+              )}
+            </div>
+          )}
+
+          {deParaError && (
+            <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/12 px-4 py-2.5 text-[11px] text-rose-200">
+              <span>{deParaError}</span>
+              <button
+                type="button"
+                onClick={() => setDeParaError(null)}
+                className="rounded p-0.5 text-rose-200 hover:bg-white/10"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {deParaNotice && (
+            <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-emerald-400/35 bg-emerald-500/12 px-4 py-2.5 text-[11px] text-emerald-200">
+              <span className="inline-flex items-center gap-2">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                {deParaNotice}
+              </span>
+              <button
+                type="button"
+                onClick={() => setDeParaNotice(null)}
+                className="rounded p-0.5 text-emerald-200 hover:bg-white/10"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Collapsible DE/PARA viewer */}
+          {showDeParaTable && destinoMapping && (
+            <div className="mt-4 rounded-xl border border-emerald-400/25 bg-[#0B0D11]/90 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-3">
+                <div className="flex items-center gap-2">
+                  <FileSpreadsheet className="h-4 w-4 text-emerald-300" />
+                  <span className="font-mono text-xs font-bold text-white">
+                    TABELA DE/PARA · {destinoMapping.fileName}
+                  </span>
+                  <span className="rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                    {formatPtBrNumber(destinoMapping.rules.length)} regras
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
+                    <input
+                      type="text"
+                      value={deParaSearch}
+                      onChange={(e) => setDeParaSearch(e.target.value)}
+                      placeholder="Filtrar De/Para..."
+                      className="rounded-lg border border-white/10 bg-[#101217] py-1.5 pl-7 pr-3 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/40 focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDeParaTable(false)}
+                    className="rounded-lg border border-white/10 bg-white/[0.04] p-1.5 text-slate-300 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-3 max-h-64 overflow-y-auto">
+                <table className="w-full text-left font-mono text-[11px]">
+                  <thead className="sticky top-0 bg-[#0B0D11]">
+                    <tr className="border-b border-white/[0.07] text-[9.5px] uppercase tracking-wider text-slate-400">
+                      <th className="py-1.5 pr-3">Código</th>
+                      <th className="py-1.5 pr-3">Destino</th>
+                      <th className="py-1.5 pr-3">Complemento</th>
+                      <th className="py-1.5 text-right">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.04]">
+                    {filteredDeParaRules.slice(0, 200).map((rule) => {
+                      const inUse =
+                        activeDestinoCodesInSheet.has(rule.code) ||
+                        activeDestinoCodesInSheet.has(rule.code.replace(/^0+/, ''));
+                      return (
+                        <tr key={rule.code} className="hover:bg-white/[0.025]">
+                          <td className="py-1.5 pr-3 font-bold text-sky-200">{rule.code}</td>
+                          <td className="py-1.5 pr-3 font-semibold text-white">{rule.label}</td>
+                          <td className="py-1.5 pr-3 text-slate-400">{rule.extra || '—'}</td>
+                          <td className="py-1.5 text-right">
+                            {inUse ? (
+                              <span className="rounded border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-200">
+                                Ativo
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-slate-500">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                {filteredDeParaRules.length > 200 && (
+                  <div className="pt-2 text-center font-mono text-[10px] text-slate-500">
+                    Exibindo 200 de {formatPtBrNumber(filteredDeParaRules.length)} regras (use a
+                    busca acima para filtrar).
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Executive KPI Strip */}
+          <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            <div className="rounded-xl border border-white/[0.07] bg-[#0B0D11]/80 px-3.5 py-3">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                Destinos
+              </div>
+              <div className="mt-1 font-mono text-2xl font-bold text-sky-200 tabular-nums">
+                {formatPtBrNumber(destinosAnalytics.totals.uniqueDestinos)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#0B0D11]/80 px-3.5 py-3">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                Identificados
+              </div>
+              <div className="mt-1 flex items-baseline gap-1.5 font-mono text-2xl font-bold tabular-nums">
+                <span
+                  className={
+                    destinosAnalytics.totals.mappedDestinos > 0
+                      ? 'text-emerald-300'
+                      : 'text-slate-300'
+                  }
+                >
+                  {formatPtBrNumber(destinosAnalytics.totals.mappedDestinos)}
+                </span>
+                <span className="text-[11px] font-medium text-slate-500">
+                  / {formatPtBrNumber(destinosAnalytics.totals.uniqueDestinos)}
+                </span>
+              </div>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#0B0D11]/80 px-3.5 py-3">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                PLTs
+              </div>
+              <div className="mt-1 font-mono text-2xl font-bold text-emerald-200 tabular-nums">
+                {formatPtBrNumber(destinosAnalytics.totals.uniquePlts)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#0B0D11]/80 px-3.5 py-3">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                OLPNs
+              </div>
+              <div className="mt-1 font-mono text-2xl font-bold text-cyan-200 tabular-nums">
+                {formatPtBrNumber(destinosAnalytics.totals.uniqueOlpns)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#0B0D11]/80 px-3.5 py-3">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                SKUs
+              </div>
+              <div className="mt-1 font-mono text-2xl font-bold text-amber-200 tabular-nums">
+                {formatPtBrNumber(destinosAnalytics.totals.uniqueSkus)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#0B0D11]/80 px-3.5 py-3">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                Peças
+              </div>
+              <div className="mt-1 font-mono text-2xl font-bold text-white tabular-nums">
+                {formatPtBrNumber(destinosAnalytics.totals.totalPecas)}
+              </div>
+            </div>
+          </div>
+
+          {/* Filters Bar */}
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-1 flex-wrap items-center gap-2 min-w-[240px]">
+              <div className="relative flex-1 min-w-[220px] max-w-sm">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                <input
+                  id="expedicao-destinos-search"
+                  name="expedicaoDestinosSearch"
+                  type="text"
+                  value={destinoSearch}
+                  onChange={(e) => {
+                    setDestinoSearch(e.target.value);
+                    resetDestinoLimits();
+                  }}
+                  placeholder="Buscar destino, código, PLT, OLPN ou SKU..."
+                  className="w-full rounded-xl border border-white/[0.08] bg-[#0B0D11]/85 py-2 pl-9 pr-8 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/45 focus:outline-none"
+                />
+                {destinoSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setDestinoSearch('')}
+                    aria-label="Limpar busca de destinos"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {/* Destino Dropdown */}
+              {destinosAnalytics.availableDestinos.length > 0 && (
+                <select
+                  aria-label="Filtrar por Destino"
+                  value={selectedDestinoFilter}
+                  onChange={(e) => {
+                    setSelectedDestinoFilter(e.target.value);
+                    resetDestinoLimits();
+                  }}
+                  className="max-w-[240px] rounded-xl border border-white/[0.10] bg-[#0B0D11]/90 px-3 py-2 font-mono text-xs text-slate-100 focus:border-sky-400/55 focus:outline-none"
+                >
+                  <option value="ALL">
+                    Todos os Destinos ({formatPtBrNumber(destinosAnalytics.availableDestinos.length)})
+                  </option>
+                  {destinosAnalytics.totals.unmappedDestinos > 0 && (
+                    <option value="__UNMAPPED__">
+                      Sem De/Para ({formatPtBrNumber(destinosAnalytics.totals.unmappedDestinos)})
+                    </option>
+                  )}
+                  {destinosAnalytics.availableDestinos.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {opt.label} ({formatPtBrNumber(opt.totalPecas)} pç)
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {/* Data Dropdown */}
+              {destinosAnalytics.availableDates.length > 0 && (
+                <select
+                  aria-label="Filtrar por Data"
+                  value={selectedDestinoDate}
+                  onChange={(e) => {
+                    setSelectedDestinoDate(e.target.value);
+                    resetDestinoLimits();
+                  }}
+                  className="rounded-xl border border-white/[0.08] bg-[#0B0D11]/90 px-3 py-2 font-mono text-xs text-slate-200 focus:border-sky-400/45 focus:outline-none"
+                >
+                  <option value="ALL">Todas as Datas</option>
+                  {destinosAnalytics.availableDates.map((d) => (
+                    <option key={d.iso} value={d.iso}>
+                      {d.label}
+                      {d.daysOld !== null ? ` (${d.daysOld}d${d.isPending ? ' · PENDENTE' : ''})` : ''}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {/* Onda Dropdown */}
+              {destinosAnalytics.availableOndas.length > 0 && (
+                <select
+                  aria-label="Filtrar por Onda"
+                  value={selectedDestinoOnda}
+                  onChange={(e) => {
+                    setSelectedDestinoOnda(e.target.value);
+                    resetDestinoLimits();
+                  }}
+                  className="rounded-xl border border-white/[0.08] bg-[#0B0D11]/90 px-3 py-2 font-mono text-xs text-slate-200 focus:border-sky-400/45 focus:outline-none"
+                >
+                  <option value="ALL">Todas as Ondas</option>
+                  {destinosAnalytics.availableOndas.map((o) => (
+                    <option key={o} value={o}>
+                      Onda {o}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {/* Tipo da Ordem Dropdown */}
+              {destinosAnalytics.availableTiposOrdem.length > 0 && (
+                <select
+                  aria-label="Filtrar por Tipo da Ordem"
+                  value={selectedDestinoTipo}
+                  onChange={(e) => {
+                    setSelectedDestinoTipo(e.target.value);
+                    resetDestinoLimits();
+                  }}
+                  className="rounded-xl border border-white/[0.08] bg-[#0B0D11]/90 px-3 py-2 font-mono text-xs text-slate-200 focus:border-sky-400/45 focus:outline-none"
+                >
+                  <option value="ALL">Todos os Tipos</option>
+                  {destinosAnalytics.availableTiposOrdem.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {/* Pendentes (> 5d) Toggle */}
+              {destinosAnalytics.hasDateData && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDestinoOnlyPending((prev) => !prev);
+                    resetDestinoLimits();
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 font-mono text-[11px] font-semibold transition-colors ${
+                    destinoOnlyPending
+                      ? 'border-rose-400/60 bg-rose-500/25 text-rose-100'
+                      : destinosAnalytics.totals.pendingPlts > 0
+                        ? 'border-rose-500/30 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+                        : 'border-white/[0.08] bg-[#0B0D11]/85 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  Pendentes &gt; 5d ({formatPtBrNumber(destinosAnalytics.totals.pendingPlts)})
+                </button>
+              )}
+
+              {hasDestinoActiveFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDestinoSearch('');
+                    setSelectedDestinoFilter('ALL');
+                    setSelectedDestinoOnda('ALL');
+                    setSelectedDestinoTipo('ALL');
+                    setSelectedDestinoDate('ALL');
+                    setDestinoOnlyPending(false);
+                    resetDestinoLimits();
+                  }}
+                  className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 font-mono text-[11px] text-slate-300 hover:bg-white/[0.08] hover:text-white"
+                >
+                  Limpar filtros
+                </button>
+              )}
+            </div>
+
+            {destinoViewMode === 'destino' && filteredDestinos.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: Record<string, boolean> = {};
+                    for (const d of filteredDestinos.slice(0, destinoListLimit)) {
+                      next[d.destinoKey] = true;
+                    }
+                    setExpandedDestinos(next);
+                  }}
+                  className="rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 font-mono text-[10px] font-medium text-slate-300 hover:bg-white/[0.08] hover:text-white"
+                >
+                  Expandir
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExpandedDestinos({});
+                    setExpandedDestPlts({});
+                    setExpandedDestOlpns({});
+                  }}
+                  className="rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 font-mono text-[10px] font-medium text-slate-300 hover:bg-white/[0.08] hover:text-white"
+                >
+                  Recolher
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* VIEW 1: POR DESTINO (Destino -> PLT -> OLPN -> SKU) */}
+          {destinoViewMode === 'destino' && (
+            <div className="mt-4 space-y-3">
+              {filteredDestinos.length === 0 ? (
+                <div className="rounded-xl border border-white/[0.06] bg-[#0B0D11]/60 py-12 text-center text-xs text-slate-400">
+                  Nenhum destino encontrado com os filtros selecionados.
+                </div>
+              ) : (
+                <>
+                  {filteredDestinos.slice(0, destinoListLimit).map((dest) => {
+                    const isDestOpen =
+                      Boolean(expandedDestinos[dest.destinoKey]) ||
+                      Boolean(normalizedDestinoQuery) ||
+                      filteredDestinos.length === 1;
+
+                    return (
+                      <div
+                        key={dest.destinoKey}
+                        className={`overflow-hidden rounded-2xl border bg-[#0D0F14]/80 transition-colors ${
+                          dest.pendingPlts > 0
+                            ? 'border-rose-500/30'
+                            : dest.isMapped
+                              ? 'border-sky-400/25'
+                              : 'border-white/[0.08]'
+                        }`}
+                      >
+                        {/* Destino Header */}
+                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedDestinos((prev) => ({
+                                ...prev,
+                                [dest.destinoKey]: !prev[dest.destinoKey],
+                              }))
+                            }
+                            className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                          >
+                            <span
+                              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
+                                dest.isMapped
+                                  ? 'border-sky-400/35 bg-sky-500/15 text-sky-300'
+                                  : 'border-white/10 bg-white/[0.04] text-slate-400'
+                              }`}
+                            >
+                              {isDestOpen ? (
+                                <ChevronDown className="h-4 w-4" />
+                              ) : (
+                                <ChevronRight className="h-4 w-4" />
+                              )}
+                            </span>
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <span className="font-mono text-xs font-bold text-sky-300 tabular-nums">
+                                  {dest.displayCode}
+                                </span>
+
+                                {dest.mappedName ? (
+                                  <>
+                                    <span aria-hidden="true" className="text-slate-600">
+                                      ·
+                                    </span>
+                                    <span className="truncate text-sm font-semibold text-white">
+                                      {dest.mappedName}
+                                    </span>
+                                  </>
+                                ) : !dest.isUnassigned ? (
+                                  <span className="font-mono text-[10.5px] text-amber-300/90">
+                                    Sem De/Para
+                                  </span>
+                                ) : null}
+
+                                {dest.extraInfo && (
+                                  <>
+                                    <span aria-hidden="true" className="text-slate-600">
+                                      ·
+                                    </span>
+                                    <span className="font-mono text-[11px] text-slate-400">
+                                      {dest.extraInfo}
+                                    </span>
+                                  </>
+                                )}
+
+                                {dest.pendingPlts > 0 && (
+                                  <span className="inline-flex items-center gap-1 rounded-md border border-rose-400/40 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-bold uppercase text-rose-200">
+                                    <AlertTriangle className="h-2.5 w-2.5" />
+                                    {formatPtBrNumber(dest.pendingPlts)} PLT &gt; 5d
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </button>
+
+                          {/* Destino KPIs + Export */}
+                          <div className="flex flex-wrap items-center gap-4">
+                            <div className="text-right">
+                              <div className="font-mono text-[9px] uppercase tracking-wider text-slate-500">
+                                PLTs
+                              </div>
+                              <div className="font-mono text-xs font-bold text-emerald-300 tabular-nums">
+                                {formatPtBrNumber(dest.uniquePlts)}
+                              </div>
+                            </div>
+                            <div className="text-right">
+                              <div className="font-mono text-[9px] uppercase tracking-wider text-slate-500">
+                                OLPN
+                              </div>
+                              <div className="font-mono text-xs font-semibold text-cyan-300 tabular-nums">
+                                {formatPtBrNumber(dest.uniqueOlpns)}
+                              </div>
+                            </div>
+                            <div className="text-right">
+                              <div className="font-mono text-[9px] uppercase tracking-wider text-slate-500">
+                                SKUs
+                              </div>
+                              <div className="font-mono text-xs font-semibold text-amber-200 tabular-nums">
+                                {formatPtBrNumber(dest.uniqueSkus)}
+                              </div>
+                            </div>
+                            <div className="min-w-[70px] text-right">
+                              <div className="font-mono text-[9px] uppercase tracking-wider text-slate-500">
+                                Peças
+                              </div>
+                              <div className="font-mono text-sm font-bold text-white tabular-nums">
+                                {formatPtBrNumber(dest.totalPecas)}
+                              </div>
+                            </div>
+                            <div className="min-w-[44px] text-right font-mono text-[11px] text-slate-400 tabular-nums">
+                              {formatPct(dest.sharePecas)}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void exportExpedicaoDestinosToExcel(
+                                  summary,
+                                  activeSnapshot?.label || 'expedicao',
+                                  destinoMapping,
+                                  {
+                                    reportDateIso,
+                                    filterDestinoKey: dest.destinoKey,
+                                    onlyPending: destinoOnlyPending,
+                                  }
+                                )
+                              }
+                              title={`Exportar Excel · Destino ${dest.displayTitle}`}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-300 transition-colors hover:border-emerald-400/40 hover:text-emerald-200"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Nested PLT -> OLPN -> SKU */}
+                        {isDestOpen && (
+                          <div className="space-y-2 border-t border-white/[0.06] bg-[#080A0E]/85 p-3.5">
+                            {dest.plts.map((pltNode) => {
+                              const isPltOpen =
+                                Boolean(expandedDestPlts[pltNode.nodeKey]) ||
+                                (Boolean(normalizedDestinoQuery) &&
+                                  !pltNode.plt.toLowerCase().includes(normalizedDestinoQuery) &&
+                                  !dest.displayTitle
+                                    .toLowerCase()
+                                    .includes(normalizedDestinoQuery));
+
+                              const groupTextTone =
+                                pltNode.orderGroup === 'cabide'
+                                  ? 'text-[#F3E1B9]'
+                                  : pltNode.orderGroup === 'b2b_transferencia'
+                                    ? 'text-sky-300'
+                                    : 'text-slate-400';
+
+                              return (
+                                <div
+                                  key={pltNode.nodeKey}
+                                  className={`overflow-hidden rounded-xl border bg-[#0B0D11]/80 ${
+                                    pltNode.isPending
+                                      ? 'border-rose-500/35'
+                                      : 'border-white/[0.07]'
+                                  }`}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedDestPlts((prev) => ({
+                                          ...prev,
+                                          [pltNode.nodeKey]: !prev[pltNode.nodeKey],
+                                        }))
+                                      }
+                                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                    >
+                                      <span
+                                        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border ${
+                                          pltNode.isPending
+                                            ? 'border-rose-400/35 bg-rose-500/15 text-rose-300'
+                                            : 'border-emerald-400/25 bg-emerald-500/10 text-emerald-300'
+                                        }`}
+                                      >
+                                        {isPltOpen ? (
+                                          <ChevronDown className="h-3.5 w-3.5" />
+                                        ) : (
+                                          <ChevronRight className="h-3.5 w-3.5" />
+                                        )}
+                                      </span>
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                          <span
+                                            className={`truncate font-mono text-xs font-bold ${
+                                              pltNode.isUnassigned
+                                                ? 'italic text-slate-400'
+                                                : 'text-white'
+                                            }`}
+                                          >
+                                            {pltNode.plt}
+                                          </span>
+                                          <span aria-hidden="true" className="text-slate-600">
+                                            ·
+                                          </span>
+                                          <span className={`font-mono text-[10.5px] font-medium ${groupTextTone}`}>
+                                            {getExpedicaoOrderGroupLabel(pltNode.orderGroup)}
+                                          </span>
+                                          {pltNode.ondaLabel && (
+                                            <>
+                                              <span aria-hidden="true" className="text-slate-600">
+                                                ·
+                                              </span>
+                                              <span className="font-mono text-[10.5px] text-slate-300">
+                                                Onda {pltNode.ondaLabel}
+                                              </span>
+                                            </>
+                                          )}
+                                          {pltNode.dateLabel && (
+                                            <>
+                                              <span aria-hidden="true" className="text-slate-600">
+                                                ·
+                                              </span>
+                                              <span
+                                                className={`font-mono text-[10.5px] tabular-nums ${
+                                                  pltNode.isPending
+                                                    ? 'font-semibold text-rose-300'
+                                                    : 'text-slate-400'
+                                                }`}
+                                              >
+                                                {pltNode.dateLabel}
+                                                {pltNode.daysOld !== null ? ` (${pltNode.daysOld}d)` : ''}
+                                              </span>
+                                            </>
+                                          )}
+                                          {pltNode.isPending && (
+                                            <span className="inline-flex items-center rounded-md border border-rose-400/45 bg-rose-500/20 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-rose-200">
+                                              PENDENTE
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </button>
+
+                                    <div className="flex items-center gap-3.5">
+                                      <div className="text-right">
+                                        <div className="font-mono text-[9px] uppercase tracking-wider text-slate-500">
+                                          OLPN
+                                        </div>
+                                        <div className="font-mono text-xs font-semibold text-cyan-300 tabular-nums">
+                                          {formatPtBrNumber(pltNode.uniqueOlpns)}
+                                        </div>
+                                      </div>
+                                      <div className="text-right">
+                                        <div className="font-mono text-[9px] uppercase tracking-wider text-slate-500">
+                                          SKUs
+                                        </div>
+                                        <div className="font-mono text-xs font-semibold text-amber-200 tabular-nums">
+                                          {formatPtBrNumber(pltNode.uniqueSkus)}
+                                        </div>
+                                      </div>
+                                      <div className="min-w-[58px] text-right">
+                                        <div className="font-mono text-[9px] uppercase tracking-wider text-slate-500">
+                                          Peças
+                                        </div>
+                                        <div className="font-mono text-xs font-bold text-white tabular-nums">
+                                          {formatPtBrNumber(pltNode.totalPecas)}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  {isPltOpen && (
+                                    <div className="border-t border-white/[0.06] bg-[#07090D]/80 px-3 py-2.5 pl-5 sm:pl-8">
+                                      <div className="space-y-1.5 border-l border-emerald-500/25 pl-3">
+                                        {pltNode.olpns.map((olpnNode) => {
+                                          const olpnKey = `${pltNode.nodeKey}::${olpnNode.olpn}`;
+                                          const isOlpnOpen =
+                                            Boolean(expandedDestOlpns[olpnKey]) ||
+                                            Boolean(normalizedDestinoQuery);
+                                          return (
+                                            <div
+                                              key={olpnKey}
+                                              className="overflow-hidden rounded-lg border border-white/[0.06] bg-[#0E1117]/90"
+                                            >
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setExpandedDestOlpns((prev) => ({
+                                                    ...prev,
+                                                    [olpnKey]: !prev[olpnKey],
+                                                  }))
+                                                }
+                                                className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-white/[0.03]"
+                                              >
+                                                <div className="flex min-w-0 items-center gap-2">
+                                                  {isOlpnOpen ? (
+                                                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+                                                  ) : (
+                                                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-cyan-400/75" />
+                                                  )}
+                                                  <span className="font-mono text-[9.5px] font-semibold uppercase tracking-wider text-cyan-400/80">
+                                                    OLPN
+                                                  </span>
+                                                  <span
+                                                    className={`truncate font-mono text-xs font-semibold ${
+                                                      olpnNode.isUnassigned
+                                                        ? 'italic text-slate-400'
+                                                        : 'text-cyan-100'
+                                                    }`}
+                                                  >
+                                                    {olpnNode.olpn}
+                                                  </span>
+                                                </div>
+                                                <div className="flex items-center gap-4">
+                                                  <span className="font-mono text-[11px] text-amber-200 tabular-nums">
+                                                    {formatPtBrNumber(olpnNode.uniqueSkus)}{' '}
+                                                    {olpnNode.uniqueSkus === 1 ? 'SKU' : 'SKUs'}
+                                                  </span>
+                                                  <span className="min-w-[60px] text-right font-mono text-xs font-bold text-white tabular-nums">
+                                                    {formatPtBrNumber(olpnNode.totalPecas)} pç
+                                                  </span>
+                                                </div>
+                                              </button>
+
+                                              {isOlpnOpen && (
+                                                <div className="border-t border-white/[0.05] bg-[#090B10]/90 px-3 py-2 pl-6">
+                                                  <div className="border-l border-cyan-500/25 pl-3">
+                                                    <table className="w-full text-left">
+                                                      <thead>
+                                                        <tr className="font-mono text-[9.5px] uppercase tracking-wider text-slate-500">
+                                                          <th className="py-1 pr-3">SKU</th>
+                                                          <th className="py-1 pl-2 text-right">
+                                                            Peças
+                                                          </th>
+                                                        </tr>
+                                                      </thead>
+                                                      <tbody className="divide-y divide-white/[0.04] font-mono text-[11px]">
+                                                        {olpnNode.skus.map((skuNode) => (
+                                                          <tr
+                                                            key={skuNode.sku}
+                                                            className="hover:bg-white/[0.02]"
+                                                          >
+                                                            <td
+                                                              className={`py-1.5 pr-3 font-semibold ${
+                                                                skuNode.isUnassigned
+                                                                  ? 'italic text-slate-400'
+                                                                  : 'text-amber-100'
+                                                              }`}
+                                                            >
+                                                              {skuNode.sku}
+                                                            </td>
+                                                            <td className="py-1.5 pl-2 text-right font-bold text-white tabular-nums">
+                                                              {formatPtBrNumber(skuNode.qty)}
+                                                            </td>
+                                                          </tr>
+                                                        ))}
+                                                      </tbody>
+                                                    </table>
+                                                  </div>
+                                                </div>
+                                              )}
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {filteredDestinos.length > destinoListLimit && (
+                    <div className="pt-2 text-center">
+                      <button
+                        type="button"
+                        onClick={() => setDestinoListLimit((prev) => prev + 40)}
+                        className="rounded-full border border-sky-400/30 bg-sky-500/10 px-5 py-2 font-mono text-[11px] font-semibold text-sky-200 transition-colors hover:bg-sky-500/20"
+                      >
+                        Mostrar mais ({formatPtBrNumber(filteredDestinos.length - destinoListLimit)}{' '}
+                        destinos restantes)
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* VIEW 2: POR PLT (each PLT showing its Destino badge) */}
+          {destinoViewMode === 'plt' && (
+            <div className="mt-4 space-y-2">
+              {filteredDestFlatPlts.length === 0 ? (
+                <div className="rounded-xl border border-white/[0.06] bg-[#0B0D11]/60 py-12 text-center text-xs text-slate-400">
+                  Nenhum PLT encontrado com os filtros selecionados.
+                </div>
+              ) : (
+                <>
+                  {filteredDestFlatPlts.slice(0, destinoListLimit).map((pltNode) => {
+                    const isPltOpen = Boolean(expandedDestPlts[pltNode.nodeKey]);
+                    return (
+                      <div
+                        key={pltNode.nodeKey}
+                        className={`overflow-hidden rounded-xl border bg-[#0B0D11]/80 ${
+                          pltNode.isPending ? 'border-rose-500/35' : 'border-white/[0.07]'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedDestPlts((prev) => ({
+                                ...prev,
+                                [pltNode.nodeKey]: !prev[pltNode.nodeKey],
+                              }))
+                            }
+                            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                          >
+                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-emerald-400/25 bg-emerald-500/10 text-emerald-300">
+                              {isPltOpen ? (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              )}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span className="truncate font-mono text-xs font-bold text-white">
+                                  {pltNode.plt}
+                                </span>
+                                <span className="text-slate-600">·</span>
+                                <span
+                                  className={`inline-flex items-center gap-1 text-xs font-medium ${
+                                    pltNode.isDestinoMapped ? 'text-sky-300' : 'text-amber-300'
+                                  }`}
+                                >
+                                  <MapPin className="h-3 w-3 shrink-0 opacity-80" />
+                                  <span className="font-mono text-[11px]">
+                                    {pltNode.destinoDisplayCode}
+                                  </span>
+                                  {pltNode.destinoName && (
+                                    <span className="text-slate-200">{pltNode.destinoName}</span>
+                                  )}
+                                </span>
+                                {pltNode.ondaLabel && (
+                                  <>
+                                    <span className="text-slate-600">·</span>
+                                    <span className="font-mono text-[10.5px] text-[#DFC48F]">
+                                      Onda {pltNode.ondaLabel}
+                                    </span>
+                                  </>
+                                )}
+                                {pltNode.dateLabel && (
+                                  <>
+                                    <span className="text-slate-600">·</span>
+                                    <span className="font-mono text-[10.5px] text-slate-400">
+                                      {pltNode.dateLabel}
+                                      {pltNode.daysOld !== null ? ` (${pltNode.daysOld}d)` : ''}
+                                    </span>
+                                  </>
+                                )}
+                                {pltNode.isPending && (
+                                  <span className="inline-flex items-center rounded border border-rose-400/40 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-rose-200">
+                                    PENDENTE
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </button>
+
+                          <div className="flex items-center gap-3.5">
+                            <div className="text-right">
+                              <div className="font-mono text-[9px] uppercase text-slate-500">
+                                OLPN
+                              </div>
+                              <div className="font-mono text-xs font-semibold text-cyan-300 tabular-nums">
+                                {formatPtBrNumber(pltNode.uniqueOlpns)}
+                              </div>
+                            </div>
+                            <div className="text-right">
+                              <div className="font-mono text-[9px] uppercase text-slate-500">
+                                SKUs
+                              </div>
+                              <div className="font-mono text-xs font-semibold text-amber-200 tabular-nums">
+                                {formatPtBrNumber(pltNode.uniqueSkus)}
+                              </div>
+                            </div>
+                            <div className="min-w-[60px] text-right">
+                              <div className="font-mono text-[9px] uppercase text-slate-500">
+                                Peças
+                              </div>
+                              <div className="font-mono text-xs font-bold text-white tabular-nums">
+                                {formatPtBrNumber(pltNode.totalPecas)}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        {isPltOpen && (
+                          <div className="border-t border-white/[0.06] bg-[#07090D]/80 px-3 py-2.5 pl-5 sm:pl-8">
+                            <div className="space-y-1.5 border-l border-emerald-500/25 pl-3">
+                              {pltNode.olpns.map((olpnNode) => {
+                                const olpnKey = `flat::${pltNode.nodeKey}::${olpnNode.olpn}`;
+                                const isOlpnOpen = Boolean(expandedDestOlpns[olpnKey]);
+                                return (
+                                  <div
+                                    key={olpnKey}
+                                    className="overflow-hidden rounded-lg border border-white/[0.06] bg-[#0E1117]/90"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedDestOlpns((prev) => ({
+                                          ...prev,
+                                          [olpnKey]: !prev[olpnKey],
+                                        }))
+                                      }
+                                      className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-white/[0.03]"
+                                    >
+                                      <div className="flex min-w-0 items-center gap-2">
+                                        {isOlpnOpen ? (
+                                          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+                                        ) : (
+                                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-cyan-400/75" />
+                                        )}
+                                        <span className="font-mono text-[9.5px] font-semibold uppercase text-cyan-400/80">
+                                          OLPN
+                                        </span>
+                                        <span className="truncate font-mono text-xs font-semibold text-cyan-100">
+                                          {olpnNode.olpn}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-4">
+                                        <span className="font-mono text-[11px] text-amber-200 tabular-nums">
+                                          {formatPtBrNumber(olpnNode.uniqueSkus)}{' '}
+                                          {olpnNode.uniqueSkus === 1 ? 'SKU' : 'SKUs'}
+                                        </span>
+                                        <span className="min-w-[60px] text-right font-mono text-xs font-bold text-white tabular-nums">
+                                          {formatPtBrNumber(olpnNode.totalPecas)} pç
+                                        </span>
+                                      </div>
+                                    </button>
+                                    {isOlpnOpen && (
+                                      <div className="border-t border-white/[0.05] bg-[#090B10]/90 px-3 py-2 pl-6">
+                                        <table className="w-full text-left font-mono text-[11px]">
+                                          <thead>
+                                            <tr className="text-[9.5px] uppercase text-slate-500">
+                                              <th className="py-1 pr-3">SKU</th>
+                                              <th className="py-1 pl-2 text-right">Peças</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody className="divide-y divide-white/[0.04]">
+                                            {olpnNode.skus.map((s) => (
+                                              <tr key={s.sku}>
+                                                <td className="py-1.5 pr-3 font-semibold text-amber-100">
+                                                  {s.sku}
+                                                </td>
+                                                <td className="py-1.5 pl-2 text-right font-bold text-white tabular-nums">
+                                                  {formatPtBrNumber(s.qty)}
+                                                </td>
+                                              </tr>
+                                            ))}
+                                          </tbody>
+                                        </table>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {filteredDestFlatPlts.length > destinoListLimit && (
+                    <div className="pt-2 text-center">
+                      <button
+                        type="button"
+                        onClick={() => setDestinoListLimit((prev) => prev + 50)}
+                        className="rounded-full border border-emerald-400/30 bg-emerald-500/10 px-5 py-2 font-mono text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20"
+                      >
+                        Mostrar mais (
+                        {formatPtBrNumber(filteredDestFlatPlts.length - destinoListLimit)} PLTs
+                        restantes)
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* VIEW 3: POR OLPN */}
+          {destinoViewMode === 'olpn' && (
+            <div className="mt-4 space-y-2">
+              {filteredDestFlatOlpns.length === 0 ? (
+                <div className="rounded-xl border border-white/[0.06] bg-[#0B0D11]/60 py-12 text-center text-xs text-slate-400">
+                  Nenhuma OLPN encontrada com os filtros selecionados.
+                </div>
+              ) : (
+                <>
+                  {filteredDestFlatOlpns.slice(0, destinoListLimit).map((item) => {
+                    const isOpen = Boolean(expandedDestFlatOlpns[item.nodeKey]);
+                    return (
+                      <div
+                        key={item.nodeKey}
+                        className={`overflow-hidden rounded-xl border bg-[#0B0D11]/80 ${
+                          item.isPending ? 'border-rose-500/35' : 'border-white/[0.07]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedDestFlatOlpns((prev) => ({
+                              ...prev,
+                              [item.nodeKey]: !prev[item.nodeKey],
+                            }))
+                          }
+                          className="flex w-full flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 text-left hover:bg-white/[0.025]"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            {isOpen ? (
+                              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-cyan-400/75" />
+                            )}
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span className="truncate font-mono text-xs font-bold text-cyan-100">
+                                  {item.olpn}
+                                </span>
+                                <span className="text-slate-600">·</span>
+                                <span
+                                  className={`inline-flex items-center gap-1 text-xs font-medium ${
+                                    item.isDestinoMapped ? 'text-sky-300' : 'text-amber-300'
+                                  }`}
+                                >
+                                  <MapPin className="h-3 w-3 shrink-0 opacity-80" />
+                                  <span className="font-mono text-[11px]">
+                                    {item.destinoDisplayCode}
+                                  </span>
+                                  {item.destinoName && (
+                                    <span className="text-slate-200">{item.destinoName}</span>
+                                  )}
+                                </span>
+                                {item.isPending && (
+                                  <span className="rounded border border-rose-400/40 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-rose-200">
+                                    PENDENTE{item.daysOld !== null ? ` · ${item.daysOld}d` : ''}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-slate-400">
+                                <span>
+                                  PLT:{' '}
+                                  <span className="text-emerald-300">
+                                    {item.plts.length > 0 ? item.plts.join(', ') : '(Sem PLT)'}
+                                  </span>
+                                </span>
+                                {item.ondas.length > 0 && (
+                                  <span>
+                                    Onda:{' '}
+                                    <span className="text-[#F3E1B9]">{item.ondas.join(', ')}</span>
+                                  </span>
+                                )}
+                                {item.dateLabel && (
+                                  <span>
+                                    Data: <span className="text-slate-200">{item.dateLabel}</span>
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-4">
+                            <div className="text-right">
+                              <div className="font-mono text-[9px] uppercase text-slate-500">
+                                SKUs
+                              </div>
+                              <div className="font-mono text-xs font-semibold text-amber-200 tabular-nums">
+                                {formatPtBrNumber(item.uniqueSkus)}
+                              </div>
+                            </div>
+                            <div className="min-w-[64px] text-right">
+                              <div className="font-mono text-[9px] uppercase text-slate-500">
+                                Peças
+                              </div>
+                              <div className="font-mono text-xs font-bold text-white tabular-nums">
+                                {formatPtBrNumber(item.totalPecas)}
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+
+                        {isOpen && (
+                          <div className="border-t border-white/[0.05] bg-[#07090D]/80 px-5 py-2.5">
+                            <table className="w-full text-left font-mono text-[11px]">
+                              <thead>
+                                <tr className="text-[9.5px] uppercase text-slate-500">
+                                  <th className="py-1 pr-3">SKU</th>
+                                  <th className="py-1 pl-2 text-right">Peças</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-white/[0.04]">
+                                {item.skus.map((s) => (
+                                  <tr key={s.sku}>
+                                    <td className="py-1.5 pr-3 font-semibold text-amber-100">
+                                      {s.sku}
+                                    </td>
+                                    <td className="py-1.5 pl-2 text-right font-bold text-white tabular-nums">
+                                      {formatPtBrNumber(s.qty)}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {filteredDestFlatOlpns.length > destinoListLimit && (
+                    <div className="pt-2 text-center">
+                      <button
+                        type="button"
+                        onClick={() => setDestinoListLimit((prev) => prev + 50)}
+                        className="rounded-full border border-cyan-400/30 bg-cyan-500/10 px-5 py-2 font-mono text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/20"
+                      >
+                        Mostrar mais (
+                        {formatPtBrNumber(filteredDestFlatOlpns.length - destinoListLimit)} OLPNs
+                        restantes)
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* VIEW 4: POR SKU */}
+          {destinoViewMode === 'sku' && (
+            <div className="mt-4 space-y-4">
+              <div className="overflow-x-auto rounded-xl border border-white/[0.07] bg-[#0B0D11]/75">
+                {filteredDestFlatSkus.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-400">
+                    Nenhum SKU encontrado com os filtros selecionados.
+                  </div>
+                ) : (
+                  <table className="w-full min-w-[760px] text-left">
+                    <thead>
+                      <tr className="border-b border-white/[0.07] font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                        <th className="px-4 py-3">SKU</th>
+                        <th className="px-3 py-3">Destinos</th>
+                        <th className="px-3 py-3 text-right">PLTs</th>
+                        <th className="px-3 py-3 text-right">OLPNs</th>
+                        <th className="px-4 py-3 text-right">Peças</th>
+                        <th className="px-4 py-3 text-right">% Total</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/[0.05] text-xs">
+                      {filteredDestFlatSkus.slice(0, destinoSkuLimit).map((item) => (
+                        <tr key={item.sku} className="hover:bg-white/[0.025]">
+                          <td
+                            className={`px-4 py-2.5 font-mono font-bold ${
+                              item.isUnassigned ? 'italic text-slate-400' : 'text-amber-100'
+                            }`}
+                          >
+                            {item.sku}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-[11px] text-sky-200">
+                            {item.destinos.length === 0 ? (
+                              <span className="text-slate-500">—</span>
+                            ) : (
+                              <span>
+                                {item.destinos
+                                  .slice(0, 3)
+                                  .map((d) => d.label)
+                                  .join('  ·  ')}
+                                {item.destinos.length > 3 && (
+                                  <span className="ml-1.5 text-slate-400">
+                                    +{item.destinos.length - 3}
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold text-emerald-300 tabular-nums">
+                            {formatPtBrNumber(item.uniquePlts)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold text-cyan-300 tabular-nums">
+                            {formatPtBrNumber(item.uniqueOlpns)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono font-bold text-white tabular-nums">
+                            {formatPtBrNumber(item.totalPecas)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono text-[11px] text-slate-400 tabular-nums">
+                            {formatPct(item.sharePecas)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              {filteredDestFlatSkus.length > destinoSkuLimit && (
+                <div className="flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => setDestinoSkuLimit((prev) => prev + 80)}
+                    className="rounded-full border border-white/10 bg-white/[0.04] px-5 py-2 font-mono text-[11px] font-semibold text-slate-200 hover:border-sky-400/40 hover:text-white"
+                  >
+                    Mostrar mais (
+                    {formatPtBrNumber(filteredDestFlatSkus.length - destinoSkuLimit)} SKUs restantes)
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
       )}
     </div>
   );

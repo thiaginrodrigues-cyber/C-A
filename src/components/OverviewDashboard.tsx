@@ -2298,10 +2298,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         </div>
       ) : (
         /* Main 2-Column Split: LOCAIS ACOMPANHADOS (Left) + Comparativo por data (Right) */
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-stretch">
           {/* Left Column: LOCAIS ACOMPANHADOS */}
-          <div className="space-y-3 lg:col-span-4">
-            <div className="px-1">
+          <div className="flex flex-col lg:col-span-4">
+            <div className="flex h-5 items-center px-1">
               <div
                 className="font-mono text-xs font-semibold tracking-wider"
                 style={{ color: accentSoftHex }}
@@ -2310,7 +2310,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               </div>
             </div>
 
-            <div className="space-y-3">
+            <div className="mt-3 flex flex-1 flex-col gap-3">
               {locationCards.map((loc, idx) => {
                 const isHighlighted = highlightedCode === loc.code;
                 const sparkPath = buildStepSparklinePath(loc.series, 260, 34);
@@ -2330,7 +2330,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                       }
                     }}
                     style={{ '--beam-delay': `${-(idx * 1.1)}s`, '--beam-speed': '7.5s' } as React.CSSProperties}
-                    className={`glow-card group cursor-pointer rounded-2xl border px-4 py-3.5 backdrop-blur-md transition-colors ${
+                    className={`glow-card group flex flex-1 cursor-pointer flex-col justify-between rounded-2xl border px-4 py-3.5 backdrop-blur-md transition-colors ${
                       isHighlighted
                         ? 'border-[#DFC48F]/60 bg-[#141822]/85'
                         : 'border-white/[0.08] bg-[#101217]/55 hover:border-[#DFC48F]/30'
@@ -2401,16 +2401,28 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           </div>
 
           {/* Right Column: Comparativo por data */}
-          <div className="lg:col-span-8">
-            <StackedTrendChart
-              buckets={dailyBuckets}
-              weeklyBuckets={weeklyBuckets}
-              locations={locationSeries}
-              highlightedCode={highlightedCode}
-              onSelectLocation={setHighlightedCode}
-              accentHex={accentHex}
-              accentSoftHex={accentSoftHex}
-            />
+          <div className="flex flex-col lg:col-span-8">
+            <div className="flex h-5 items-center px-1">
+              <div
+                className="font-mono text-xs font-semibold tracking-wider"
+                style={{ color: accentSoftHex }}
+              >
+                COMPARATIVO POR DATA
+              </div>
+            </div>
+
+            <div className="mt-3 flex-1">
+              <StackedTrendChart
+                buckets={dailyBuckets}
+                weeklyBuckets={weeklyBuckets}
+                locations={locationSeries}
+                highlightedCode={highlightedCode}
+                onSelectLocation={setHighlightedCode}
+                accentHex={accentHex}
+                accentSoftHex={accentSoftHex}
+                hideTitle
+              />
+            </div>
           </div>
         </div>
       )}
@@ -2435,7 +2447,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   className="font-mono text-xs font-semibold tracking-wider"
                   style={{ color: accentSoftHex }}
                 >
-                  RANKING DE USUÁRIOS · ILPN (COL. E)
+                  RANKING DE USUÁRIOS · ILPN
                 </h2>
                 <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-slate-400 tabular-nums">
                   <span>
@@ -2518,7 +2530,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               <div className="flex items-center gap-2.5">
                 <Users className="h-4 w-4 text-slate-500 shrink-0" />
                 <span>
-                  Nenhum usuário encontrado na planilha atual. Reanexe a planilha de PICKING com a coluna de usuário para exibir o ranking por ILPN (Col. E).
+                  Nenhum usuário encontrado na planilha atual. Reanexe a planilha de PICKING com a coluna de usuário para exibir o ranking.
                 </span>
               </div>
               {!readOnly && onRequestUpload && (
@@ -2543,7 +2555,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   <tr className="border-b border-white/10 font-mono text-[10.5px] uppercase tracking-wider text-slate-400">
                     <th className="py-2 pr-3 w-12">Rank</th>
                     <th className="py-2 px-3">Usuário</th>
-                    <th className="py-2 px-3 text-right">ILPNs (Col. E)</th>
+                    <th className="py-2 px-3 text-right">ILPNs</th>
                     <th className="py-2 px-3 text-right">Quantidade</th>
                     <th className="py-2 px-3">Locais</th>
                     <th className="py-2 px-3">Datas</th>
@@ -2680,10 +2692,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                   <table className="w-full border-collapse text-left font-mono text-[11px]">
                                     <thead>
                                       <tr className="border-b border-white/[0.08] bg-white/[0.02] text-[10px] uppercase tracking-wider text-slate-400">
-                                        <th className="py-2 px-3">ILPN (Col. E)</th>
+                                        <th className="py-2 px-3">ILPN</th>
                                         <th className="py-2 px-3">Local</th>
                                         <th className="py-2 px-3">Posição</th>
-                                        <th className="py-2 px-3">PLT (Col. P)</th>
+                                        <th className="py-2 px-3">PLT</th>
                                         <th className="py-2 px-3">Data</th>
                                         <th className="py-2 px-3 text-right">Quantidade</th>
                                       </tr>
@@ -3012,7 +3024,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                                     <table className="w-full border-collapse text-left font-mono text-[11px]">
                                       <thead>
                                         <tr className="border-b border-white/[0.07] text-[10px] text-slate-500">
-                                          <th className="py-1 pr-3">ILPN (Col. E)</th>
+                                          <th className="py-1 pr-3">ILPN</th>
                                           <th className="py-1 px-3">Posição</th>
                                           <th className="py-1 px-3">Data</th>
                                           <th className="py-1 pl-3 text-right">Qtd</th>
