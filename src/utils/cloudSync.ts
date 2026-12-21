@@ -384,17 +384,30 @@ export function getPanelIdFromUrl(): string {
   return DEFAULT_PANEL_ID;
 }
 
-export function isReadOnlyQueryParam(): boolean {
-  if (typeof window === 'undefined') return false;
+/**
+ * Nível de acesso do acesso atual:
+ * - 'view': link compartilhado de visualização (?modo=leitura) — nunca escreve na nuvem.
+ * - 'edit': painel principal ou link compartilhado de edição (?modo=edicao) — pode anexar arquivos.
+ */
+export type AccessMode = 'view' | 'edit';
+
+export function getAccessMode(): AccessMode {
+  if (typeof window === 'undefined') return 'edit';
   const params = new URLSearchParams(window.location.search);
   const modo = params.get('modo')?.trim().toLowerCase();
   const view = params.get('view')?.trim().toLowerCase();
-  return modo === 'leitura' || view === '1' || view === 'true';
+  if (modo === 'leitura' || modo === 'visualizacao' || modo === 'view') return 'view';
+  if (view === '1' || view === 'true') return 'view';
+  return 'edit';
+}
+
+export function isReadOnlyQueryParam(): boolean {
+  return getAccessMode() === 'view';
 }
 
 export function buildShareUrl(
   panelId: string = DEFAULT_PANEL_ID,
-  readOnly = true
+  mode: AccessMode = 'view'
 ): string {
   if (typeof window === 'undefined') return '';
   const url = new URL(window.location.origin);
@@ -403,9 +416,7 @@ export function buildShareUrl(
   if (panelId && panelId !== DEFAULT_PANEL_ID) {
     url.searchParams.set('painel', panelId);
   }
-  if (readOnly) {
-    url.searchParams.set('modo', 'leitura');
-  }
+  url.searchParams.set('modo', mode === 'view' ? 'leitura' : 'edicao');
   url.hash = '';
   return url.toString();
 }

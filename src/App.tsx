@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   Download,
+  Eye,
   FileSpreadsheet,
   Filter,
   FolderOpen,
@@ -19,6 +20,7 @@ import {
   Menu,
   PackageCheck,
   Paperclip,
+  Pencil,
   RotateCcw,
   ShieldAlert,
   Sparkles,
@@ -50,6 +52,7 @@ import { OverviewDashboard } from './components/OverviewDashboard';
 import { RecebimentoDashboard } from './components/RecebimentoDashboard';
 import { SnapshotCompareView } from './components/SnapshotCompareView';
 import { SorterDashboard, type SorterSubTab } from './components/SorterDashboard';
+import { ShareLinksBox } from './components/ShareLinksBox';
 import type {
   C1KardexFileRecord,
   CriteriaConfig,
@@ -109,6 +112,7 @@ import {
   DEPARA_DOC_ID,
   EXP_DESTINOS_DEPARA_DOC_ID,
   GENERAL_STOCK_BUNDLE_FORMAT_VERSION,
+  getAccessMode,
   getPanelIdFromUrl,
   getSectorCloudPanelId,
   getTabDocIdForGeneralStock,
@@ -121,7 +125,6 @@ import {
   hydrateSnapshotsBundleWithOverflow,
   hydrateSorterBundle,
   hydrateSorterBundleWithOverflow,
-  isReadOnlyQueryParam,
   loadCloudC1Kardex,
   loadCloudExpedicaoDestinoMapping,
   loadCloudGeneralStock,
@@ -625,7 +628,9 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
   const monthlyTheme = useMemo(() => getRealWorldMonthlyTheme(), []);
 
   const panelId = useMemo(() => getPanelIdFromUrl(), []);
-  const isSharedLinkMode = useMemo(() => isReadOnlyQueryParam(), []);
+  const accessMode = useMemo(() => getAccessMode(), []);
+  // Somente o link de visualização (?modo=leitura) é bloqueado para escrita
+  const isSharedLinkMode = accessMode === 'view';
 
   const initialCache = useMemo(() => {
     const picking = readCachedCloudPanelSnapshots(panelId);
@@ -892,6 +897,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
   const [parseError, setParseError] = useState<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const [lastShareUrl, setLastShareUrl] = useState<string | null>(null);
+  const [lastEditShareUrl, setLastEditShareUrl] = useState<string | null>(null);
   const [shareCopied, setShareCopied] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmClearSorter, setConfirmClearSorter] = useState(false);
@@ -2464,8 +2470,8 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     expCloudOwnerUid ||
     'panel_admin';
 
-  // Shared links (?modo=leitura) are strictly read-only: no uploads, deletes, edits or cloud writes
-  const canManageFiles = !isSharedLinkMode;
+  // Link de visualização (?modo=leitura) é somente leitura; painel principal e link de edição (?modo=edicao) podem anexar arquivos
+  const canManageFiles = accessMode === 'edit';
 
   const syncSnapshotsToCloud = async (
     listToPublish: SavedSnapshot[],
@@ -3564,6 +3570,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
   // Stage selected files in confirmation lock modal before parsing into any tab
   const handleFilesSelected = (files: File[]) => {
     if (files.length === 0) return;
+    if (!canManageFiles) return;
     setParseError(null);
     setPendingTargetTab(activeModuleTab);
     setPendingUploadFiles(files);
@@ -4766,8 +4773,10 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
       }
     }
 
-    const shareUrl = buildShareUrl(panelId, true);
+    const shareUrl = buildShareUrl(panelId, 'view');
+    const editShareUrl = buildShareUrl(panelId, 'edit');
     setLastShareUrl(shareUrl);
+    setLastEditShareUrl(editShareUrl);
 
     let copied = false;
     try {
@@ -5651,6 +5660,21 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
                 )}
               </button>
             )}
+            <span
+              title={
+                canManageFiles
+                  ? 'Este acesso permite anexar e publicar arquivos'
+                  : 'Este link é somente leitura: nenhum dado pode ser alterado'
+              }
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-2 font-mono text-[10px] font-medium tracking-wider whitespace-nowrap shrink-0 ${
+                canManageFiles
+                  ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200'
+                  : 'border-[#DFC48F]/35 bg-[#DFC48F]/10 text-[#F3E1B9]'
+              }`}
+            >
+              {canManageFiles ? <Pencil className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+              {canManageFiles ? 'EDIÇÃO' : 'SOMENTE LEITURA'}
+            </span>
             <button
               type="button"
               onClick={onLockSession}
@@ -5808,10 +5832,12 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
                     activeSubTab={generalSection}
                     onSelectReport={setActiveGeneralStockId}
                     onRequestUploadReport={() => {
+                      if (!canManageFiles) return;
                       generalUploadIntentRef.current = 'report';
                       fileInputRef.current?.click();
                     }}
                     onRequestUploadMapping={() => {
+                      if (!canManageFiles) return;
                       generalUploadIntentRef.current = 'mapping';
                       fileInputRef.current?.click();
                     }}
@@ -6017,43 +6043,11 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
                         </button>
                       </div>
                       {lastShareUrl && !isSharedLinkMode && (
-                        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/25 bg-[#0B0D11]/80 px-3 py-2">
-                          <input
-                            id="sorter-share-url-input"
-                            name="sorterShareUrl"
-                            type="text"
-                            readOnly
-                            value={lastShareUrl}
-                            onFocus={(e) => e.currentTarget.select()}
-                            aria-label="Link público do dashboard"
-                            className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-emerald-100 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              try {
-                                await navigator.clipboard.writeText(lastShareUrl);
-                                setShareCopied(true);
-                                setTimeout(() => setShareCopied(false), 2600);
-                              } catch {
-                                setShareCopied(false);
-                              }
-                            }}
-                            className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/20 px-3 py-1 font-mono text-[10px] font-semibold text-emerald-100 hover:bg-emerald-500/30 whitespace-nowrap shrink-0"
-                          >
-                            {shareCopied ? (
-                              <>
-                                <Check className="h-3 w-3" />
-                                COPIADO
-                              </>
-                            ) : (
-                              <>
-                                <Link2 className="h-3 w-3" />
-                                COPIAR LINK DIRETO
-                              </>
-                            )}
-                          </button>
-                        </div>
+                        <ShareLinksBox
+                          viewUrl={lastShareUrl}
+                          editUrl={lastEditShareUrl}
+                          inputIdPrefix="sorter"
+                        />
                       )}
                     </div>
                   )}
@@ -6291,43 +6285,11 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
                         </div>
                       </div>
                       {lastShareUrl && !isSharedLinkMode && (
-                        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/25 bg-[#0B0D11]/80 px-3 py-2">
-                          <input
-                            id={`${sector}-share-url-input`}
-                            name={`${sector}ShareUrl`}
-                            type="text"
-                            readOnly
-                            value={lastShareUrl}
-                            onFocus={(e) => e.currentTarget.select()}
-                            aria-label="Link público do dashboard"
-                            className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-emerald-100 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              try {
-                                await navigator.clipboard.writeText(lastShareUrl);
-                                setShareCopied(true);
-                                setTimeout(() => setShareCopied(false), 2600);
-                              } catch {
-                                setShareCopied(false);
-                              }
-                            }}
-                            className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/20 px-3 py-1 font-mono text-[10px] font-semibold text-emerald-100 hover:bg-emerald-500/30 whitespace-nowrap shrink-0"
-                          >
-                            {shareCopied ? (
-                              <>
-                                <Check className="h-3 w-3" />
-                                COPIADO
-                              </>
-                            ) : (
-                              <>
-                                <Link2 className="h-3 w-3" />
-                                COPIAR LINK DIRETO
-                              </>
-                            )}
-                          </button>
-                        </div>
+                        <ShareLinksBox
+                          viewUrl={lastShareUrl}
+                          editUrl={lastEditShareUrl}
+                          inputIdPrefix={sector}
+                        />
                       )}
                     </div>
                   )}
@@ -6550,43 +6512,11 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
                       </div>
                     </div>
                     {lastShareUrl && !isSharedLinkMode && (
-                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/25 bg-[#0B0D11]/80 px-3 py-2">
-                        <input
-                          id="picking-share-url-input"
-                          name="pickingShareUrl"
-                          type="text"
-                          readOnly
-                          value={lastShareUrl}
-                          onFocus={(e) => e.currentTarget.select()}
-                          aria-label="Link público do dashboard"
-                          className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-emerald-100 focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            try {
-                              await navigator.clipboard.writeText(lastShareUrl);
-                              setShareCopied(true);
-                              setTimeout(() => setShareCopied(false), 2600);
-                            } catch {
-                              setShareCopied(false);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/20 px-3 py-1 font-mono text-[10px] font-semibold text-emerald-100 hover:bg-emerald-500/30 whitespace-nowrap shrink-0"
-                        >
-                          {shareCopied ? (
-                            <>
-                              <Check className="h-3 w-3" />
-                              COPIADO
-                            </>
-                          ) : (
-                            <>
-                              <Link2 className="h-3 w-3" />
-                              COPIAR LINK DIRETO
-                            </>
-                          )}
-                        </button>
-                      </div>
+                      <ShareLinksBox
+                        viewUrl={lastShareUrl}
+                        editUrl={lastEditShareUrl}
+                        inputIdPrefix="picking"
+                      />
                     )}
                   </div>
                 )}
