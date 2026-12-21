@@ -9,6 +9,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  writeBatch,
   type DocumentReference,
   type DocumentSnapshot,
 } from 'firebase/firestore';
@@ -76,16 +77,51 @@ export const DEFAULT_PANEL_ID = 'principal';
 export const DEPARA_DOC_ID = 'depara_mapa';
 export const EXP_DESTINOS_DEPARA_DOC_ID = 'expedicao_destinos_depara';
 export const C1_KARDEX_DOC_ID = 'c1_kardex';
+export const SYNC_METADATA_DOC_ID = 'sync_metadata';
 
-const MAX_DOC_BYTES = 860_000;
-const FALLBACK_MAX_DOC_BYTES = 640_000;
+export const LOCAL_SYNC_CLIENT_ID = `cli_${Date.now().toString(36)}_${Math.random()
+  .toString(36)
+  .slice(2, 8)}`;
+
+export type SyncTabKey =
+  | 'picking'
+  | 'c1_kardex'
+  | 'sorter'
+  | 'estoque_geral'
+  | 'depara_mapa'
+  | 'recebimento'
+  | 'expedicao'
+  | 'expedicao_destinos_depara';
+
+export interface SyncTabMetaEntry {
+  rev: string;
+  updatedAtMs: number;
+  clientId: string;
+}
+
+export interface CloudSyncMetadataDoc {
+  id: string;
+  updatedAtMs: number;
+  lastTab: SyncTabKey;
+  lastClientId: string;
+  tabs?: Partial<Record<SyncTabKey, SyncTabMetaEntry>>;
+}
+
+const MAX_DOC_BYTES = 700_000;
+const FALLBACK_MAX_DOC_BYTES = 520_000;
+const MAX_ITEMS_PER_CHUNK_DOC = 500;
+const WRITE_BATCH_MAX_OPS = 20;
+const WRITE_BATCH_MAX_BYTES = 3_500_000;
 const LOCAL_CACHE_PREFIX = 'transitolog_tab_cache_v3_';
 const DEPARA_LOCAL_CACHE_KEY = 'transitolog_depara_cloud_cache_v3';
 const EXP_DESTINOS_DEPARA_LOCAL_CACHE_KEY = 'transitolog_exp_destinos_depara_cloud_cache_v1';
 const C1_KARDEX_LOCAL_CACHE_KEY = 'transitolog_c1_kardex_cloud_cache_v1';
+const OVERFLOW_SIG_MANIFEST_KEY = 'transitolog_overflow_sig_manifest_v1';
 
 // Guarantees at most 1 Firestore network read per document per session unless forceServer=true
 const sessionReadCache = new Map<string, unknown>();
+const lastWrittenOverflowSigCache = new Map<string, string>();
+const lastPublishedTabPayloadSig = new Map<string, string>();
 
 export function clearSessionReadCache(): void {
   sessionReadCache.clear();
@@ -165,10 +201,16 @@ export interface CloudSnapshotDoc {
   quantityColLetter: string;
   dateColLetter: string;
   records: CloudCompactRecord[];
+  /** Compact TSV string for consolidated KPI records (zero nested map index entries) */
+  recordsP?: string;
+  /** Compact JSON string for latest detailed records (zero nested map index entries) */
+  recordsJ?: string;
+  /** Metadata pointer to chunked (<=500 records/chunk) gzip detail docs in snapshot_chunks */
+  recordsChunkMeta?: GeneralStockCloudDetailMeta;
   expedicaoData?: ExpedicaoCloudSummary;
 }
 
-export const SNAPSHOT_BUNDLE_FORMAT_VERSION = 'packed_v8_exp_gzip_chunks';
+export const SNAPSHOT_BUNDLE_FORMAT_VERSION = 'packed_v9_batch_kpi';
 
 export interface CloudTabSnapshotsBundleDoc {
   id: string;
@@ -199,7 +241,7 @@ export interface CloudPanelLoadResult {
   recoveredFromLegacy?: boolean;
 }
 
-export const SORTER_BUNDLE_FORMAT_VERSION = 'sorter_v2_all_snapshots';
+export const SORTER_BUNDLE_FORMAT_VERSION = 'sorter_v3_packed_batch';
 
 export interface CloudSorterSnapshotDoc {
   id: string;
@@ -224,7 +266,11 @@ export interface CloudSorterSnapshotDoc {
   dateHeader: string;
   referenceMode: string;
   maxFileDateIso: string;
-  buckets: SorterCloudBucket[];
+  buckets?: SorterCloudBucket[];
+  /** Packed TSV string of SorterCloudBucket rows (zero nested map index entries) */
+  bucketsP?: string;
+  /** Optional pointer to chunked (<=500 buckets/chunk) gzip docs in sorter_chunks */
+  bucketsChunkMeta?: GeneralStockCloudDetailMeta;
 }
 
 export interface CloudTabSorterBundleDoc {
@@ -298,6 +344,8 @@ export interface CloudDeParaDoc {
   sheetName: string;
   uploadedAtIso: string;
   ignoredRowsCount: number;
+  /** Packed newline-delimited variations per category (zero array index write amplification) */
+  byCategoryP?: Record<string, string>;
   byCategory?: Record<string, string[]>;
   packedRules?: string[];
   rules?: { v: string; k?: string; ck?: string; c: string; rc?: string }[];
@@ -580,26 +628,99 @@ function isFirestoreSizeOrInvalidArgError(error: unknown): boolean {
   );
 }
 
-async function writeSingleDocWithStatus(
-  ref: DocumentReference,
-  payload: Record<string, unknown>
-): Promise<WriteDocResult> {
+interface BatchWriteOp {
+  ref: DocumentReference;
+  data: Record<string, unknown>;
+  merge?: boolean;
+}
+
+function buildSyncMetadataOp(tabKey: SyncTabKey, rev?: string): BatchWriteOp {
+  const now = Date.now();
+  const effectiveRev =
+    rev && rev.trim()
+      ? `${now}_${rev.slice(0, 64)}`
+      : `${now}_${Math.random().toString(36).slice(2, 8)}`;
+  return {
+    ref: doc(db, 'panels', SYNC_METADATA_DOC_ID),
+    data: {
+      id: SYNC_METADATA_DOC_ID,
+      updatedAtMs: now,
+      lastTab: tabKey,
+      lastClientId: LOCAL_SYNC_CLIENT_ID,
+      tabs: {
+        [tabKey]: {
+          rev: effectiveRev,
+          updatedAtMs: now,
+          clientId: LOCAL_SYNC_CLIENT_ID,
+        },
+      },
+    },
+    merge: true,
+  };
+}
+
+function getLastWrittenOverflowSig(key: string): string {
+  const mem = lastWrittenOverflowSigCache.get(key);
+  if (mem !== undefined) return mem;
+  const manifest = readLocalJson<Record<string, string>>(OVERFLOW_SIG_MANIFEST_KEY);
+  const stored = manifest?.[key] || '';
+  if (stored) lastWrittenOverflowSigCache.set(key, stored);
+  return stored;
+}
+
+function setLastWrittenOverflowSig(key: string, sig: string): void {
+  lastWrittenOverflowSigCache.set(key, sig);
+  const manifest = readLocalJson<Record<string, string>>(OVERFLOW_SIG_MANIFEST_KEY) || {};
+  manifest[key] = sig;
+  writeLocalJson(OVERFLOW_SIG_MANIFEST_KEY, manifest);
+}
+
+async function commitBatchWrites(ops: BatchWriteOp[]): Promise<WriteDocResult> {
+  if (ops.length === 0) return { ok: true };
   if (isFirestoreQuotaExceeded()) {
     return { ok: false, quotaExceeded: true };
   }
   try {
-    const sanitized = sanitizeFirestorePayload(payload) as Record<string, unknown>;
-    await setDoc(ref, {
-      ...sanitized,
-      updatedAt: serverTimestamp(),
-    });
+    let batch = writeBatch(db);
+    let batchOpsCount = 0;
+    let batchApproxBytes = 0;
+
+    for (const op of ops) {
+      const sanitized = sanitizeFirestorePayload(op.data) as Record<string, unknown>;
+      const opBytes = getUtf8ByteLength(JSON.stringify(sanitized));
+      if (
+        batchOpsCount > 0 &&
+        (batchOpsCount >= WRITE_BATCH_MAX_OPS ||
+          batchApproxBytes + opBytes > WRITE_BATCH_MAX_BYTES)
+      ) {
+        await batch.commit();
+        batch = writeBatch(db);
+        batchOpsCount = 0;
+        batchApproxBytes = 0;
+      }
+      const payloadWithTs = {
+        ...sanitized,
+        updatedAt: serverTimestamp(),
+      };
+      if (op.merge) {
+        batch.set(op.ref, payloadWithTs, { merge: true });
+      } else {
+        batch.set(op.ref, payloadWithTs);
+      }
+      batchOpsCount += 1;
+      batchApproxBytes += opBytes;
+    }
+
+    if (batchOpsCount > 0) {
+      await batch.commit();
+    }
     return { ok: true };
   } catch (err) {
     if (isQuotaExceededError(err)) {
       markFirestoreQuotaExceeded();
       return { ok: false, quotaExceeded: true, error: err };
     }
-    console.warn('Falha ao salvar documento consolidado no Firestore:', err);
+    console.warn('Falha ao gravar lote (writeBatch) no Firestore:', err);
     return {
       ok: false,
       isSizeOrInvalidArg: isFirestoreSizeOrInvalidArgError(err),
@@ -608,11 +729,26 @@ async function writeSingleDocWithStatus(
   }
 }
 
+async function writeSingleDocWithStatus(
+  ref: DocumentReference,
+  payload: Record<string, unknown>,
+  syncTabKey?: SyncTabKey,
+  syncRev?: string
+): Promise<WriteDocResult> {
+  const ops: BatchWriteOp[] = [{ ref, data: payload }];
+  if (syncTabKey) {
+    ops.push(buildSyncMetadataOp(syncTabKey, syncRev));
+  }
+  return commitBatchWrites(ops);
+}
+
 async function writeSingleDocQuietly(
   ref: DocumentReference,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  syncTabKey?: SyncTabKey,
+  syncRev?: string
 ): Promise<boolean> {
-  const res = await writeSingleDocWithStatus(ref, payload);
+  const res = await writeSingleDocWithStatus(ref, payload, syncTabKey, syncRev);
   return res.ok;
 }
 
@@ -648,21 +784,15 @@ export function computePickingSnapshotHash(s: SavedSnapshot): string {
     (s.expedicaoData && typeof s.expedicaoData === 'object') ||
       s.criteria?.positionMatchMode === 'expedicao'
   );
-  const expDataFlag = isExp
-    ? s.expedicaoData &&
-      typeof s.expedicaoData === 'object' &&
-      typeof s.expedicaoData.packedRows === 'string' &&
-      s.expedicaoData.packedRows.length > 0 &&
-      s.expedicaoData.packedRows.trim() !== '-'
-      ? `exp_full_${s.expedicaoData.packedRows.length}`
-      : 'exp_empty'
+  const expKpiTag = isExp
+    ? `t${Math.round(s.expedicaoData?.totalPecas || 0)}_r${s.expedicaoData?.totalRows || 0}`
     : '';
   const hashVersion =
     s.criteria?.positionMatchMode === 'recebimento'
-      ? 'recebimento_lmn_v6'
+      ? 'recebimento_lmn_v7'
       : isExp
-        ? `expedicao_bcdjgk_v6_${expDataFlag}`
-        : 'plts_ilpns_packed_v6';
+        ? `expedicao_bcdjgk_v7_${expKpiTag}`
+        : 'plts_ilpns_packed_v7';
   return [
     hashVersion,
     sanitizeFirestoreId(s.id),
@@ -1078,6 +1208,120 @@ export function compactSnapshotForCloud(
   };
 }
 
+function packRecordsKpiTsv(records: CloudCompactRecord[]): string {
+  const grouped = new Map<
+    string,
+    {
+      d: string;
+      l: string;
+      s: number;
+      c: boolean;
+      p: string;
+      f: TransientFamily;
+      q: number;
+      a: number;
+      av: number;
+      n: number;
+      r: number;
+    }
+  >();
+
+  for (const rec of records) {
+    const d = sanitizePackedToken(rec.d || 'SEM_DATA', 32) || 'SEM_DATA';
+    const p = sanitizePackedToken(rec.p || rec.f, 48) || rec.f;
+    const key = `${p}__${d}__${rec.f}`;
+    const qty = Number.isFinite(rec.q) ? rec.q : 0;
+    const alloc = Number.isFinite(rec.a) ? (rec.a as number) : 0;
+    const allocatable = Number.isFinite(rec.av) ? (rec.av as number) : 0;
+    const cnt = Number.isFinite(rec.n) ? rec.n : 1;
+    const rowNum = Number.isFinite(rec.r) ? (rec.r as number) : 1;
+
+    const ex = grouped.get(key);
+    if (ex) {
+      ex.q += qty;
+      ex.a += alloc;
+      ex.av += allocatable;
+      ex.n += cnt;
+      if (rowNum < ex.r) ex.r = rowNum;
+    } else {
+      grouped.set(key, {
+        d,
+        l: sanitizePackedToken(rec.l || d, 32) || d,
+        s: Number.isFinite(rec.s) ? rec.s : 0,
+        c: Boolean(rec.c),
+        p,
+        f: rec.f,
+        q: qty,
+        a: alloc,
+        av: allocatable,
+        n: cnt,
+        r: rowNum,
+      });
+    }
+  }
+
+  const lines: string[] = [];
+  for (const e of grouped.values()) {
+    const q = Math.round(e.q * 10000) / 10000;
+    const a = Math.round(e.a * 10000) / 10000;
+    const av = Math.round(e.av * 10000) / 10000;
+    lines.push(
+      `${e.d}\t${e.l}\t${e.s}\t${e.c ? '1' : '0'}\t${e.p}\t${e.f}\t${q}\t${a}\t${av}\t${e.n}\t${e.r}`
+    );
+  }
+  return lines.join('\n');
+}
+
+function unpackRecordsKpiTsv(packed?: string): CloudCompactRecord[] {
+  if (typeof packed !== 'string' || !packed.trim() || packed.trim() === '-') {
+    return [];
+  }
+  const out: CloudCompactRecord[] = [];
+  for (const line of packed.split('\n')) {
+    if (!line) continue;
+    const parts = line.split('\t');
+    if (parts.length < 10) continue;
+    const d = (parts[0] || 'SEM_DATA').trim();
+    const l = (parts[1] || d).trim();
+    const s = Number(parts[2]) || 0;
+    const c = parts[3] === '1';
+    const p = (parts[4] || '').trim();
+    const f = ((parts[5] || 'RUA').trim() || 'RUA') as TransientFamily;
+    const q = Number(parts[6]) || 0;
+    const a = Number(parts[7]) || 0;
+    const av = Number(parts[8]) || 0;
+    const n = Number(parts[9]) || 1;
+    const r = parts[10] !== undefined ? Number(parts[10]) || 1 : 1;
+    const rec: CloudCompactRecord = { d, l, s, c, p, f, q, n, r };
+    if (a !== 0 || av !== 0) {
+      rec.a = a;
+      rec.av = av;
+    }
+    out.push(rec);
+  }
+  return out;
+}
+
+function resolveCloudSnapshotRecords(data: CloudSnapshotDoc): CloudCompactRecord[] {
+  if (typeof data.recordsJ === 'string' && data.recordsJ.trim() !== '' && data.recordsJ.trim() !== '-') {
+    try {
+      const parsed = JSON.parse(data.recordsJ);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed as CloudCompactRecord[];
+      }
+    } catch {
+      // fall back to legacy/packed fields
+    }
+  }
+  if (Array.isArray(data.records) && data.records.length > 0) {
+    return data.records;
+  }
+  if (typeof data.recordsP === 'string' && data.recordsP.trim() !== '' && data.recordsP.trim() !== '-') {
+    return unpackRecordsKpiTsv(data.recordsP);
+  }
+  return [];
+}
+
 function emptyCell(): ParsedCell {
   return { raw: null, formatted: '', type: 'z' };
 }
@@ -1091,6 +1335,7 @@ function numCell(val: number): ParsedCell {
 }
 
 export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
+  const resolvedRecords = resolveCloudSnapshotRecords(data);
   const panelLower = String(data.panelId || '').toLowerCase();
   const isRecebimentoPanel =
     panelLower === 'recebimento' ||
@@ -1109,7 +1354,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     !isExpedicaoPanel &&
     (panelLower === 'sorter' ||
       panelLower.endsWith('_sorter') ||
-      (data.records || []).some((r) => r.p === 'COLUNA C VAZIA'));
+      resolvedRecords.some((r) => r.p === 'COLUNA C VAZIA'));
 
   const posIdx = colLetterToIndex(isRecebimentoPanel ? 'C' : data.positionColLetter || 'C');
   const qtyIdx = colLetterToIndex(isRecebimentoPanel ? 'L' : data.quantityColLetter || 'L');
@@ -1220,7 +1465,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
     return row;
   };
 
-  for (const rec of data.records || []) {
+  for (const rec of resolvedRecords) {
     const totalQty = Number.isFinite(rec.q) ? rec.q : 0;
     if (totalQty < 0) continue;
 
@@ -1337,7 +1582,7 @@ export function rehydrateCloudSnapshot(data: CloudSnapshotDoc): SavedSnapshot {
   }
 
   let trueMaxCalendarDate: string | null = null;
-  for (const rec of data.records || []) {
+  for (const rec of resolvedRecords) {
     if (rec.c && /^\d{4}-\d{2}-\d{2}$/.test(rec.d)) {
       if (trueMaxCalendarDate === null || rec.d > trueMaxCalendarDate) {
         trueMaxCalendarDate = rec.d;
@@ -1574,7 +1819,10 @@ function compactSnapshotByFamily(
   return { ...snap, records };
 }
 
-const SNAPSHOT_OVERFLOW_CHUNK_MAX_BYTES = 620_000;
+const SNAPSHOT_OVERFLOW_CHUNK_MAX_BYTES = 560_000;
+const PICKING_RECORDS_INLINE_MAX_BYTES = 180_000;
+const PICKING_RECORDS_MANIFEST_KEY = 'transitolog_picking_records_manifest_v1';
+const pickingRecordsChunkSessionCache = new Map<string, CloudCompactRecord[]>();
 const snapshotOverflowSessionCache = new Map<string, CloudSnapshotDoc[]>();
 
 function fitSingleSnapshotToByteBudget(
@@ -1608,11 +1856,30 @@ function fitSingleSnapshotToByteBudget(
     if (fitsWithinByteLimit(stripped, maxBytes)) return stripped;
   }
 
+  // If recordsJ was inline and still exceeded budget, downgrade to compact KPI recordsP
+  const resolved = resolveCloudSnapshotRecords(snap);
+  if (snap.recordsJ) {
+    const kpiOnly: CloudSnapshotDoc = {
+      ...snap,
+      records: [],
+      recordsJ: undefined,
+      recordsP: snap.recordsP || packRecordsKpiTsv(resolved),
+    };
+    if (fitsWithinByteLimit(kpiOnly, maxBytes)) return kpiOnly;
+  }
+
+  const baseForShrink: CloudSnapshotDoc = { ...snap, records: resolved, recordsJ: undefined };
   const withoutMeta: CloudSnapshotDoc = {
-    ...snap,
-    records: snap.records.map(({ metaP: _metaP, ...rest }) => rest),
+    ...baseForShrink,
+    records: baseForShrink.records.map(({ metaP: _metaP, ...rest }) => rest),
   };
-  if (fitsWithinByteLimit(withoutMeta, maxBytes)) return withoutMeta;
+  if (fitsWithinByteLimit(withoutMeta, maxBytes)) {
+    return {
+      ...withoutMeta,
+      records: [],
+      recordsJ: JSON.stringify(withoutMeta.records),
+    };
+  }
 
   const withoutPltIlpns: CloudSnapshotDoc = {
     ...withoutMeta,
@@ -1620,15 +1887,30 @@ function fitSingleSnapshotToByteBudget(
       ({ pltIlpns: _pltIlpns, pltIlpnsP: _pltIlpnsP, ...rest }) => rest
     ),
   };
-  if (fitsWithinByteLimit(withoutPltIlpns, maxBytes)) return withoutPltIlpns;
+  if (fitsWithinByteLimit(withoutPltIlpns, maxBytes)) {
+    return {
+      ...withoutPltIlpns,
+      records: [],
+      recordsJ: JSON.stringify(withoutPltIlpns.records),
+    };
+  }
 
   const withoutIlpns = stripIlpnsFromSnapshot(withoutPltIlpns);
-  if (fitsWithinByteLimit(withoutIlpns, maxBytes)) return withoutIlpns;
+  const kpiPacked: CloudSnapshotDoc = {
+    ...withoutIlpns,
+    records: [],
+    recordsJ: undefined,
+    recordsP: packRecordsKpiTsv(withoutIlpns.records),
+  };
+  if (fitsWithinByteLimit(kpiPacked, maxBytes)) return kpiPacked;
 
-  const famWithPlts = compactSnapshotByFamily(withoutIlpns, true);
-  if (fitsWithinByteLimit(famWithPlts, maxBytes)) return famWithPlts;
-
-  return compactSnapshotByFamily(withoutIlpns, false);
+  const famOnly = compactSnapshotByFamily(withoutIlpns, false);
+  return {
+    ...famOnly,
+    records: [],
+    recordsJ: undefined,
+    recordsP: packRecordsKpiTsv(famOnly.records),
+  };
 }
 
 function splitSnapshotsBundleWithOverflow(
@@ -1650,7 +1932,10 @@ function splitSnapshotsBundleWithOverflow(
   const latestIdx = bundle.snapshots.length - 1;
   // Ensure every individual snapshot fits safely within a single chunk budget while preserving 100% of snapshots
   const normalizedSnapshots = bundle.snapshots.map((snap, idx) => {
-    const budget = idx === latestIdx ? Math.min(limitBytes - 40_000, MAX_DOC_BYTES - 40_000) : SNAPSHOT_OVERFLOW_CHUNK_MAX_BYTES - 20_000;
+    const budget =
+      idx === latestIdx
+        ? Math.min(limitBytes - 40_000, MAX_DOC_BYTES - 40_000)
+        : SNAPSHOT_OVERFLOW_CHUNK_MAX_BYTES - 20_000;
     return fitSingleSnapshotToByteBudget(snap, bundle.tab, Math.max(200_000, budget));
   });
 
@@ -1696,7 +1981,8 @@ function splitSnapshotsBundleWithOverflow(
     const candidateChunk = [...currentChunk, safeSnap];
     if (
       currentChunk.length > 0 &&
-      !fitsWithinByteLimit({ snapshots: candidateChunk }, SNAPSHOT_OVERFLOW_CHUNK_MAX_BYTES)
+      (candidateChunk.length > MAX_ITEMS_PER_CHUNK_DOC ||
+        !fitsWithinByteLimit({ snapshots: candidateChunk }, SNAPSHOT_OVERFLOW_CHUNK_MAX_BYTES))
     ) {
       overflowChunks.push(currentChunk);
       currentChunk = [safeSnap];
@@ -1709,7 +1995,10 @@ function splitSnapshotsBundleWithOverflow(
   }
 
   const overflowSig = olderSnapshots
-    .map((s) => `${s.id}:${s.extractedDate}:${s.extractedAtIso}:${s.records.length}`)
+    .map(
+      (s) =>
+        `${s.id}:${s.extractedDate}:${s.extractedAtIso}:${s.recordsP?.length || s.recordsJ?.length || s.records.length}`
+    )
     .join('|')
     .slice(0, 300);
 
@@ -1724,6 +2013,157 @@ function splitSnapshotsBundleWithOverflow(
   };
 }
 
+async function preparePickingRecordsChunkOps(
+  docId: string,
+  snapId: string,
+  recordsSig: string,
+  records: CloudCompactRecord[]
+): Promise<{
+  meta?: GeneralStockCloudDetailMeta;
+  ops: BatchWriteOp[];
+  manifestEntry?: GeneralStockCloudDetailMeta;
+}> {
+  if (records.length === 0) {
+    return { meta: undefined, ops: [] };
+  }
+
+  const manifest =
+    readLocalJson<Record<string, GeneralStockCloudDetailMeta>>(PICKING_RECORDS_MANIFEST_KEY) || {};
+  const existing = manifest[snapId];
+  if (existing && existing.sig === recordsSig && existing.chunkCount > 0) {
+    pickingRecordsChunkSessionCache.set(`${snapId}::${recordsSig}`, records);
+    return { meta: existing, ops: [] };
+  }
+
+  // Group records strictly in blocks of up to MAX_ITEMS_PER_CHUNK_DOC (500) items per document,
+  // compressed with gzip and safely < 1 MB per Firestore doc, committed via writeBatch.
+  const ops: BatchWriteOp[] = [];
+  let compressedFlag = false;
+  let chunkIdx = 0;
+
+  for (let start = 0; start < records.length; start += MAX_ITEMS_PER_CHUNK_DOC) {
+    const slice = records.slice(start, start + MAX_ITEMS_PER_CHUNK_DOC);
+    const jsonStr = JSON.stringify(slice);
+    const { b64, compressed } = await compressUtf8ToBase64(jsonStr);
+    compressedFlag = compressed;
+
+    // Safety guard: if an exceptionally dense 500-item block exceeds DETAIL_CHUNK_MAX_CHARS, split in sub-slices
+    if (b64.length <= DETAIL_CHUNK_MAX_CHARS) {
+      ops.push({
+        ref: doc(db, 'panels', docId, 'snapshot_chunks', `${snapId}__c${chunkIdx}`),
+        data: {
+          i: chunkIdx,
+          sig: recordsSig,
+          compressed,
+          count: slice.length,
+          data: b64,
+        },
+      });
+      chunkIdx += 1;
+    } else {
+      const half = Math.max(50, Math.floor(slice.length / 2));
+      for (let sub = 0; sub < slice.length; sub += half) {
+        const subSlice = slice.slice(sub, sub + half);
+        const subEncoded = await compressUtf8ToBase64(JSON.stringify(subSlice));
+        compressedFlag = subEncoded.compressed;
+        ops.push({
+          ref: doc(db, 'panels', docId, 'snapshot_chunks', `${snapId}__c${chunkIdx}`),
+          data: {
+            i: chunkIdx,
+            sig: recordsSig,
+            compressed: subEncoded.compressed,
+            count: subSlice.length,
+            data: subEncoded.b64,
+          },
+        });
+        chunkIdx += 1;
+      }
+    }
+  }
+
+  if (chunkIdx <= 0 || chunkIdx > 24) {
+    return { meta: undefined, ops: [] };
+  }
+
+  const meta: GeneralStockCloudDetailMeta = {
+    docPrefix: snapId,
+    chunkCount: chunkIdx,
+    compressed: compressedFlag,
+    sig: recordsSig,
+  };
+  return { meta, ops, manifestEntry: meta };
+}
+
+async function loadCloudPickingRecordsChunks(
+  docId: string,
+  meta: GeneralStockCloudDetailMeta,
+  forceServer = false
+): Promise<CloudCompactRecord[] | null> {
+  if (!meta || !meta.docPrefix || !meta.chunkCount || meta.chunkCount <= 0) {
+    return null;
+  }
+  const cacheKey = `${meta.docPrefix}::${meta.sig}`;
+  if (!forceServer && pickingRecordsChunkSessionCache.has(cacheKey)) {
+    return pickingRecordsChunkSessionCache.get(cacheKey) || null;
+  }
+  if (isFirestoreQuotaExceeded()) return null;
+
+  const readChunk = async (idx: number, serverOnly: boolean) => {
+    const chunkRef = doc(db, 'panels', docId, 'snapshot_chunks', `${meta.docPrefix}__c${idx}`);
+    return readSingleDocQuietly(chunkRef, serverOnly);
+  };
+
+  let snaps = await Promise.all(
+    Array.from({ length: meta.chunkCount }, (_, idx) => readChunk(idx, forceServer))
+  );
+
+  const staleIndices: number[] = [];
+  for (let idx = 0; idx < snaps.length; idx++) {
+    const snap = snaps[idx];
+    if (!snap || !snap.exists()) {
+      staleIndices.push(idx);
+      continue;
+    }
+    const d = snap.data() as { data?: string; sig?: string };
+    if (!d || typeof d.data !== 'string' || d.data === '-' || (meta.sig && d.sig && d.sig !== meta.sig)) {
+      staleIndices.push(idx);
+    }
+  }
+  if (staleIndices.length > 0 && !forceServer && !isFirestoreQuotaExceeded()) {
+    const freshSnaps = await Promise.all(staleIndices.map((idx) => readChunk(idx, true)));
+    snaps = [...snaps];
+    staleIndices.forEach((chunkIdx, i) => {
+      if (freshSnaps[i]) {
+        snaps[chunkIdx] = freshSnaps[i];
+      }
+    });
+  }
+
+  const allRecords: CloudCompactRecord[] = [];
+  for (const snap of snaps) {
+    if (!snap || !snap.exists()) return null;
+    const d = snap.data() as { data?: string; sig?: string; compressed?: boolean };
+    if (!d || typeof d.data !== 'string' || d.data === '-') return null;
+    if (meta.sig && d.sig && d.sig !== meta.sig) return null;
+    try {
+      const jsonStr = await decompressBase64ToUtf8(
+        d.data,
+        d.compressed !== undefined ? Boolean(d.compressed) : Boolean(meta.compressed)
+      );
+      const parsed = JSON.parse(jsonStr);
+      if (Array.isArray(parsed)) {
+        allRecords.push(...(parsed as CloudCompactRecord[]));
+      }
+    } catch (err) {
+      console.warn('Falha ao descomprimir bloco de registros do Picking:', err);
+      return null;
+    }
+  }
+
+  pickingRecordsChunkSessionCache.set(cacheKey, allRecords);
+  return allRecords;
+}
+
 const EXPEDICAO_INLINE_MAX_CHARS = 120_000;
 const EXPEDICAO_DETAIL_MANIFEST_KEY = 'transitolog_exp_detail_manifest_v1';
 const expedicaoDetailSessionCache = new Map<
@@ -1732,14 +2172,27 @@ const expedicaoDetailSessionCache = new Map<
 >();
 let attemptedLegacyPickingRecovery = false;
 
-async function uploadExpedicaoDetailChunks(
+async function prepareExpedicaoDetailChunkOps(
   docId: string,
   snapId: string,
   detailSig: string,
   packedRows: string,
-  pltMetaPacked?: string
-): Promise<GeneralStockCloudDetailMeta | undefined> {
-  if (isFirestoreQuotaExceeded()) return undefined;
+  pltMetaPacked?: string,
+  existingMeta?: GeneralStockCloudDetailMeta
+): Promise<{
+  meta?: GeneralStockCloudDetailMeta;
+  ops: BatchWriteOp[];
+  manifestEntry?: GeneralStockCloudDetailMeta;
+}> {
+  if (isFirestoreQuotaExceeded()) return { meta: existingMeta, ops: [] };
+
+  if (existingMeta && existingMeta.sig === detailSig && existingMeta.chunkCount > 0) {
+    expedicaoDetailSessionCache.set(`${snapId}::${detailSig}`, {
+      packedRows,
+      ...(pltMetaPacked !== undefined ? { pltMetaPacked } : {}),
+    });
+    return { meta: existingMeta, ops: [] };
+  }
 
   const manifest =
     readLocalJson<Record<string, GeneralStockCloudDetailMeta>>(EXPEDICAO_DETAIL_MANIFEST_KEY) || {};
@@ -1749,7 +2202,7 @@ async function uploadExpedicaoDetailChunks(
       packedRows,
       ...(pltMetaPacked !== undefined ? { pltMetaPacked } : {}),
     });
-    return existing;
+    return { meta: existing, ops: [] };
   }
 
   const payloadJson = JSON.stringify({
@@ -1761,47 +2214,31 @@ async function uploadExpedicaoDetailChunks(
 
   const chunkCount = Math.ceil(b64.length / DETAIL_CHUNK_MAX_CHARS);
   if (chunkCount <= 0 || chunkCount > DETAIL_MAX_CHUNKS_PER_REPORT) {
-    return undefined;
+    return { meta: existingMeta, ops: [] };
   }
 
-  const chunks: string[] = [];
+  const ops: BatchWriteOp[] = [];
   for (let i = 0; i < chunkCount; i++) {
-    chunks.push(b64.slice(i * DETAIL_CHUNK_MAX_CHARS, (i + 1) * DETAIL_CHUNK_MAX_CHARS));
-  }
-
-  for (let i = 0; i < chunks.length; i += 3) {
-    const batch = chunks.slice(i, i + 3);
-    const results = await Promise.all(
-      batch.map((chunkData, offset) => {
-        const chunkIdx = i + offset;
-        const chunkRef = doc(db, 'panels', docId, 'expedicao_details', `${snapId}__c${chunkIdx}`);
-        return writeSingleDocWithStatus(chunkRef, {
-          i: chunkIdx,
-          total: chunks.length,
-          sig: detailSig,
-          compressed,
-          data: chunkData,
-        });
-      })
-    );
-    if (results.some((r) => !r.ok)) {
-      return undefined;
-    }
+    const chunkData = b64.slice(i * DETAIL_CHUNK_MAX_CHARS, (i + 1) * DETAIL_CHUNK_MAX_CHARS);
+    ops.push({
+      ref: doc(db, 'panels', docId, 'expedicao_details', `${snapId}__c${i}`),
+      data: {
+        i,
+        total: chunkCount,
+        sig: detailSig,
+        compressed,
+        data: chunkData,
+      },
+    });
   }
 
   const meta: GeneralStockCloudDetailMeta = {
     docPrefix: snapId,
-    chunkCount: chunks.length,
+    chunkCount,
     compressed,
     sig: detailSig,
   };
-  manifest[snapId] = meta;
-  writeLocalJson(EXPEDICAO_DETAIL_MANIFEST_KEY, manifest);
-  expedicaoDetailSessionCache.set(`${snapId}::${detailSig}`, {
-    packedRows,
-    ...(pltMetaPacked !== undefined ? { pltMetaPacked } : {}),
-  });
-  return meta;
+  return { meta, ops, manifestEntry: meta };
 }
 
 async function loadCloudExpedicaoDetail(
@@ -1940,7 +2377,7 @@ async function recoverLegacyPickingSnapshotsFromCloud(
 
   const readSubcollection = async (panelName: string) => {
     try {
-      const q = query(collection(db, 'panels', panelName, 'snapshots'), limit(100));
+      const q = query(collection(db, 'panels', panelName, 'snapshots'), limit(50));
       const snap = await getDocs(q);
       snap.forEach((docSnap) => {
         const raw = docSnap.data() as CloudSnapshotDoc;
@@ -1948,8 +2385,7 @@ async function recoverLegacyPickingSnapshotsFromCloud(
           !raw ||
           typeof raw !== 'object' ||
           !raw.fileName ||
-          !Array.isArray(raw.records) ||
-          raw.records.length === 0
+          resolveCloudSnapshotRecords(raw).length === 0
         ) {
           return;
         }
@@ -2030,7 +2466,46 @@ export async function hydrateSnapshotsBundleWithOverflow(
     }
   }
 
-  const baseResult = hydrateSnapshotsBundle(bundle, overflowSnapshots);
+  // Hydrate any chunked Picking records (<=500 items/doc in snapshot_chunks) on demand
+  const hydrateRecordsChunkMeta = async (items: CloudSnapshotDoc[]): Promise<CloudSnapshotDoc[]> => {
+    const needsChunks = items.some(
+      (s) =>
+        s.recordsChunkMeta &&
+        s.recordsChunkMeta.chunkCount > 0 &&
+        (!s.records || s.records.length === 0) &&
+        !s.recordsJ
+    );
+    if (!needsChunks) return items;
+    return Promise.all(
+      items.map(async (s) => {
+        if (
+          !s.recordsChunkMeta ||
+          s.recordsChunkMeta.chunkCount <= 0 ||
+          (s.records && s.records.length > 0) ||
+          s.recordsJ
+        ) {
+          return s;
+        }
+        const loadedRecords = await loadCloudPickingRecordsChunks(
+          docId,
+          s.recordsChunkMeta,
+          forceServer
+        );
+        if (!loadedRecords || loadedRecords.length === 0) return s;
+        return { ...s, records: loadedRecords };
+      })
+    );
+  };
+
+  const hydratedMainSnaps = await hydrateRecordsChunkMeta(bundle.snapshots);
+  const hydratedOverflowSnaps = overflowSnapshots
+    ? await hydrateRecordsChunkMeta(overflowSnapshots)
+    : undefined;
+
+  const baseResult = hydrateSnapshotsBundle(
+    { ...bundle, snapshots: hydratedMainSnaps },
+    hydratedOverflowSnaps
+  );
   return hydrateExpedicaoDetailsOnResult(docId, baseResult, forceServer);
 }
 
@@ -2118,6 +2593,18 @@ export async function publishSnapshotsToCloud(
   const publishedHashesMap = new Map<string, string>();
   const orderedDateLabels: string[] = [];
   const compactItems: CloudSnapshotDoc[] = [];
+  const detailOps: BatchWriteOp[] = [];
+  const pendingPickingManifestUpdates: Array<{
+    snapId: string;
+    meta: GeneralStockCloudDetailMeta;
+    records: CloudCompactRecord[];
+  }> = [];
+  const pendingExpManifestUpdates: Array<{
+    snapId: string;
+    meta: GeneralStockCloudDetailMeta;
+    packedRows: string;
+    pltMetaPacked?: string;
+  }> = [];
 
   for (let i = 0; i < orderedSnapshots.length; i++) {
     const snap = orderedSnapshots[i]!;
@@ -2135,27 +2622,108 @@ export async function publishSnapshotsToCloud(
     const isLatest = i === orderedSnapshots.length - 1;
     const compactDoc = compactSnapshotForCloud(snap, safePanelId, safeOwnerUid, isLatest);
 
-    // Offload large Expedição detail strings to gzip-compressed chunks so ZERO rows are ever trimmed or lost
     if (tab === 'expedicao' && compactDoc.expedicaoData) {
-      const rawPacked = compactDoc.expedicaoData.packedRows || '';
-      const rawMeta = compactDoc.expedicaoData.pltMetaPacked;
-      const totalChars = rawPacked.length + (rawMeta?.length || 0);
-      if (totalChars > EXPEDICAO_INLINE_MAX_CHARS) {
-        const detailSig = `exp_v1::${compactDoc.id}::${compactDoc.extractedDate}::${compactDoc.extractedAtIso}::r${rawPacked.length}::m${rawMeta?.length || 0}`;
-        const uploadedMeta = await uploadExpedicaoDetailChunks(
-          docId,
-          compactDoc.id,
-          detailSig,
-          rawPacked,
-          rawMeta
-        );
-        if (uploadedMeta) {
-          compactDoc.expedicaoData = {
-            ...compactDoc.expedicaoData,
-            packedRows: '',
-            pltMetaPacked: undefined,
-            detailMeta: uploadedMeta,
-          };
+      if (!isLatest) {
+        // Historical dates: save ONLY consolidated KPIs/summaries in Firestore (no old row-level details)
+        compactDoc.expedicaoData = {
+          ...compactDoc.expedicaoData,
+          packedRows: '',
+          pltMetaPacked: undefined,
+          detailMeta: undefined,
+        };
+      } else {
+        const rawPacked = compactDoc.expedicaoData.packedRows || '';
+        const rawMeta = compactDoc.expedicaoData.pltMetaPacked;
+        const totalChars = rawPacked.length + (rawMeta?.length || 0);
+        if (totalChars > EXPEDICAO_INLINE_MAX_CHARS) {
+          const detailSig = `exp_v2::${compactDoc.id}::${compactDoc.extractedDate}::${compactDoc.extractedAtIso}::r${rawPacked.length}::m${rawMeta?.length || 0}`;
+          const prepared = await prepareExpedicaoDetailChunkOps(
+            docId,
+            compactDoc.id,
+            detailSig,
+            rawPacked,
+            rawMeta,
+            snap.expedicaoData?.detailMeta
+          );
+          if (prepared.meta) {
+            compactDoc.expedicaoData = {
+              ...compactDoc.expedicaoData,
+              packedRows: '',
+              pltMetaPacked: undefined,
+              detailMeta: prepared.meta,
+            };
+            if (prepared.ops.length > 0) {
+              detailOps.push(...prepared.ops);
+            }
+            if (prepared.manifestEntry) {
+              pendingExpManifestUpdates.push({
+                snapId: compactDoc.id,
+                meta: prepared.manifestEntry,
+                packedRows: rawPacked,
+                pltMetaPacked: rawMeta,
+              });
+            }
+          }
+        }
+      }
+    } else if (tab === 'recebimento') {
+      // Pack Recebimento into compact KPI TSV (zero nested map-array index write amplification)
+      const kpiTsv = packRecordsKpiTsv(compactDoc.records);
+      compactDoc.records = [];
+      compactDoc.recordsP = kpiTsv;
+      compactDoc.recordsJ = undefined;
+      compactDoc.recordsChunkMeta = undefined;
+    } else {
+      // PICKING:
+      // - Historical dates (!isLatest): store ONLY consolidated KPIs in compact TSV (recordsP, records: [])
+      // - Latest date (isLatest): pack full PLT/ILPN/user detail into recordsJ (<=500 items & <=180KB)
+      //   OR chunked <=500 items/doc in snapshot_chunks via writeBatch (zero nested map-array index entries!)
+      const rawRecords = compactDoc.records;
+      const kpiTsv = packRecordsKpiTsv(rawRecords);
+      if (!isLatest) {
+        compactDoc.records = [];
+        compactDoc.recordsP = kpiTsv;
+        compactDoc.recordsJ = undefined;
+        compactDoc.recordsChunkMeta = undefined;
+      } else {
+        const jsonStr = rawRecords.length > 0 ? JSON.stringify(rawRecords) : '';
+        if (
+          rawRecords.length <= MAX_ITEMS_PER_CHUNK_DOC &&
+          getUtf8ByteLength(jsonStr) <= PICKING_RECORDS_INLINE_MAX_BYTES
+        ) {
+          compactDoc.records = [];
+          compactDoc.recordsJ = jsonStr || undefined;
+          compactDoc.recordsP = jsonStr ? undefined : kpiTsv;
+          compactDoc.recordsChunkMeta = undefined;
+        } else {
+          const recordsSig = `pic_v1::${compactDoc.id}::${compactDoc.extractedDate}::${compactDoc.extractedAtIso}::n${rawRecords.length}::b${jsonStr.length}`;
+          const prepared = await preparePickingRecordsChunkOps(
+            docId,
+            compactDoc.id,
+            recordsSig,
+            rawRecords
+          );
+          if (prepared.meta) {
+            compactDoc.records = [];
+            compactDoc.recordsP = kpiTsv;
+            compactDoc.recordsJ = undefined;
+            compactDoc.recordsChunkMeta = prepared.meta;
+            if (prepared.ops.length > 0) {
+              detailOps.push(...prepared.ops);
+            }
+            if (prepared.manifestEntry) {
+              pendingPickingManifestUpdates.push({
+                snapId: compactDoc.id,
+                meta: prepared.manifestEntry,
+                records: rawRecords,
+              });
+            }
+          } else {
+            compactDoc.records = [];
+            compactDoc.recordsP = kpiTsv;
+            compactDoc.recordsJ = undefined;
+            compactDoc.recordsChunkMeta = undefined;
+          }
         }
       }
     }
@@ -2165,8 +2733,22 @@ export async function publishSnapshotsToCloud(
 
   const activeIds = new Set(compactItems.map((c) => sanitizeFirestoreId(c.id)));
   const cleanDeletedIds = Array.isArray(deletedIds)
-    ? Array.from(new Set(deletedIds.map((d) => sanitizeFirestoreId(d)).filter((d) => d && !activeIds.has(d)))).slice(-100)
+    ? Array.from(
+        new Set(deletedIds.map((d) => sanitizeFirestoreId(d)).filter((d) => d && !activeIds.has(d)))
+      ).slice(-100)
     : [];
+
+  const publishPayloadSig = [
+    SNAPSHOT_BUNDLE_FORMAT_VERSION,
+    effectiveBaselineId,
+    effectiveLatestId,
+    Array.from(publishedHashesMap.values()).join('|'),
+    cleanDeletedIds.join(','),
+  ].join('::');
+
+  if (lastPublishedTabPayloadSig.get(docId) === publishPayloadSig && detailOps.length === 0) {
+    return { publishedDatesMap, publishedHashesMap, orderedDateLabels };
+  }
 
   const rawBundle: CloudTabSnapshotsBundleDoc = {
     id: docId,
@@ -2183,48 +2765,39 @@ export async function publishSnapshotsToCloud(
 
   let { mainBundle, overflowChunks } = splitSnapshotsBundleWithOverflow(rawBundle, MAX_DOC_BYTES);
 
-  const writeOverflowChunks = async (chunks: CloudSnapshotDoc[][]) => {
-    for (let i = 0; i < chunks.length; i += 3) {
-      const batch = chunks.slice(i, i + 3);
-      const results = await Promise.all(
-        batch.map((chunkSnapshots, offset) => {
-          const chunkIdx = i + offset;
-          const chunkRef = doc(db, 'panels', docId, 'snapshot_overflow', `c${chunkIdx}`);
-          return writeSingleDocWithStatus(chunkRef, {
+  const buildTabCommitOps = (
+    targetMain: CloudTabSnapshotsBundleDoc,
+    targetOverflow: CloudSnapshotDoc[][]
+  ): BatchWriteOp[] => {
+    const ops: BatchWriteOp[] = [...detailOps];
+    const nextOverflowSig = targetMain.overflowSig || '';
+    const prevOverflowSig = getLastWrittenOverflowSig(docId);
+    if (targetOverflow.length > 0 && (!nextOverflowSig || nextOverflowSig !== prevOverflowSig)) {
+      targetOverflow.forEach((chunkSnapshots, chunkIdx) => {
+        ops.push({
+          ref: doc(db, 'panels', docId, 'snapshot_overflow', `c${chunkIdx}`),
+          data: {
             i: chunkIdx,
-            total: chunks.length,
+            total: targetOverflow.length,
             snapshots: chunkSnapshots,
-          });
-        })
-      );
-      const failed = results.find((r) => !r.ok);
-      if (failed) {
-        throw (
-          failed.error ||
-          new Error(
-            failed.quotaExceeded
-              ? 'resource-exhausted'
-              : `Falha ao publicar blocos extras da aba ${docId}.`
-          )
-        );
-      }
+          },
+        });
+      });
     }
+    ops.push({
+      ref: doc(db, 'panels', docId),
+      data: targetMain as unknown as Record<string, unknown>,
+    });
+    ops.push(buildSyncMetadataOp(tab, publishPayloadSig));
+    return ops;
   };
 
-  if (overflowChunks.length > 0) {
-    await writeOverflowChunks(overflowChunks);
-  }
-
-  const ref = doc(db, 'panels', docId);
-  let writeRes = await writeSingleDocWithStatus(ref, mainBundle as unknown as Record<string, unknown>);
+  let writeRes = await commitBatchWrites(buildTabCommitOps(mainBundle, overflowChunks));
   if (!writeRes.ok && writeRes.isSizeOrInvalidArg) {
     const fallback = splitSnapshotsBundleWithOverflow(rawBundle, FALLBACK_MAX_DOC_BYTES);
     mainBundle = fallback.mainBundle;
     overflowChunks = fallback.overflowChunks;
-    if (overflowChunks.length > 0) {
-      await writeOverflowChunks(overflowChunks);
-    }
-    writeRes = await writeSingleDocWithStatus(ref, mainBundle as unknown as Record<string, unknown>);
+    writeRes = await commitBatchWrites(buildTabCommitOps(mainBundle, overflowChunks));
   }
   if (!writeRes.ok) {
     throw (
@@ -2237,6 +2810,31 @@ export async function publishSnapshotsToCloud(
     );
   }
 
+  if (pendingPickingManifestUpdates.length > 0) {
+    const manifest =
+      readLocalJson<Record<string, GeneralStockCloudDetailMeta>>(PICKING_RECORDS_MANIFEST_KEY) || {};
+    for (const u of pendingPickingManifestUpdates) {
+      manifest[u.snapId] = u.meta;
+      pickingRecordsChunkSessionCache.set(`${u.snapId}::${u.meta.sig}`, u.records);
+    }
+    writeLocalJson(PICKING_RECORDS_MANIFEST_KEY, manifest);
+  }
+  if (pendingExpManifestUpdates.length > 0) {
+    const manifest =
+      readLocalJson<Record<string, GeneralStockCloudDetailMeta>>(EXPEDICAO_DETAIL_MANIFEST_KEY) || {};
+    for (const u of pendingExpManifestUpdates) {
+      manifest[u.snapId] = u.meta;
+      expedicaoDetailSessionCache.set(`${u.snapId}::${u.meta.sig}`, {
+        packedRows: u.packedRows,
+        ...(u.pltMetaPacked !== undefined ? { pltMetaPacked: u.pltMetaPacked } : {}),
+      });
+    }
+    writeLocalJson(EXPEDICAO_DETAIL_MANIFEST_KEY, manifest);
+  }
+
+  setLastWrittenOverflowSig(docId, mainBundle.overflowSig || '');
+  lastPublishedTabPayloadSig.set(docId, publishPayloadSig);
+
   const allOverflow = overflowChunks.flat();
   if (overflowChunks.length > 0 && mainBundle.overflowSig) {
     snapshotOverflowSessionCache.set(
@@ -2245,11 +2843,7 @@ export async function publishSnapshotsToCloud(
     );
   }
   writeLocalJson(cacheKey, mainBundle);
-  const hydratedAfterPublish = await hydrateExpedicaoDetailsOnResult(
-    docId,
-    hydrateSnapshotsBundle(mainBundle, allOverflow),
-    false
-  );
+  const hydratedAfterPublish = await hydrateSnapshotsBundleWithOverflow(docId, mainBundle, false);
   sessionReadCache.set(docId, hydratedAfterPublish);
 
   return { publishedDatesMap, publishedHashesMap, orderedDateLabels };
@@ -2261,6 +2855,9 @@ export async function clearCloudPanelSnapshots(panelId: string): Promise<void> {
   const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
   removeLocalJson(cacheKey);
+  lastWrittenOverflowSigCache.delete(docId);
+  lastPublishedTabPayloadSig.delete(docId);
+  const clearedAtIso = new Date().toISOString();
   const emptyBundle: CloudTabSnapshotsBundleDoc = {
     id: docId,
     panelId: safePanelId,
@@ -2273,12 +2870,17 @@ export async function clearCloudPanelSnapshots(panelId: string): Promise<void> {
     snapshots: [],
     overflowChunkCount: 0,
     overflowSig: '',
-    clearedAtIso: new Date().toISOString(),
+    clearedAtIso,
   };
   sessionReadCache.set(docId, hydrateSnapshotsBundle(emptyBundle));
 
   const ref = doc(db, 'panels', docId);
-  await writeSingleDocQuietly(ref, emptyBundle as unknown as Record<string, unknown>);
+  await writeSingleDocQuietly(
+    ref,
+    emptyBundle as unknown as Record<string, unknown>,
+    tab,
+    `clear_${clearedAtIso}`
+  );
 }
 
 // ============================================================================
@@ -2314,19 +2916,122 @@ export function computeSorterSnapshotHash(s: SorterSavedSnapshot): string {
   ].join(':');
 }
 
+function consolidateSorterBucketsForHistory(
+  buckets: SorterCloudBucket[]
+): SorterCloudBucket[] {
+  const map = new Map<string, SorterCloudBucket>();
+  for (const b of buckets) {
+    const k = `${b.s}__${b.d}`;
+    const ex = map.get(k);
+    if (ex) {
+      ex.f += Number.isFinite(b.f) ? b.f : 0;
+      ex.g += Number.isFinite(b.g) ? b.g : 0;
+      ex.n += Number.isFinite(b.n) ? b.n : 0;
+      if (b.h) ex.h = true;
+      if (b.c) ex.c = true;
+      if (b.v !== undefined && Number.isFinite(b.v)) {
+        ex.v = (ex.v || 0) + b.v;
+      }
+    } else {
+      map.set(k, {
+        s: b.s,
+        d: b.d,
+        l: b.l,
+        t: Number.isFinite(b.t) ? b.t : 0,
+        h: Boolean(b.h),
+        c: Boolean(b.c),
+        f: Number.isFinite(b.f) ? b.f : 0,
+        g: Number.isFinite(b.g) ? b.g : 0,
+        n: Number.isFinite(b.n) ? b.n : 0,
+        ...(b.v !== undefined && Number.isFinite(b.v) ? { v: b.v } : {}),
+      });
+    }
+  }
+  return Array.from(map.values());
+}
+
+function packSorterBucketsTsv(buckets: SorterCloudBucket[]): string {
+  const lines: string[] = [];
+  for (const b of buckets) {
+    const s = sanitizePackedToken(b.s || '', 64);
+    const d = sanitizePackedToken(b.d || 'SEM_DATA', 32) || 'SEM_DATA';
+    const l = sanitizePackedToken(b.l || d, 32) || d;
+    const t = Number.isFinite(b.t) ? String(b.t) : '0';
+    const h = b.h ? '1' : '0';
+    const c = b.c ? '1' : '0';
+    const f = Math.round((Number.isFinite(b.f) ? b.f : 0) * 10000) / 10000;
+    const g = Math.round((Number.isFinite(b.g) ? b.g : 0) * 10000) / 10000;
+    const n = Math.round(Number.isFinite(b.n) ? b.n : 0);
+    const st = b.st ? sanitizePackedToken(b.st, 48) : '';
+    const es = b.es ? sanitizePackedToken(b.es, 48) : '';
+    const u =
+      b.u !== undefined && Number.isFinite(b.u)
+        ? String(Math.round(b.u * 10000) / 10000)
+        : '';
+    const v =
+      b.v !== undefined && Number.isFinite(b.v)
+        ? String(Math.round(b.v * 10000) / 10000)
+        : '';
+    lines.push(`${s}\t${d}\t${l}\t${t}\t${h}\t${c}\t${f}\t${g}\t${n}\t${st}\t${es}\t${u}\t${v}`);
+  }
+  return lines.join('\n');
+}
+
+function unpackSorterBucketsTsv(
+  packed?: string,
+  legacy?: SorterCloudBucket[]
+): SorterCloudBucket[] {
+  if (typeof packed === 'string' && packed.trim() !== '' && packed.trim() !== '-') {
+    const out: SorterCloudBucket[] = [];
+    for (const line of packed.split('\n')) {
+      if (!line) continue;
+      const parts = line.split('\t');
+      if (parts.length < 9) continue;
+      const s = (parts[0] || '').trim();
+      const d = (parts[1] || 'SEM_DATA').trim();
+      const l = (parts[2] || d).trim();
+      const tRaw = (parts[3] || '').trim();
+      const t = tRaw !== '' && Number.isFinite(Number(tRaw)) ? Number(tRaw) : 0;
+      const h = parts[4] === '1';
+      const c = parts[5] === '1';
+      const f = Number(parts[6]) || 0;
+      const g = Number(parts[7]) || 0;
+      const n = Number(parts[8]) || 0;
+      const st = (parts[9] || '').trim();
+      const es = (parts[10] || '').trim();
+      const uRaw = (parts[11] || '').trim();
+      const vRaw = (parts[12] || '').trim();
+      const bucket: SorterCloudBucket = { s, d, l, t, h, c, f, g, n };
+      if (st) bucket.st = st;
+      if (es) bucket.es = es;
+      if (uRaw !== '' && Number.isFinite(Number(uRaw))) {
+        bucket.u = Number(uRaw);
+      }
+      if (vRaw !== '' && Number.isFinite(Number(vRaw))) {
+        bucket.v = Number(vRaw);
+      }
+      out.push(bucket);
+    }
+    return out;
+  }
+  return Array.isArray(legacy) ? legacy : [];
+}
+
 export function compactSorterSnapshotForCloud(
   snapshot: SorterSavedSnapshot,
   panelId: string,
-  ownerUid: string
+  ownerUid: string,
+  isLatest: boolean = true
 ): CloudSorterSnapshotDoc {
   const sheet =
     snapshot.workbook.sheets[snapshot.selectedSheetIndex] ||
     snapshot.workbook.sheets[0];
 
   const { buckets, headers, maxFileTimestampMs } = buildSorterCloudPayloadData(snapshot);
+  const finalBuckets = isLatest ? buckets : consolidateSorterBucketsForHistory(buckets);
   const rawFileSize = Number(snapshot.workbook.fileSize);
 
-  // Salva apenas o resumo agrupado por data/sorter (nunca sampleRows / linhas brutas)
+  // Salva apenas o resumo compactado em TSV (zero arrays de mapas no Firestore / zero linhas brutas)
   return {
     id: sanitizeFirestoreId(snapshot.id),
     panelId: sanitizeFirestoreId(panelId).slice(0, 64),
@@ -2353,13 +3058,14 @@ export function compactSorterSnapshotForCloud(
       maxFileTimestampMs && Number.isFinite(maxFileTimestampMs)
         ? new Date(maxFileTimestampMs).toISOString().slice(0, 35)
         : '',
-    buckets,
+    bucketsP: packSorterBucketsTsv(finalBuckets),
   };
 }
 
 export function rehydrateCloudSorterSnapshot(
   data: CloudSorterSnapshotDoc
 ): SorterSavedSnapshot {
+  const resolvedBuckets = unpackSorterBucketsTsv(data.bucketsP, data.buckets);
   const maxFileTimestampMs = data.maxFileDateIso ? Date.parse(data.maxFileDateIso) : null;
 
   const criteria: SorterCriteriaConfig = {
@@ -2381,7 +3087,7 @@ export function rehydrateCloudSorterSnapshot(
 
   const sheet: ParsedSheetData = {
     name: data.sheetName || 'Planilha1',
-    rowCount: (data.buckets || []).length,
+    rowCount: resolvedBuckets.length,
     colCount: 19,
     rows: [],
     hasDetectedHeader: Boolean(data.hasDetectedHeader),
@@ -2405,7 +3111,7 @@ export function rehydrateCloudSorterSnapshot(
     criteria,
     maxFileTimestampMs:
       maxFileTimestampMs && Number.isFinite(maxFileTimestampMs) ? maxFileTimestampMs : null,
-    cloudBuckets: data.buckets || [],
+    cloudBuckets: resolvedBuckets,
     cloudSampleRows: [],
     cloudHeaders: {
       f: data.colFHeader || `Coluna ${criteria.colFLetter}`,
@@ -2441,23 +3147,28 @@ export function hydrateSorterBundle(
   };
 }
 
-const SORTER_OVERFLOW_CHUNK_MAX_BYTES = 620_000;
+const SORTER_OVERFLOW_CHUNK_MAX_BYTES = 560_000;
 const sorterOverflowSessionCache = new Map<string, CloudSorterSnapshotDoc[]>();
 
 function compactSorterSnapshotBuckets(snap: CloudSorterSnapshotDoc): CloudSorterSnapshotDoc {
+  const source = unpackSorterBucketsTsv(snap.bucketsP, snap.buckets);
   const map = new Map<string, SorterCloudBucket>();
-  for (const b of snap.buckets) {
+  for (const b of source) {
     const k = `${b.s}__${b.d}__${b.st || ''}`;
     const ex = map.get(k);
     if (ex) {
       ex.f += b.f;
       ex.g += b.g;
       ex.n += b.n;
+      if (b.v !== undefined && Number.isFinite(b.v)) {
+        ex.v = (ex.v || 0) + b.v;
+      }
     } else {
       map.set(k, { ...b });
     }
   }
-  return { ...snap, buckets: Array.from(map.values()) };
+  const { buckets: _legacy, ...rest } = snap;
+  return { ...rest, bucketsP: packSorterBucketsTsv(Array.from(map.values())) };
 }
 
 function splitSorterBundleWithOverflow(
@@ -2513,7 +3224,8 @@ function splitSorterBundleWithOverflow(
     const candidateChunk = [...currentChunk, snap];
     if (
       currentChunk.length > 0 &&
-      !fitsWithinByteLimit({ snapshots: candidateChunk }, SORTER_OVERFLOW_CHUNK_MAX_BYTES)
+      (candidateChunk.length > MAX_ITEMS_PER_CHUNK_DOC ||
+        !fitsWithinByteLimit({ snapshots: candidateChunk }, SORTER_OVERFLOW_CHUNK_MAX_BYTES))
     ) {
       overflowChunks.push(currentChunk);
       currentChunk = [snap];
@@ -2526,7 +3238,10 @@ function splitSorterBundleWithOverflow(
   }
 
   const overflowSig = olderSnapshots
-    .map((s) => `${s.id}:${s.extractedDate}:${s.extractedAtIso}:${s.buckets.length}`)
+    .map(
+      (s) =>
+        `${s.id}:${s.extractedDate}:${s.extractedAtIso}:${s.bucketsP?.length ?? s.buckets?.length ?? 0}`
+    )
     .join('|')
     .slice(0, 300);
 
@@ -2641,16 +3356,30 @@ export async function publishSorterSnapshotsToCloud(
   const publishedHashes = new Map<string, string>();
   const compactItems: CloudSorterSnapshotDoc[] = [];
 
-  for (const snap of ordered) {
+  for (let i = 0; i < ordered.length; i++) {
+    const snap = ordered[i]!;
     const snapId = sanitizeFirestoreId(snap.id);
+    const isLatest = i === ordered.length - 1;
     publishedHashes.set(snapId, computeSorterSnapshotHash(snap));
-    compactItems.push(compactSorterSnapshotForCloud(snap, safePanelId, safeOwnerUid));
+    compactItems.push(compactSorterSnapshotForCloud(snap, safePanelId, safeOwnerUid, isLatest));
   }
 
   const activeIds = new Set(compactItems.map((c) => sanitizeFirestoreId(c.id)));
   const cleanDeletedIds = Array.isArray(deletedIds)
-    ? Array.from(new Set(deletedIds.map((d) => sanitizeFirestoreId(d)).filter((d) => d && !activeIds.has(d)))).slice(-100)
+    ? Array.from(
+        new Set(deletedIds.map((d) => sanitizeFirestoreId(d)).filter((d) => d && !activeIds.has(d)))
+      ).slice(-100)
     : [];
+
+  const publishPayloadSig = [
+    SORTER_BUNDLE_FORMAT_VERSION,
+    Array.from(publishedHashes.values()).join('|'),
+    cleanDeletedIds.join(','),
+  ].join('::');
+
+  if (lastPublishedTabPayloadSig.get(docId) === publishPayloadSig) {
+    return publishedHashes;
+  }
 
   const rawBundle: CloudTabSorterBundleDoc = {
     id: docId,
@@ -2665,48 +3394,39 @@ export async function publishSorterSnapshotsToCloud(
 
   let { mainBundle, overflowChunks } = splitSorterBundleWithOverflow(rawBundle, MAX_DOC_BYTES);
 
-  const writeOverflowChunks = async (chunks: CloudSorterSnapshotDoc[][]) => {
-    for (let i = 0; i < chunks.length; i += 3) {
-      const batch = chunks.slice(i, i + 3);
-      const results = await Promise.all(
-        batch.map((chunkSnapshots, offset) => {
-          const chunkIdx = i + offset;
-          const chunkRef = doc(db, 'panels', docId, 'sorter_overflow', `c${chunkIdx}`);
-          return writeSingleDocWithStatus(chunkRef, {
+  const buildSorterCommitOps = (
+    targetMain: CloudTabSorterBundleDoc,
+    targetOverflow: CloudSorterSnapshotDoc[][]
+  ): BatchWriteOp[] => {
+    const ops: BatchWriteOp[] = [];
+    const nextOverflowSig = targetMain.overflowSig || '';
+    const prevOverflowSig = getLastWrittenOverflowSig(docId);
+    if (targetOverflow.length > 0 && (!nextOverflowSig || nextOverflowSig !== prevOverflowSig)) {
+      targetOverflow.forEach((chunkSnapshots, chunkIdx) => {
+        ops.push({
+          ref: doc(db, 'panels', docId, 'sorter_overflow', `c${chunkIdx}`),
+          data: {
             i: chunkIdx,
-            total: chunks.length,
+            total: targetOverflow.length,
             snapshots: chunkSnapshots,
-          });
-        })
-      );
-      const failed = results.find((r) => !r.ok);
-      if (failed) {
-        throw (
-          failed.error ||
-          new Error(
-            failed.quotaExceeded
-              ? 'resource-exhausted'
-              : 'Falha ao publicar blocos extras do painel Sorter.'
-          )
-        );
-      }
+          },
+        });
+      });
     }
+    ops.push({
+      ref: doc(db, 'panels', docId),
+      data: targetMain as unknown as Record<string, unknown>,
+    });
+    ops.push(buildSyncMetadataOp('sorter', publishPayloadSig));
+    return ops;
   };
 
-  if (overflowChunks.length > 0) {
-    await writeOverflowChunks(overflowChunks);
-  }
-
-  const ref = doc(db, 'panels', docId);
-  let writeRes = await writeSingleDocWithStatus(ref, mainBundle as unknown as Record<string, unknown>);
+  let writeRes = await commitBatchWrites(buildSorterCommitOps(mainBundle, overflowChunks));
   if (!writeRes.ok && writeRes.isSizeOrInvalidArg) {
     const fallback = splitSorterBundleWithOverflow(rawBundle, FALLBACK_MAX_DOC_BYTES);
     mainBundle = fallback.mainBundle;
     overflowChunks = fallback.overflowChunks;
-    if (overflowChunks.length > 0) {
-      await writeOverflowChunks(overflowChunks);
-    }
-    writeRes = await writeSingleDocWithStatus(ref, mainBundle as unknown as Record<string, unknown>);
+    writeRes = await commitBatchWrites(buildSorterCommitOps(mainBundle, overflowChunks));
   }
   if (!writeRes.ok) {
     throw (
@@ -2718,6 +3438,9 @@ export async function publishSorterSnapshotsToCloud(
       )
     );
   }
+
+  setLastWrittenOverflowSig(docId, mainBundle.overflowSig || '');
+  lastPublishedTabPayloadSig.set(docId, publishPayloadSig);
 
   const allOverflow = overflowChunks.flat();
   if (overflowChunks.length > 0 && mainBundle.overflowSig) {
@@ -2738,6 +3461,9 @@ export async function clearCloudSorterSnapshots(panelId: string): Promise<void> 
   const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
   removeLocalJson(cacheKey);
+  lastWrittenOverflowSigCache.delete(docId);
+  lastPublishedTabPayloadSig.delete(docId);
+  const clearedAtIso = new Date().toISOString();
   const emptyBundle: CloudTabSorterBundleDoc = {
     id: docId,
     panelId: safePanelId,
@@ -2748,12 +3474,17 @@ export async function clearCloudSorterSnapshots(panelId: string): Promise<void> 
     snapshots: [],
     overflowChunkCount: 0,
     overflowSig: '',
-    clearedAtIso: new Date().toISOString(),
+    clearedAtIso,
   };
   sessionReadCache.set(docId, hydrateSorterBundle(emptyBundle));
 
   const ref = doc(db, 'panels', docId);
-  await writeSingleDocQuietly(ref, emptyBundle as unknown as Record<string, unknown>);
+  await writeSingleDocQuietly(
+    ref,
+    emptyBundle as unknown as Record<string, unknown>,
+    'sorter',
+    `clear_${clearedAtIso}`
+  );
 }
 
 // ============================================================================
@@ -2777,26 +3508,38 @@ function compactDeParaForSingleDoc(
   mapping: GeneralStockMappingConfig,
   ownerUid: string
 ): CloudDeParaDoc {
-  const byCategory: Record<string, string[]> = {};
+  // Pack each category's variations as a single newline-delimited string instead of string[]
+  // so Firestore never creates 40,000+ array-contains index write entries per upload.
+  const bucketsByCat = new Map<string, string[]>();
   const seenPerCat = new Map<string, Set<string>>();
   let approxBytes = 512;
 
   for (const r of mapping.rules) {
-    const variation = nonEmptyTrimmed(r.variation, r.normalizedKey || 'POS', 100);
+    const variation = nonEmptyTrimmed(r.variation, r.normalizedKey || 'POS', 100).replace(
+      /[\r\n]+/g,
+      ' '
+    );
     const category = nonEmptyTrimmed(r.category, 'Posição de estoque', 40);
     let seen = seenPerCat.get(category);
     if (!seen) {
       seen = new Set<string>();
       seenPerCat.set(category, seen);
-      byCategory[category] = [];
+      bucketsByCat.set(category, []);
       approxBytes += category.length + 12;
     }
     if (seen.has(variation)) continue;
-    const nextBytes = approxBytes + variation.length + 4;
+    const nextBytes = approxBytes + variation.length + 2;
     if (nextBytes > MAX_DOC_BYTES) break;
     seen.add(variation);
-    byCategory[category]!.push(variation);
+    bucketsByCat.get(category)!.push(variation);
     approxBytes = nextBytes;
+  }
+
+  const byCategoryP: Record<string, string> = {};
+  for (const [cat, list] of bucketsByCat.entries()) {
+    if (list.length > 0) {
+      byCategoryP[cat] = list.join('\n');
+    }
   }
 
   return {
@@ -2810,7 +3553,7 @@ function compactDeParaForSingleDoc(
       Number.isFinite(mapping.ignoredRowsCount) && mapping.ignoredRowsCount >= 0
         ? mapping.ignoredRowsCount
         : 0,
-    byCategory,
+    byCategoryP,
   };
 }
 
@@ -2818,28 +3561,41 @@ export function rehydrateDeParaDoc(data: CloudDeParaDoc | null): GeneralStockMap
   if (!data) return null;
   const rules: GeneralStockMappingRule[] = [];
 
-  if (data.byCategory && typeof data.byCategory === 'object') {
+  const pushCategoryVariation = (rawCat: string, cat: ReturnType<typeof normalizeCategoryName>, variation: string) => {
+    if (!cat || typeof variation !== 'string' || !variation.trim()) return;
+    const norm = normalizePlainText(variation);
+    const compact = normalizeCompactKey(variation);
+    const isImported =
+      norm === 'IMPORTED' ||
+      compact === 'IMPORTED' ||
+      norm === 'IMPORTADO' ||
+      compact === 'IMPORTADO' ||
+      /^IMPORTED(?:[\s\-_].*)?$/.test(norm);
+    const finalCat = isImported ? ('Importado' as const) : cat;
+    rules.push({
+      variation,
+      normalizedKey: norm,
+      compactKey: compact,
+      category: finalCat,
+      rawCategory: isImported ? 'Importado' : rawCat || cat,
+    });
+  };
+
+  if (data.byCategoryP && typeof data.byCategoryP === 'object') {
+    for (const [rawCat, packedList] of Object.entries(data.byCategoryP)) {
+      const cat = normalizeCategoryName(rawCat);
+      if (!cat || typeof packedList !== 'string' || !packedList.trim()) continue;
+      for (const variation of packedList.split('\n')) {
+        if (!variation) continue;
+        pushCategoryVariation(rawCat, cat, variation);
+      }
+    }
+  } else if (data.byCategory && typeof data.byCategory === 'object') {
     for (const [rawCat, variations] of Object.entries(data.byCategory)) {
       const cat = normalizeCategoryName(rawCat);
       if (!cat || !Array.isArray(variations)) continue;
       for (const variation of variations) {
-        if (typeof variation !== 'string' || !variation.trim()) continue;
-        const norm = normalizePlainText(variation);
-        const compact = normalizeCompactKey(variation);
-        const isImported =
-          norm === 'IMPORTED' ||
-          compact === 'IMPORTED' ||
-          norm === 'IMPORTADO' ||
-          compact === 'IMPORTADO' ||
-          /^IMPORTED(?:[\s\-_].*)?$/.test(norm);
-        const finalCat = isImported ? ('Importado' as const) : cat;
-        rules.push({
-          variation,
-          normalizedKey: norm,
-          compactKey: compact,
-          category: finalCat,
-          rawCategory: isImported ? 'Importado' : rawCat || cat,
-        });
+        pushCategoryVariation(rawCat, cat, variation);
       }
     }
   } else if (Array.isArray(data.packedRules)) {
@@ -2916,12 +3672,26 @@ export async function saveCloudDeParaMapping(
   mapping: GeneralStockMappingConfig,
   ownerUid: string
 ): Promise<boolean> {
+  const mappingHash = computeGeneralStockMappingHash(mapping);
   const payload = compactDeParaForSingleDoc(mapping, ownerUid);
   writeLocalJson(DEPARA_LOCAL_CACHE_KEY, payload);
   sessionReadCache.set(DEPARA_DOC_ID, rehydrateDeParaDoc(payload));
 
+  if (lastPublishedTabPayloadSig.get(DEPARA_DOC_ID) === mappingHash) {
+    return true;
+  }
+
   const ref = doc(db, 'panels', DEPARA_DOC_ID);
-  return writeSingleDocQuietly(ref, payload as unknown as Record<string, unknown>);
+  const ok = await writeSingleDocQuietly(
+    ref,
+    payload as unknown as Record<string, unknown>,
+    'depara_mapa',
+    mappingHash
+  );
+  if (ok) {
+    lastPublishedTabPayloadSig.set(DEPARA_DOC_ID, mappingHash);
+  }
+  return ok;
 }
 
 // ============================================================================
@@ -3046,29 +3816,50 @@ export async function saveCloudExpedicaoDestinoMapping(
   ownerUid: string
 ): Promise<boolean> {
   const payload = compactExpedicaoDestinoDeParaForSingleDoc(mapping, ownerUid);
+  const sig = `${payload.fileName}:${payload.uploadedAtIso}:${payload.rulesP.length}`;
   writeLocalJson(EXP_DESTINOS_DEPARA_LOCAL_CACHE_KEY, payload);
   sessionReadCache.set(EXP_DESTINOS_DEPARA_DOC_ID, rehydrateExpedicaoDestinoDeParaDoc(payload));
 
+  if (lastPublishedTabPayloadSig.get(EXP_DESTINOS_DEPARA_DOC_ID) === sig) {
+    return true;
+  }
+
   const ref = doc(db, 'panels', EXP_DESTINOS_DEPARA_DOC_ID);
-  return writeSingleDocQuietly(ref, payload as unknown as Record<string, unknown>);
+  const ok = await writeSingleDocQuietly(
+    ref,
+    payload as unknown as Record<string, unknown>,
+    'expedicao_destinos_depara',
+    sig
+  );
+  if (ok) {
+    lastPublishedTabPayloadSig.set(EXP_DESTINOS_DEPARA_DOC_ID, sig);
+  }
+  return ok;
 }
 
 export async function clearCloudExpedicaoDestinoMapping(ownerUid = 'panel_admin'): Promise<void> {
   removeLocalJson(EXP_DESTINOS_DEPARA_LOCAL_CACHE_KEY);
   sessionReadCache.set(EXP_DESTINOS_DEPARA_DOC_ID, null);
+  lastPublishedTabPayloadSig.delete(EXP_DESTINOS_DEPARA_DOC_ID);
 
+  const clearedIso = new Date().toISOString();
   const emptyPayload: CloudExpedicaoDestinoDeParaDoc = {
     id: EXP_DESTINOS_DEPARA_DOC_ID,
     isPublished: true,
     ownerUid: sanitizeFirestoreId(ownerUid || 'panel_admin'),
     fileName: '',
     sheetName: '',
-    uploadedAtIso: new Date().toISOString(),
+    uploadedAtIso: clearedIso,
     cleared: true,
     rulesP: '',
   };
   const ref = doc(db, 'panels', EXP_DESTINOS_DEPARA_DOC_ID);
-  await writeSingleDocQuietly(ref, emptyPayload as unknown as Record<string, unknown>);
+  await writeSingleDocQuietly(
+    ref,
+    emptyPayload as unknown as Record<string, unknown>,
+    'expedicao_destinos_depara',
+    `clear_${clearedIso}`
+  );
 }
 
 // ============================================================================
@@ -3604,8 +4395,8 @@ export async function loadCloudGeneralStock(
   return hydrated;
 }
 
-const DETAIL_CHUNK_MAX_CHARS = 550_000;
-const DETAIL_MAX_CHUNKS_PER_REPORT = 12;
+const DETAIL_CHUNK_MAX_CHARS = 480_000;
+const DETAIL_MAX_CHUNKS_PER_REPORT = 8;
 const DETAIL_UPLOADED_MANIFEST_KEY = 'transitolog_general_detail_manifest_v2';
 const generalDetailSessionCache = new Map<
   string,
@@ -3665,20 +4456,40 @@ async function decompressBase64ToUtf8(b64: string, compressed: boolean): Promise
   return new TextDecoder().decode(bytes);
 }
 
-async function uploadGeneralReportDetailChunks(
+async function prepareGeneralReportDetailChunkOps(
   docId: string,
   repId: string,
   detailSig: string,
   buckets: GeneralStockCloudBucket[],
-  pltIlpnPacked?: string
-): Promise<GeneralStockCloudDetailMeta | undefined> {
-  if (isFirestoreQuotaExceeded()) return undefined;
+  pltIlpnPacked?: string,
+  existingMeta?: GeneralStockCloudDetailMeta
+): Promise<{
+  meta?: GeneralStockCloudDetailMeta;
+  ops: BatchWriteOp[];
+  manifestEntry?: GeneralStockCloudDetailMeta;
+  cacheEntry?: { buckets: GeneralStockCloudBucket[]; pltIlpnPacked?: string };
+}> {
+  if (isFirestoreQuotaExceeded()) return { meta: existingMeta, ops: [] };
+
+  // Skip re-uploading unchanged detail chunks if either the report's existing cloudDetailMeta
+  // or local manifest already matches this exact detailSig.
+  if (
+    existingMeta &&
+    (existingMeta.sig === detailSig || existingMeta.sig === `${detailSig}::no_plt`) &&
+    existingMeta.chunkCount > 0
+  ) {
+    return { meta: existingMeta, ops: [] };
+  }
 
   const manifest =
     readLocalJson<Record<string, GeneralStockCloudDetailMeta>>(DETAIL_UPLOADED_MANIFEST_KEY) || {};
   const existing = manifest[repId];
-  if (existing && existing.sig === detailSig && existing.chunkCount > 0) {
-    return existing;
+  if (
+    existing &&
+    (existing.sig === detailSig || existing.sig === `${detailSig}::no_plt`) &&
+    existing.chunkCount > 0
+  ) {
+    return { meta: existing, ops: [] };
   }
 
   // Sort packed lines before gzip so repeated positions/PLTs/commodities/departments compress much better
@@ -3696,8 +4507,7 @@ async function uploadGeneralReportDetailChunks(
   });
   let { b64, compressed } = await compressUtf8ToBase64(payloadJson);
 
-  // Safety cap: up to 12 chunks (~6.6 MB base64 ≈ 5 MB gzipped ≈ 50+ MB raw TSV).
-  // Only fall back to per-position buckets if an extraordinarily massive file exceeds the safety cap.
+  // Safety cap: up to 8 chunks (each <= 480 KB base64, safely under 1 MiB Firestore doc limit).
   if (Math.ceil(b64.length / DETAIL_CHUNK_MAX_CHARS) > DETAIL_MAX_CHUNKS_PER_REPORT) {
     includedPltIlpn = false;
     effectiveSig = `${detailSig}::no_plt`;
@@ -3707,48 +4517,39 @@ async function uploadGeneralReportDetailChunks(
 
   const chunkCount = Math.ceil(b64.length / DETAIL_CHUNK_MAX_CHARS);
   if (chunkCount <= 0 || chunkCount > DETAIL_MAX_CHUNKS_PER_REPORT) {
-    return undefined;
+    return { meta: existingMeta, ops: [] };
   }
 
-  const chunks: string[] = [];
+  const ops: BatchWriteOp[] = [];
   for (let i = 0; i < chunkCount; i++) {
-    chunks.push(b64.slice(i * DETAIL_CHUNK_MAX_CHARS, (i + 1) * DETAIL_CHUNK_MAX_CHARS));
-  }
-
-  // Write chunks in parallel batches of 3 (each chunk <= 550 KB base64, safely under 1 MiB Firestore limit)
-  for (let i = 0; i < chunks.length; i += 3) {
-    const batch = chunks.slice(i, i + 3);
-    const results = await Promise.all(
-      batch.map((chunkData, offset) => {
-        const chunkIdx = i + offset;
-        const chunkRef = doc(db, 'panels', docId, 'report_details', `${repId}__c${chunkIdx}`);
-        return writeSingleDocWithStatus(chunkRef, {
-          i: chunkIdx,
-          total: chunks.length,
-          sig: effectiveSig,
-          compressed,
-          data: chunkData,
-        });
-      })
-    );
-    if (results.some((r) => !r.ok)) {
-      return undefined;
-    }
+    const chunkData = b64.slice(i * DETAIL_CHUNK_MAX_CHARS, (i + 1) * DETAIL_CHUNK_MAX_CHARS);
+    ops.push({
+      ref: doc(db, 'panels', docId, 'report_details', `${repId}__c${i}`),
+      data: {
+        i,
+        total: chunkCount,
+        sig: effectiveSig,
+        compressed,
+        data: chunkData,
+      },
+    });
   }
 
   const meta: GeneralStockCloudDetailMeta = {
     docPrefix: repId,
-    chunkCount: chunks.length,
+    chunkCount,
     compressed,
     sig: effectiveSig,
   };
-  manifest[repId] = meta;
-  writeLocalJson(DETAIL_UPLOADED_MANIFEST_KEY, manifest);
-  generalDetailSessionCache.set(`${repId}::${effectiveSig}`, {
-    buckets,
-    ...(includedPltIlpn ? { pltIlpnPacked: sortedPltIlpn } : {}),
-  });
-  return meta;
+  return {
+    meta,
+    ops,
+    manifestEntry: meta,
+    cacheEntry: {
+      buckets,
+      ...(includedPltIlpn ? { pltIlpnPacked: sortedPltIlpn } : {}),
+    },
+  };
 }
 
 export async function loadCloudGeneralStockReportDetail(
@@ -3845,15 +4646,21 @@ export async function publishGeneralStockToCloud(
 
   const nextMappingHash = computeGeneralStockMappingHash(mapping);
 
-  // 1. Save De/Para in 1 single JSON doc (panels/depara_mapa) only if changed
+  // 1. Save De/Para in 1 single packed doc (panels/depara_mapa) only if changed
   if (mapping && mapping.rules.length > 0 && previousMappingHash !== nextMappingHash) {
     await saveCloudDeParaMapping(mapping, safeOwnerUid);
   }
 
-  // 2. Save ALL Estoque Geral consolidated summaries (packed TSV + overflow subcollection chunks if > 860KB)
+  // 2. Save ALL Estoque Geral consolidated KPI summaries (packed TSV) + detail chunks ONLY for last 2 dates via writeBatch
   const ordered = deduplicateGeneralStockFilesByReportDate(reports);
   const reportHashes = new Map<string, string>();
   const compactReports: CloudGeneralStockReportDoc[] = [];
+  const detailOps: BatchWriteOp[] = [];
+  const pendingDetailManifestUpdates: Array<{
+    repId: string;
+    meta: GeneralStockCloudDetailMeta;
+    cacheEntry?: { buckets: GeneralStockCloudBucket[]; pltIlpnPacked?: string };
+  }> = [];
 
   for (let idx = 0; idx < ordered.length; idx++) {
     const rep = ordered[idx]!;
@@ -3865,7 +4672,7 @@ export async function publishGeneralStockToCloud(
     const summaryBuckets = aggregateGeneralBucketsByDateAndCategory(payloadData.buckets);
     const compactDoc = compactGeneralStockReportForCloud(rep, mapping, safePanelId, safeOwnerUid);
 
-    // Upload full PLT/ILPN detail for the 2 most recent reports so day-over-day (<16 ILPN) comparison works on shared link
+    // Keep detailed PLT/ILPN chunks ONLY for the 2 most recent dates; older historical dates keep consolidated KPIs only
     const isRecentForFullDetail = idx >= ordered.length - 2;
     const hasRichLocalDetail = Boolean(
       (payloadData.pltIlpnPacked && payloadData.pltIlpnPacked.trim() !== '') ||
@@ -3874,19 +4681,30 @@ export async function publishGeneralStockToCloud(
 
     if (isRecentForFullDetail && hasRichLocalDetail) {
       const detailSig = `v2::${repHash}::b${payloadData.buckets.length}::p${payloadData.pltIlpnPacked?.length || 0}`;
-      const uploadedMeta = await uploadGeneralReportDetailChunks(
+      const prepared = await prepareGeneralReportDetailChunkOps(
         docId,
         repId,
         detailSig,
         payloadData.buckets,
-        payloadData.pltIlpnPacked
+        payloadData.pltIlpnPacked,
+        rep.cloudDetailMeta
       );
-      if (uploadedMeta) {
-        compactDoc.detailMeta = uploadedMeta;
+      if (prepared.meta) {
+        compactDoc.detailMeta = prepared.meta;
+        if (prepared.ops.length > 0) {
+          detailOps.push(...prepared.ops);
+        }
+        if (prepared.manifestEntry) {
+          pendingDetailManifestUpdates.push({
+            repId,
+            meta: prepared.manifestEntry,
+            cacheEntry: prepared.cacheEntry,
+          });
+        }
       } else if (rep.cloudDetailMeta) {
         compactDoc.detailMeta = rep.cloudDetailMeta;
       }
-    } else if (rep.cloudDetailMeta) {
+    } else if (isRecentForFullDetail && rep.cloudDetailMeta) {
       compactDoc.detailMeta = rep.cloudDetailMeta;
     }
 
@@ -3895,8 +4713,24 @@ export async function publishGeneralStockToCloud(
 
   const activeIds = new Set(compactReports.map((c) => sanitizeFirestoreId(c.id)));
   const cleanDeletedIds = Array.isArray(deletedIds)
-    ? Array.from(new Set(deletedIds.map((d) => sanitizeFirestoreId(d)).filter((d) => d && !activeIds.has(d)))).slice(-100)
+    ? Array.from(
+        new Set(deletedIds.map((d) => sanitizeFirestoreId(d)).filter((d) => d && !activeIds.has(d)))
+      ).slice(-100)
     : [];
+
+  const publishPayloadSig = [
+    GENERAL_STOCK_BUNDLE_FORMAT_VERSION,
+    nextMappingHash,
+    Array.from(reportHashes.values()).join('|'),
+    cleanDeletedIds.join(','),
+  ].join('::');
+
+  if (lastPublishedTabPayloadSig.get(docId) === publishPayloadSig && detailOps.length === 0) {
+    return {
+      reportHashes,
+      mappingHash: mapping ? nextMappingHash : '',
+    };
+  }
 
   const rawBundle: CloudTabGeneralStockBundleDoc = {
     id: docId,
@@ -3911,49 +4745,39 @@ export async function publishGeneralStockToCloud(
 
   let { mainBundle, overflowChunks } = splitGeneralBundleWithOverflow(rawBundle, MAX_DOC_BYTES);
 
-  // Write any overflow chunks FIRST before updating the main pointer doc
-  const writeOverflowChunks = async (chunks: CloudGeneralStockReportDoc[][]) => {
-    for (let i = 0; i < chunks.length; i += 3) {
-      const batch = chunks.slice(i, i + 3);
-      const results = await Promise.all(
-        batch.map((chunkReports, offset) => {
-          const chunkIdx = i + offset;
-          const chunkRef = doc(db, 'panels', docId, 'report_overflow', `c${chunkIdx}`);
-          return writeSingleDocWithStatus(chunkRef, {
+  const buildGeneralCommitOps = (
+    targetMain: CloudTabGeneralStockBundleDoc,
+    targetOverflow: CloudGeneralStockReportDoc[][]
+  ): BatchWriteOp[] => {
+    const ops: BatchWriteOp[] = [...detailOps];
+    const nextOverflowSig = targetMain.overflowSig || '';
+    const prevOverflowSig = getLastWrittenOverflowSig(docId);
+    if (targetOverflow.length > 0 && (!nextOverflowSig || nextOverflowSig !== prevOverflowSig)) {
+      targetOverflow.forEach((chunkReports, chunkIdx) => {
+        ops.push({
+          ref: doc(db, 'panels', docId, 'report_overflow', `c${chunkIdx}`),
+          data: {
             i: chunkIdx,
-            total: chunks.length,
+            total: targetOverflow.length,
             reports: chunkReports,
-          });
-        })
-      );
-      const failed = results.find((r) => !r.ok);
-      if (failed) {
-        throw (
-          failed.error ||
-          new Error(
-            failed.quotaExceeded
-              ? 'resource-exhausted'
-              : 'Falha ao publicar blocos extras do Estoque Geral.'
-          )
-        );
-      }
+          },
+        });
+      });
     }
+    ops.push({
+      ref: doc(db, 'panels', docId),
+      data: targetMain as unknown as Record<string, unknown>,
+    });
+    ops.push(buildSyncMetadataOp('estoque_geral', publishPayloadSig));
+    return ops;
   };
 
-  if (overflowChunks.length > 0) {
-    await writeOverflowChunks(overflowChunks);
-  }
-
-  const ref = doc(db, 'panels', docId);
-  let writeRes = await writeSingleDocWithStatus(ref, mainBundle as unknown as Record<string, unknown>);
+  let writeRes = await commitBatchWrites(buildGeneralCommitOps(mainBundle, overflowChunks));
   if (!writeRes.ok && writeRes.isSizeOrInvalidArg) {
     const fallback = splitGeneralBundleWithOverflow(rawBundle, FALLBACK_MAX_DOC_BYTES);
     mainBundle = fallback.mainBundle;
     overflowChunks = fallback.overflowChunks;
-    if (overflowChunks.length > 0) {
-      await writeOverflowChunks(overflowChunks);
-    }
-    writeRes = await writeSingleDocWithStatus(ref, mainBundle as unknown as Record<string, unknown>);
+    writeRes = await commitBatchWrites(buildGeneralCommitOps(mainBundle, overflowChunks));
   }
   if (!writeRes.ok) {
     throw (
@@ -3965,6 +4789,22 @@ export async function publishGeneralStockToCloud(
       )
     );
   }
+
+  if (pendingDetailManifestUpdates.length > 0) {
+    const manifest =
+      readLocalJson<Record<string, GeneralStockCloudDetailMeta>>(DETAIL_UPLOADED_MANIFEST_KEY) ||
+      {};
+    for (const u of pendingDetailManifestUpdates) {
+      manifest[u.repId] = u.meta;
+      if (u.cacheEntry) {
+        generalDetailSessionCache.set(`${u.repId}::${u.meta.sig}`, u.cacheEntry);
+      }
+    }
+    writeLocalJson(DETAIL_UPLOADED_MANIFEST_KEY, manifest);
+  }
+
+  setLastWrittenOverflowSig(docId, mainBundle.overflowSig || '');
+  lastPublishedTabPayloadSig.set(docId, publishPayloadSig);
 
   const allOverflowReports = overflowChunks.flat();
   if (overflowChunks.length > 0 && mainBundle.overflowSig) {
@@ -3988,6 +4828,9 @@ export async function clearCloudGeneralStockReports(panelId: string): Promise<vo
   const cacheKey = `${LOCAL_CACHE_PREFIX}${docId}`;
 
   removeLocalJson(cacheKey);
+  lastWrittenOverflowSigCache.delete(docId);
+  lastPublishedTabPayloadSig.delete(docId);
+  const clearedAtIso = new Date().toISOString();
   const emptyBundle: CloudTabGeneralStockBundleDoc = {
     id: docId,
     panelId: safePanelId,
@@ -3998,12 +4841,17 @@ export async function clearCloudGeneralStockReports(panelId: string): Promise<vo
     reports: [],
     overflowChunkCount: 0,
     overflowSig: '',
-    clearedAtIso: new Date().toISOString(),
+    clearedAtIso,
   };
   sessionReadCache.set(docId, hydrateGeneralBundle(emptyBundle, readCachedDeParaMapping()));
 
   const ref = doc(db, 'panels', docId);
-  await writeSingleDocQuietly(ref, emptyBundle as unknown as Record<string, unknown>);
+  await writeSingleDocQuietly(
+    ref,
+    emptyBundle as unknown as Record<string, unknown>,
+    'estoque_geral',
+    `clear_${clearedAtIso}`
+  );
 }
 
 // ============================================================================
@@ -4388,10 +5236,17 @@ export async function publishC1KardexToCloud(
     return { ok: true, filesCount: 0, sig };
   }
 
+  if (lastPublishedTabPayloadSig.get(C1_KARDEX_DOC_ID) === sig) {
+    return { ok: true, filesCount: mergedSources.length, sig };
+  }
+
+  const C1_LEAN_MAX_BYTES = 420_000;
+
   const buildCandidate = (limitBytes: number): CloudC1KardexBundleDoc => {
-    // 1. Try all active keys across all PICKING snapshots
-    const allKeys = extractActiveTransientKeysFromSnapshots(snapshots, false);
-    if (allKeys.activeIlpns.size === 0 && allKeys.activePlts.size === 0) {
+    // Focus strictly on active keys present in the latest PICKING snapshot and deduplicate unchanged positions
+    // across historical dates to keep Firestore document writes minimal.
+    const latestKeys = extractActiveTransientKeysFromSnapshots(snapshots, true);
+    if (latestKeys.activeIlpns.size === 0 && latestKeys.activePlts.size === 0) {
       return {
         id: C1_KARDEX_DOC_ID,
         panelId: safePanelId,
@@ -4402,64 +5257,56 @@ export async function publishC1KardexToCloud(
       };
     }
 
-    const fullFiles = filterKardexFilesForActiveKeys(
-      mergedSources,
-      allKeys.activeIlpns,
-      allKeys.activePlts,
-      false
-    );
-    const step1: CloudC1KardexBundleDoc = {
-      id: C1_KARDEX_DOC_ID,
-      panelId: safePanelId,
-      ownerUid: safeOwnerUid,
-      isPublished: true,
-      sig,
-      files: fullFiles,
-    };
-    if (fitsWithinByteLimit(step1, limitBytes)) return step1;
-
-    // 2. Focus strictly on keys present in the latest PICKING snapshot (Visão Geral active picture)
-    const latestKeys = extractActiveTransientKeysFromSnapshots(snapshots, true);
-    const latestFiles = filterKardexFilesForActiveKeys(
-      mergedSources,
-      latestKeys.activeIlpns,
-      latestKeys.activePlts,
-      false
-    );
-    const step2: CloudC1KardexBundleDoc = { ...step1, files: latestFiles };
-    if (fitsWithinByteLimit(step2, limitBytes)) return step2;
-
-    // 3. Deduplicate repeated unchanged positions across dates while preserving position changes
     const dedupedFiles = filterKardexFilesForActiveKeys(
       mergedSources,
       latestKeys.activeIlpns,
       latestKeys.activePlts,
       true
     );
-    const step3: CloudC1KardexBundleDoc = { ...step1, files: dedupedFiles };
-    if (fitsWithinByteLimit(step3, limitBytes)) return step3;
+    const baseBundle: CloudC1KardexBundleDoc = {
+      id: C1_KARDEX_DOC_ID,
+      panelId: safePanelId,
+      ownerUid: safeOwnerUid,
+      isPublished: true,
+      sig,
+      files: dedupedFiles,
+    };
+    if (fitsWithinByteLimit(baseBundle, limitBytes)) return baseBundle;
 
-    // 4. Trim oldest excess files until safely under byte limit
+    // Trim oldest excess files until safely under byte limit
     const trimmed = [...dedupedFiles];
     while (trimmed.length > 1) {
-      const candidate: CloudC1KardexBundleDoc = { ...step1, files: trimmed };
+      const candidate: CloudC1KardexBundleDoc = { ...baseBundle, files: trimmed };
       if (fitsWithinByteLimit(candidate, limitBytes)) return candidate;
       trimmed.pop(); // sources are sorted desc, so pop drops the oldest date
     }
-    return { ...step1, files: trimmed };
+    return { ...baseBundle, files: trimmed };
   };
 
-  let bundle = buildCandidate(MAX_DOC_BYTES);
+  let bundle = buildCandidate(C1_LEAN_MAX_BYTES);
   const ref = doc(db, 'panels', C1_KARDEX_DOC_ID);
-  let writeRes = await writeSingleDocWithStatus(ref, bundle as unknown as Record<string, unknown>);
+  let writeRes = await writeSingleDocWithStatus(
+    ref,
+    bundle as unknown as Record<string, unknown>,
+    'c1_kardex',
+    sig
+  );
   if (!writeRes.ok && writeRes.isSizeOrInvalidArg) {
-    bundle = buildCandidate(FALLBACK_MAX_DOC_BYTES);
-    writeRes = await writeSingleDocWithStatus(ref, bundle as unknown as Record<string, unknown>);
+    bundle = buildCandidate(280_000);
+    writeRes = await writeSingleDocWithStatus(
+      ref,
+      bundle as unknown as Record<string, unknown>,
+      'c1_kardex',
+      sig
+    );
   }
   if (!writeRes.ok && !writeRes.quotaExceeded) {
     throw writeRes.error || new Error('Falha ao publicar histórico C1- na nuvem.');
   }
 
+  if (writeRes.ok) {
+    lastPublishedTabPayloadSig.set(C1_KARDEX_DOC_ID, sig);
+  }
   writeLocalJson(C1_KARDEX_LOCAL_CACHE_KEY, bundle);
   sessionReadCache.set(C1_KARDEX_DOC_ID, {
     exists: true,

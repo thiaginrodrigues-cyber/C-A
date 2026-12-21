@@ -93,8 +93,6 @@ import {
 import { getRealWorldMonthlyTheme, type MonthlyVisualTheme } from './utils/monthlyTheme';
 import {
   buildShareUrl,
-  C1_KARDEX_DOC_ID,
-  cacheCloudBundleRaw,
   clearCloudExpedicaoDestinoMapping,
   clearCloudGeneralStockReports,
   clearCloudPanelSnapshots,
@@ -106,21 +104,12 @@ import {
   computeGeneralStockReportHash,
   computePickingSnapshotHash,
   computeSorterSnapshotHash,
-  DEPARA_DOC_ID,
-  EXP_DESTINOS_DEPARA_DOC_ID,
   GENERAL_STOCK_BUNDLE_FORMAT_VERSION,
   getPanelIdFromUrl,
   getSectorCloudPanelId,
-  getTabDocIdForGeneralStock,
-  getTabDocIdForSnapshots,
-  getTabDocIdForSorter,
-  hydrateC1KardexBundle,
   hydrateGeneralBundle,
-  hydrateGeneralBundleWithOverflow,
   hydrateSnapshotsBundle,
-  hydrateSnapshotsBundleWithOverflow,
   hydrateSorterBundle,
-  hydrateSorterBundleWithOverflow,
   isReadOnlyQueryParam,
   loadCloudC1Kardex,
   loadCloudExpedicaoDestinoMapping,
@@ -129,6 +118,7 @@ import {
   loadCloudDeParaMapping,
   loadCloudPanelSnapshots,
   loadCloudSorterSnapshots,
+  LOCAL_SYNC_CLIENT_ID,
   publishC1KardexToCloud,
   publishGeneralStockToCloud,
   publishSnapshotsToCloud,
@@ -140,12 +130,13 @@ import {
   readCachedDeParaMapping,
   readCachedExpedicaoDestinoMapping,
   rehydrateCloudSnapshot,
-  rehydrateDeParaDoc,
-  rehydrateExpedicaoDestinoDeParaDoc,
   sanitizeFirestoreId,
   saveCloudExpedicaoDestinoMapping,
   SNAPSHOT_BUNDLE_FORMAT_VERSION,
   SORTER_BUNDLE_FORMAT_VERSION,
+  SYNC_METADATA_DOC_ID,
+  type CloudSyncMetadataDoc,
+  type SyncTabKey,
 } from './utils/cloudSync';
 import {
   detectDefaultSorterCriteria,
@@ -983,14 +974,10 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
   const recDeletedIdsRef = useRef<string[]>([]);
   const expDeletedIdsRef = useRef<string[]>([]);
 
-  // Two-way real-time Firestore listeners (active on BOTH main app and shared link)
+  // Single lightweight control-document real-time listener (panels/sync_metadata)
+  // Active on BOTH main app and shared link: loads ONLY the changed tab via one-time getDoc.
   useEffect(() => {
     if (!bootstrapDone || isFirestoreQuotaExceeded() || quotaExceeded) return;
-    const { docId: pickingDocId } = getTabDocIdForSnapshots(panelId);
-    const sorterDocId = getTabDocIdForSorter(panelId);
-    const generalDocId = getTabDocIdForGeneralStock(panelId);
-    const recDocId = getTabDocIdForSnapshots(getSectorCloudPanelId(panelId, 'recebimento')).docId;
-    const expDocId = getTabDocIdForSnapshots(getSectorCloudPanelId(panelId, 'expedicao')).docId;
 
     const hasRichExpedicaoRows = (s: SavedSnapshot | undefined | null): boolean =>
       Boolean(
@@ -1082,272 +1069,229 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
       markQuotaStateIfNeeded(err);
     };
 
-    // Skip the very first immediate snapshot per listener because bootstrap() just loaded fresh from server
-    // and auto-sync may be publishing unsynced local records right now.
-    let initPicking = false;
-    let initC1 = false;
-    let initSorter = false;
-    let initGeneral = false;
-    let initDePara = false;
-    let initRec = false;
-    let initExp = false;
-    let initExpDest = false;
+    const ALL_SYNC_TABS: SyncTabKey[] = [
+      'picking',
+      'c1_kardex',
+      'sorter',
+      'estoque_geral',
+      'depara_mapa',
+      'recebimento',
+      'expedicao',
+      'expedicao_destinos_depara',
+    ];
+
+    const seenRevs: Partial<Record<SyncTabKey, string>> = {};
+    let initialized = false;
     let disposed = false;
 
-    const unsubs = [
-      onSnapshot(
-        doc(db, 'panels', pickingDocId),
-        (snap) => {
-          if (!initPicking) {
-            initPicking = true;
-            return;
+    const refreshTabFromCloud = async (tabKey: SyncTabKey) => {
+      if (disposed || isFirestoreQuotaExceeded()) return;
+      try {
+        if (tabKey === 'picking') {
+          if (isSyncingPickingRef.current) return;
+          const hydrated = await loadCloudPanelSnapshots(panelId, true);
+          if (disposed || isSyncingPickingRef.current || !hydrated.exists) return;
+          if (Array.isArray(hydrated.deletedIds)) {
+            pickingDeletedIdsRef.current = hydrated.deletedIds;
           }
-          if (snap.metadata.hasPendingWrites || !snap.exists() || isSyncingPickingRef.current) return;
-          const data = snap.data() as any;
-          void (async () => {
-            const hydrated = await hydrateSnapshotsBundleWithOverflow(pickingDocId, data, true);
-            if (disposed || isSyncingPickingRef.current) return;
-            if (Array.isArray(hydrated.deletedIds)) {
-              pickingDeletedIdsRef.current = hydrated.deletedIds;
-            }
-            const incomingSig = hydrated.snapshots
-              .filter((s) => !isDemoIdFn(s.id))
-              .map((s) => computePickingSnapshotHash(s))
-              .join('|');
-            if (incomingSig === pickingSigRef.current) return;
-            cacheCloudBundleRaw(pickingDocId, data);
-            clearSessionReadCache();
-            cloudBootstrapOkRef.current.picking = true;
-            const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
-            lastAutoSyncKeyRef.current = `${effOwner}::${incomingSig}`;
-            applyCloudPickingResultRef.current(hydrated);
-            mirrorSnapshotsToIdb('picking', hydrated.snapshots, hydrated.deletedIds, hydrated.clearedAtIso);
-          })().catch(() => {});
-        },
-        onListenError
-      ),
-      onSnapshot(
-        doc(db, 'panels', C1_KARDEX_DOC_ID),
-        (snap) => {
-          if (!initC1) {
-            initC1 = true;
-            return;
-          }
-          if (snap.metadata.hasPendingWrites || !snap.exists() || isSyncingC1Ref.current) return;
-          const data = snap.data() as any;
-          const incomingSig = String(data.sig || '');
+          const incomingSig = hydrated.snapshots
+            .filter((s) => !isDemoIdFn(s.id))
+            .map((s) => computePickingSnapshotHash(s))
+            .join('|');
+          if (incomingSig === pickingSigRef.current) return;
+          cloudBootstrapOkRef.current.picking = true;
+          const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
+          lastAutoSyncKeyRef.current = `${effOwner}::${incomingSig}`;
+          applyCloudPickingResultRef.current(hydrated);
+          mirrorSnapshotsToIdb('picking', hydrated.snapshots, hydrated.deletedIds, hydrated.clearedAtIso);
+          return;
+        }
+
+        if (tabKey === 'c1_kardex') {
+          if (isSyncingC1Ref.current) return;
+          const loaded = await loadCloudC1Kardex(true);
+          if (disposed || isSyncingC1Ref.current || !loaded.exists) return;
+          const incomingSig = String(loaded.sig || '');
           if (incomingSig && incomingSig === c1KardexSigRef.current) return;
-          cacheCloudBundleRaw(C1_KARDEX_DOC_ID, data);
           cloudBootstrapOkRef.current.c1Kardex = true;
-          const hydrated = hydrateC1KardexBundle(data);
-          const effOwner = data.ownerUid || auth.currentUser?.uid || 'panel_admin';
+          const effOwner = auth.currentUser?.uid || 'panel_admin';
           lastAutoC1SyncKeyRef.current = `${effOwner}::${incomingSig}`;
-          setC1KardexFiles(hydrated);
+          setC1KardexFiles(loaded.files);
           setCloudC1KardexSig(incomingSig);
-        },
-        onListenError
-      ),
-      onSnapshot(
-        doc(db, 'panels', sorterDocId),
-        (snap) => {
-          if (!initSorter) {
-            initSorter = true;
-            return;
+          return;
+        }
+
+        if (tabKey === 'sorter') {
+          if (isSyncingSorterRef.current) return;
+          const hydrated = await loadCloudSorterSnapshots(panelId, true);
+          if (disposed || isSyncingSorterRef.current || !hydrated.exists) return;
+          if (Array.isArray(hydrated.deletedIds)) {
+            sorterDeletedIdsRef.current = hydrated.deletedIds;
           }
-          if (snap.metadata.hasPendingWrites || !snap.exists() || isSyncingSorterRef.current) return;
-          const data = snap.data() as any;
-          void (async () => {
-            const hydrated = await hydrateSorterBundleWithOverflow(sorterDocId, data, true);
-            if (disposed || isSyncingSorterRef.current) return;
-            if (Array.isArray(hydrated.deletedIds)) {
-              sorterDeletedIdsRef.current = hydrated.deletedIds;
-            }
-            const incomingSig = hydrated.snapshots
-              .filter((s) => !isDemoIdFn(s.id))
-              .map((s) => computeSorterSnapshotHash(s))
-              .join('|');
-            if (incomingSig === sorterSigRef.current) return;
-            cacheCloudBundleRaw(sorterDocId, data);
-            clearSessionReadCache();
-            cloudBootstrapOkRef.current.sorter = true;
-            const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
-            lastAutoSorterSyncKeyRef.current = `${effOwner}::${incomingSig}`;
-            applyCloudSorterResultRef.current(hydrated);
-            mirrorSorterToIdb(hydrated.snapshots, hydrated.deletedIds, hydrated.clearedAtIso);
-          })().catch(() => {});
-        },
-        onListenError
-      ),
-      onSnapshot(
-        doc(db, 'panels', generalDocId),
-        (snap) => {
-          if (!initGeneral) {
-            initGeneral = true;
-            return;
+          const incomingSig = hydrated.snapshots
+            .filter((s) => !isDemoIdFn(s.id))
+            .map((s) => computeSorterSnapshotHash(s))
+            .join('|');
+          if (incomingSig === sorterSigRef.current) return;
+          cloudBootstrapOkRef.current.sorter = true;
+          const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
+          lastAutoSorterSyncKeyRef.current = `${effOwner}::${incomingSig}`;
+          applyCloudSorterResultRef.current(hydrated);
+          mirrorSorterToIdb(hydrated.snapshots, hydrated.deletedIds, hydrated.clearedAtIso);
+          return;
+        }
+
+        if (tabKey === 'estoque_geral') {
+          if (isSyncingGeneralRef.current) return;
+          const hydrated = await loadCloudGeneralStock(panelId, true);
+          if (disposed || isSyncingGeneralRef.current || !hydrated.exists) return;
+          const currentMap = hydrated.mapping || generalStockMappingRef.current || readCachedDeParaMapping();
+          if (Array.isArray(hydrated.deletedIds)) {
+            generalDeletedIdsRef.current = hydrated.deletedIds;
           }
-          if (snap.metadata.hasPendingWrites || !snap.exists() || isSyncingGeneralRef.current) return;
-          const data = snap.data() as any;
-          void (async () => {
-            const currentMap = generalStockMappingRef.current || readCachedDeParaMapping();
-            const hydrated = await hydrateGeneralBundleWithOverflow(
-              generalDocId,
-              data,
-              currentMap,
-              true
-            );
-            if (disposed || isSyncingGeneralRef.current) return;
-            if (Array.isArray(hydrated.deletedIds)) {
-              generalDeletedIdsRef.current = hydrated.deletedIds;
-            }
-            const incomingReportsSig = hydrated.reports
-              .filter((r) => !isDemoIdFn(r.id))
-              .map((r) => computeGeneralStockReportHash(r, currentMap))
-              .join('|');
-            if (incomingReportsSig === generalReportsSigRef.current) return;
-            cacheCloudBundleRaw(generalDocId, data);
-            clearSessionReadCache();
-            cloudBootstrapOkRef.current.general = true;
-            const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
-            const mapHash = computeGeneralStockMappingHash(currentMap);
-            lastAutoGeneralSyncKeyRef.current = `${effOwner}::${mapHash}::${incomingReportsSig}`;
-            applyCloudGeneralResultRef.current(hydrated);
-            mirrorGeneralToIdb(hydrated.reports, hydrated.deletedIds, hydrated.clearedAtIso);
-          })().catch(() => {});
-        },
-        onListenError
-      ),
-      onSnapshot(
-        doc(db, 'panels', DEPARA_DOC_ID),
-        (snap) => {
-          if (!initDePara) {
-            initDePara = true;
-            return;
-          }
-          if (snap.metadata.hasPendingWrites || !snap.exists() || isSyncingGeneralRef.current) return;
-          const data = snap.data() as any;
-          const mapped = rehydrateDeParaDoc(data);
-          const incomingMapHash = mapped ? computeGeneralStockMappingHash(mapped) : '';
+          const incomingReportsSig = hydrated.reports
+            .filter((r) => !isDemoIdFn(r.id))
+            .map((r) => computeGeneralStockReportHash(r, currentMap))
+            .join('|');
+          if (incomingReportsSig === generalReportsSigRef.current) return;
+          cloudBootstrapOkRef.current.general = true;
+          const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
+          const mapHash = computeGeneralStockMappingHash(currentMap);
+          lastAutoGeneralSyncKeyRef.current = `${effOwner}::${mapHash}::${incomingReportsSig}`;
+          applyCloudGeneralResultRef.current(hydrated);
+          mirrorGeneralToIdb(hydrated.reports, hydrated.deletedIds, hydrated.clearedAtIso);
+          return;
+        }
+
+        if (tabKey === 'depara_mapa') {
+          if (isSyncingGeneralRef.current) return;
+          const mapped = await loadCloudDeParaMapping(true);
+          if (disposed || isSyncingGeneralRef.current || !mapped) return;
+          const incomingMapHash = computeGeneralStockMappingHash(mapped);
           if (incomingMapHash === deparaHashRef.current) return;
-          cacheCloudBundleRaw(DEPARA_DOC_ID, data);
-          if (mapped) {
-            setGeneralStockMapping(mapped);
-            generalStockMappingRef.current = mapped;
-            setGeneralCloudMappingHash(incomingMapHash);
-            void saveGeneralStockMapping(mapped).catch(() => {});
-            setGeneralStockFiles((prev) => {
-              const next =
-                prev.length > 0
-                  ? prev.map((r) => reprocessGeneralStockReportWithMapping(r, mapped))
-                  : prev;
-              const nextHashes = new Map<string, string>();
-              for (const r of next) {
-                if (!isDemoIdFn(r.id)) {
-                  nextHashes.set(
-                    sanitizeFirestoreId(r.id),
-                    computeGeneralStockReportHash(r, mapped)
-                  );
-                }
+          setGeneralStockMapping(mapped);
+          generalStockMappingRef.current = mapped;
+          setGeneralCloudMappingHash(incomingMapHash);
+          void saveGeneralStockMapping(mapped).catch(() => {});
+          setGeneralStockFiles((prev) => {
+            const next =
+              prev.length > 0
+                ? prev.map((r) => reprocessGeneralStockReportWithMapping(r, mapped))
+                : prev;
+            const nextHashes = new Map<string, string>();
+            for (const r of next) {
+              if (!isDemoIdFn(r.id)) {
+                nextHashes.set(
+                  sanitizeFirestoreId(r.id),
+                  computeGeneralStockReportHash(r, mapped)
+                );
               }
-              setGeneralCloudHashes(nextHashes);
-              const nextReportsSig = next
-                .filter((r) => !isDemoIdFn(r.id))
-                .map((r) => computeGeneralStockReportHash(r, mapped))
-                .join('|');
-              const effOwner = data.ownerUid || auth.currentUser?.uid || 'panel_admin';
-              lastAutoGeneralSyncKeyRef.current = `${effOwner}::${incomingMapHash}::${nextReportsSig}`;
-              return next;
-            });
-          }
-        },
-        onListenError
-      ),
-      onSnapshot(
-        doc(db, 'panels', recDocId),
-        (snap) => {
-          if (!initRec) {
-            initRec = true;
-            return;
-          }
-          if (snap.metadata.hasPendingWrites || !snap.exists() || isSyncingRecRef.current) return;
-          const data = snap.data() as any;
-          void (async () => {
-            const hydrated = await hydrateSnapshotsBundleWithOverflow(recDocId, data, true);
-            if (disposed || isSyncingRecRef.current) return;
-            if (Array.isArray(hydrated.deletedIds)) {
-              recDeletedIdsRef.current = hydrated.deletedIds;
             }
-            const normalized = normalizeRecebimentoSnapshots(hydrated.snapshots);
-            const incomingSig = normalized
-              .filter((s) => !isDemoIdFn(s.id))
-              .map((s) => computePickingSnapshotHash(s))
+            setGeneralCloudHashes(nextHashes);
+            const nextReportsSig = next
+              .filter((r) => !isDemoIdFn(r.id))
+              .map((r) => computeGeneralStockReportHash(r, mapped))
               .join('|');
-            if (incomingSig === recSigRef.current) return;
-            cacheCloudBundleRaw(recDocId, data);
-            clearSessionReadCache();
-            cloudBootstrapOkRef.current.rec = true;
-            const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
-            lastAutoRecSyncKeyRef.current = `${effOwner}::${incomingSig}`;
-            applyCloudSectorResultRef.current('recebimento', hydrated);
-            mirrorSnapshotsToIdb('recebimento', normalized, hydrated.deletedIds, hydrated.clearedAtIso);
-          })().catch(() => {});
-        },
-        onListenError
-      ),
-      onSnapshot(
-        doc(db, 'panels', expDocId),
-        (snap) => {
-          if (!initExp) {
-            initExp = true;
-            return;
+            const effOwner = auth.currentUser?.uid || 'panel_admin';
+            lastAutoGeneralSyncKeyRef.current = `${effOwner}::${incomingMapHash}::${nextReportsSig}`;
+            return next;
+          });
+          return;
+        }
+
+        if (tabKey === 'recebimento') {
+          if (isSyncingRecRef.current) return;
+          const hydrated = await loadCloudPanelSnapshots(
+            getSectorCloudPanelId(panelId, 'recebimento'),
+            true
+          );
+          if (disposed || isSyncingRecRef.current || !hydrated.exists) return;
+          if (Array.isArray(hydrated.deletedIds)) {
+            recDeletedIdsRef.current = hydrated.deletedIds;
           }
-          if (snap.metadata.hasPendingWrites || !snap.exists() || isSyncingExpRef.current) return;
-          const data = snap.data() as any;
-          void (async () => {
-            const hydrated = await hydrateSnapshotsBundleWithOverflow(expDocId, data, true);
-            if (disposed || isSyncingExpRef.current) return;
-            if (Array.isArray(hydrated.deletedIds)) {
-              expDeletedIdsRef.current = hydrated.deletedIds;
-            }
-            const incomingSig = hydrated.snapshots
-              .filter((s) => !isDemoIdFn(s.id))
-              .map((s) => computePickingSnapshotHash(s))
-              .join('|');
-            if (incomingSig === expSigRef.current) return;
-            cacheCloudBundleRaw(expDocId, data);
-            clearSessionReadCache();
-            cloudBootstrapOkRef.current.exp = true;
-            const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
-            lastAutoExpSyncKeyRef.current = `${effOwner}::${incomingSig}`;
-            applyCloudSectorResultRef.current('expedicao', hydrated);
-            mirrorSnapshotsToIdb('expedicao', hydrated.snapshots, hydrated.deletedIds, hydrated.clearedAtIso);
-          })().catch(() => {});
-        },
-        onListenError
-      ),
-      onSnapshot(
-        doc(db, 'panels', EXP_DESTINOS_DEPARA_DOC_ID),
-        (snap) => {
-          if (!initExpDest) {
-            initExpDest = true;
-            return;
+          const normalized = normalizeRecebimentoSnapshots(hydrated.snapshots);
+          const incomingSig = normalized
+            .filter((s) => !isDemoIdFn(s.id))
+            .map((s) => computePickingSnapshotHash(s))
+            .join('|');
+          if (incomingSig === recSigRef.current) return;
+          cloudBootstrapOkRef.current.rec = true;
+          const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
+          lastAutoRecSyncKeyRef.current = `${effOwner}::${incomingSig}`;
+          applyCloudSectorResultRef.current('recebimento', hydrated);
+          mirrorSnapshotsToIdb('recebimento', normalized, hydrated.deletedIds, hydrated.clearedAtIso);
+          return;
+        }
+
+        if (tabKey === 'expedicao') {
+          if (isSyncingExpRef.current) return;
+          const hydrated = await loadCloudPanelSnapshots(
+            getSectorCloudPanelId(panelId, 'expedicao'),
+            true
+          );
+          if (disposed || isSyncingExpRef.current || !hydrated.exists) return;
+          if (Array.isArray(hydrated.deletedIds)) {
+            expDeletedIdsRef.current = hydrated.deletedIds;
           }
-          if (snap.metadata.hasPendingWrites || !snap.exists()) return;
-          const data = snap.data() as any;
-          const hydrated = rehydrateExpedicaoDestinoDeParaDoc(data);
+          const incomingSig = hydrated.snapshots
+            .filter((s) => !isDemoIdFn(s.id))
+            .map((s) => computePickingSnapshotHash(s))
+            .join('|');
+          if (incomingSig === expSigRef.current) return;
+          cloudBootstrapOkRef.current.exp = true;
+          const effOwner = hydrated.ownerUid || auth.currentUser?.uid || 'panel_admin';
+          lastAutoExpSyncKeyRef.current = `${effOwner}::${incomingSig}`;
+          applyCloudSectorResultRef.current('expedicao', hydrated);
+          mirrorSnapshotsToIdb('expedicao', hydrated.snapshots, hydrated.deletedIds, hydrated.clearedAtIso);
+          return;
+        }
+
+        if (tabKey === 'expedicao_destinos_depara') {
+          const hydrated = await loadCloudExpedicaoDestinoMapping(true);
+          if (disposed) return;
           const incomingSig = buildExpDestinoSig(hydrated);
           if (incomingSig === expDestinoDeParaSigRef.current) return;
           expDestinoDeParaSigRef.current = incomingSig;
-          cacheCloudBundleRaw(EXP_DESTINOS_DEPARA_DOC_ID, data);
-          clearSessionReadCache();
           setExpDestinoMapping(hydrated);
-        },
-        onListenError
-      ),
-    ];
+        }
+      } catch (err) {
+        markQuotaStateIfNeeded(err);
+      }
+    };
+
+    const unsub = onSnapshot(
+      doc(db, 'panels', SYNC_METADATA_DOC_ID),
+      (snap) => {
+        if (!initialized) {
+          initialized = true;
+          if (snap.exists()) {
+            const initialData = snap.data() as CloudSyncMetadataDoc;
+            const initialTabs = initialData?.tabs || {};
+            for (const key of ALL_SYNC_TABS) {
+              const rev = initialTabs[key]?.rev;
+              if (rev) seenRevs[key] = rev;
+            }
+          }
+          return;
+        }
+        if (snap.metadata.hasPendingWrites || !snap.exists()) return;
+        const data = snap.data() as CloudSyncMetadataDoc;
+        const tabs = data?.tabs || {};
+        for (const tabKey of ALL_SYNC_TABS) {
+          const entry = tabs[tabKey];
+          if (!entry || !entry.rev) continue;
+          if (seenRevs[tabKey] === entry.rev) continue;
+          seenRevs[tabKey] = entry.rev;
+          if (entry.clientId === LOCAL_SYNC_CLIENT_ID) continue;
+          void refreshTabFromCloud(tabKey);
+        }
+      },
+      onListenError
+    );
 
     return () => {
       disposed = true;
-      for (const unsub of unsubs) unsub();
+      unsub();
     };
   }, [panelId, bootstrapDone, quotaExceeded]);
 
