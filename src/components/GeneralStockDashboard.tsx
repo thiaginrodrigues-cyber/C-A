@@ -742,6 +742,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
             const hasActiveMapping = mappingRuleCount > 0;
             return (
               <>
+                {(!readOnly || hasActiveMapping) && (
                 <button
                   type="button"
                   onClick={() =>
@@ -760,6 +761,7 @@ export const GeneralStockDashboard: React.FC<GeneralStockDashboardProps> = ({
                       : 'Anexar De/Para'}
                   </span>
                 </button>
+                )}
 
                 {hasActiveMapping && mapping && (
                   <button

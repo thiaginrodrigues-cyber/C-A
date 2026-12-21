@@ -384,36 +384,39 @@ export function getPanelIdFromUrl(): string {
   return DEFAULT_PANEL_ID;
 }
 
-export function isReadOnlyQueryParam(): boolean {
-  if (typeof window === 'undefined') return false;
+/**
+ * Nível de acesso do acesso atual:
+ * - 'view': link compartilhado de visualização (?modo=leitura) — nunca escreve na nuvem.
+ * - 'edit': painel principal ou link compartilhado de edição (?modo=edicao) — pode anexar arquivos.
+ */
+export type AccessMode = 'view' | 'edit';
+
+export function getAccessMode(): AccessMode {
+  if (typeof window === 'undefined') return 'edit';
   const params = new URLSearchParams(window.location.search);
   const modo = params.get('modo')?.trim().toLowerCase();
   const view = params.get('view')?.trim().toLowerCase();
-  const isSharedHost = window.location.hostname.startsWith('ais-pre-');
-  return isSharedHost || modo === 'leitura' || view === '1' || view === 'true';
+  if (modo === 'leitura' || modo === 'visualizacao' || modo === 'view') return 'view';
+  if (view === '1' || view === 'true') return 'view';
+  return 'edit';
+}
+
+export function isReadOnlyQueryParam(): boolean {
+  return getAccessMode() === 'view';
 }
 
 export function buildShareUrl(
   panelId: string = DEFAULT_PANEL_ID,
-  readOnly = true
+  mode: AccessMode = 'view'
 ): string {
-  if (readOnly && panelId === DEFAULT_PANEL_ID) {
-    return 'https://ais-pre-e6nhj4kxdsxxndfus2nwm4-232220072253.us-west2.run.app/?modo=leitura';
-  }
-  if (typeof window === 'undefined') return 'https://ais-pre-e6nhj4kxdsxxndfus2nwm4-232220072253.us-west2.run.app/?modo=leitura';
-  let origin = window.location.origin;
-  if (origin.includes('ais-dev-')) {
-    origin = origin.replace('ais-dev-', 'ais-pre-');
-  }
-  const url = new URL(origin);
+  if (typeof window === 'undefined') return '';
+  const url = new URL(window.location.origin);
   url.pathname = '/';
   url.search = '';
   if (panelId && panelId !== DEFAULT_PANEL_ID) {
     url.searchParams.set('painel', panelId);
   }
-  if (readOnly) {
-    url.searchParams.set('modo', 'leitura');
-  }
+  url.searchParams.set('modo', mode === 'view' ? 'leitura' : 'edicao');
   url.hash = '';
   return url.toString();
 }
