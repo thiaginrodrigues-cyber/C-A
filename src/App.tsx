@@ -2464,13 +2464,14 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     expCloudOwnerUid ||
     'panel_admin';
 
-  // Both main app and shared link can attach/manage files and auto-sync bidirectionally in real time
-  const canManageFiles = true;
+  // Shared links (?modo=leitura) are strictly read-only: no uploads, deletes, edits or cloud writes
+  const canManageFiles = !isSharedLinkMode;
 
   const syncSnapshotsToCloud = async (
     listToPublish: SavedSnapshot[],
     ownerUid: string = getEffectiveOwnerUid(cloudPanelOwnerUid)
   ): Promise<boolean> => {
+    if (isSharedLinkMode) return true;
     const realList = listToPublish.filter((s) => !isDemoId(s.id));
     if (realList.length === 0) return true;
     if (isFirestoreQuotaExceeded()) {
@@ -2512,6 +2513,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     listToPublish: SorterSavedSnapshot[],
     ownerUid: string = getEffectiveOwnerUid(sorterCloudOwnerUid)
   ): Promise<boolean> => {
+    if (isSharedLinkMode) return true;
     const realList = listToPublish.filter((s) => !isDemoId(s.id));
     if (realList.length === 0) return true;
     if (isFirestoreQuotaExceeded()) {
@@ -2545,6 +2547,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     mappingToPublish: GeneralStockMappingConfig | null,
     ownerUid: string = getEffectiveOwnerUid(generalCloudOwnerUid)
   ): Promise<boolean> => {
+    if (isSharedLinkMode) return true;
     if (listToPublish.length === 0 && !mappingToPublish) return true;
     if (isFirestoreQuotaExceeded()) {
       return false;
@@ -2582,6 +2585,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
     generalToUse: GeneralStockFileRecord[] = generalStockFiles,
     ownerUid: string = getEffectiveOwnerUid(cloudPanelOwnerUid)
   ): Promise<boolean> => {
+    if (isSharedLinkMode) return true;
     const realPicking = snapshotsToUse.filter((s) => !isDemoId(s.id));
     if (realPicking.length === 0 || kardexToUse.length === 0) return true;
     if (isFirestoreQuotaExceeded()) {
@@ -2697,6 +2701,7 @@ function AppContent({ onLockSession }: { onLockSession: () => void }) {
       sector === 'recebimento' ? recCloudOwnerUid : expCloudOwnerUid
     )
   ): Promise<boolean> => {
+    if (isSharedLinkMode) return true;
     const realList = listToPublish.filter((s) => !isDemoId(s.id));
     if (realList.length === 0) return true;
     if (isFirestoreQuotaExceeded() || quotaExceeded) {

@@ -389,23 +389,15 @@ export function isReadOnlyQueryParam(): boolean {
   const params = new URLSearchParams(window.location.search);
   const modo = params.get('modo')?.trim().toLowerCase();
   const view = params.get('view')?.trim().toLowerCase();
-  const isSharedHost = window.location.hostname.startsWith('ais-pre-');
-  return isSharedHost || modo === 'leitura' || view === '1' || view === 'true';
+  return modo === 'leitura' || view === '1' || view === 'true';
 }
 
 export function buildShareUrl(
   panelId: string = DEFAULT_PANEL_ID,
   readOnly = true
 ): string {
-  if (readOnly && panelId === DEFAULT_PANEL_ID) {
-    return 'https://ais-pre-e6nhj4kxdsxxndfus2nwm4-232220072253.us-west2.run.app/?modo=leitura';
-  }
-  if (typeof window === 'undefined') return 'https://ais-pre-e6nhj4kxdsxxndfus2nwm4-232220072253.us-west2.run.app/?modo=leitura';
-  let origin = window.location.origin;
-  if (origin.includes('ais-dev-')) {
-    origin = origin.replace('ais-dev-', 'ais-pre-');
-  }
-  const url = new URL(origin);
+  if (typeof window === 'undefined') return '';
+  const url = new URL(window.location.origin);
   url.pathname = '/';
   url.search = '';
   if (panelId && panelId !== DEFAULT_PANEL_ID) {
